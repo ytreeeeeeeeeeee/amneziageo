@@ -1414,6 +1414,9 @@
   <data name="MainVm_NoticeConnectFailed_PermissionDenied" xml:space="preserve">
     <value>Не удалось подключиться: разрешение на VPN отклонено.</value>
   </data>
+  <data name="Android_TileSetupRequired" xml:space="preserve">
+    <value>Откройте AmneziaGeo, настройте VPN и подключитесь один раз.</value>
+  </data>
   <data name="MainVm_NoticeConnectFailed_TooManyRoutes" xml:space="preserve">
     <value>Список маршрутизации слишком большой для этого устройства ({0}).</value>
   </data>

@@ -672,17 +672,17 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         }
     }
 
-    private Task<IpcAck> SetConnectionAsync(string desired) => desired == "disconnect"
+    internal Task<IpcAck> SetConnectionAsync(string desired, bool allowPermissionPrompt = true) => desired == "disconnect"
         ? Task.FromResult(_connectPreparation.Disconnect(DisconnectTunnel).Ack)
-        : QueueConnectAsync();
+        : QueueConnectAsync(allowPermissionPrompt: allowPermissionPrompt);
 
-    private Task<IpcAck> QueueConnectAsync(long? afterDisconnect = null)
+    private Task<IpcAck> QueueConnectAsync(long? afterDisconnect = null, bool allowPermissionPrompt = true)
     {
         var restartRequired = false;
         return _connectPreparation.RunAsync(ct =>
         {
             restartRequired = _restartRequired;
-            return ConnectTunnelAsync(ct);
+            return ConnectTunnelAsync(allowPermissionPrompt, ct);
         }, ex => ConnectStartFailed(restartRequired, ex), afterDisconnect);
     }
 
@@ -729,7 +729,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         return true;
     }
 
-    private async Task<IpcAck> ConnectTunnelAsync(CancellationToken ct)
+    private async Task<IpcAck> ConnectTunnelAsync(bool allowPermissionPrompt, CancellationToken ct)
     {
         IpcAck Refuse(ConnectFailureReason reason, string detail, string message) => _connectPreparation.Apply(() =>
         {
@@ -749,7 +749,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             return Refuse(ConnectFailureReason.ConfigMissing, configName, $"configuration '{configName}' not found");
         }
 
-        if (!await EnsureVpnPermissionAsync())
+        if (!await EnsureVpnPermissionAsync(allowPermissionPrompt))
         {
             return Refuse(ConnectFailureReason.PermissionDenied, string.Empty, "vpn permission denied");
         }
@@ -954,16 +954,16 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         PushSnapshot();
     }
 
-    private static async Task<bool> EnsureVpnPermissionAsync()
+    private static async Task<bool> EnsureVpnPermissionAsync(bool allowPermissionPrompt)
     {
-        var prepare = VpnService.Prepare(Application.Context);
+        using var prepare = VpnService.Prepare(Application.Context);
         if (prepare is null)
         {
             return true;
         }
 
         var activity = MainActivity.Current;
-        return activity is not null && await activity.RequestVpnPermissionAsync(prepare);
+        return allowPermissionPrompt && activity is not null && await activity.RequestVpnPermissionAsync(prepare);
     }
 
     // Движок пишет каждое своё решение через JNI: на диагностическом уровне это заметная доля времени пакета.

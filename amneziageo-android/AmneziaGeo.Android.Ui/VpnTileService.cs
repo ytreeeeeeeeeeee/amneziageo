@@ -1,9 +1,13 @@
 using Android.App;
 using Android.Content;
+using Android.Net;
 using Android.OS;
 using Android.Service.QuickSettings;
+using Android.Widget;
 using AmneziaGeo.Android.Engine;
 using AmneziaGeo.Android.Ui.Services;
+using AmneziaGeo.Localization;
+using AmneziaGeo.Ui.Services;
 
 namespace AmneziaGeo.Android.Ui;
 
@@ -16,8 +20,10 @@ namespace AmneziaGeo.Android.Ui;
 [MetaData("android.service.quicksettings.TOGGLEABLE_TILE", Value = "true")]
 public sealed class VpnTileService : TileService
 {
+    private const string Tag = "AmneziaGeoTile";
     private readonly Handler _main = new(Looper.MainLooper!);
     private VpnBridge.Listener? _listener;
+    private int _toggleVersion;
 
     public override void OnStartListening()
     {
@@ -43,33 +49,73 @@ public sealed class VpnTileService : TileService
 
     public override void OnClick()
     {
-        var active = QsTile is { } tile ? tile.State == TileState.Active : IsActive();
         if (IsLocked)
         {
-            UnlockAndRun(new Java.Lang.Runnable(() => LaunchToggle(!active)));
+            UnlockAndRun(new Java.Lang.Runnable(() => _ = ToggleAsync(!IsActive())));
             return;
         }
 
-        LaunchToggle(!active);
+        _ = ToggleAsync(!IsActive());
     }
 
-    private void LaunchToggle(bool connect)
+    private async Task ToggleAsync(bool connect)
     {
-        using var intent = new Intent(this, typeof(VpnTileActivity)).AddFlags(ActivityFlags.NewTask);
-        intent.PutExtra(VpnTileActivity.ConnectExtra, connect);
-        if (OperatingSystem.IsAndroidVersionAtLeast(34))
+        var version = ++_toggleVersion;
+        var language = string.Empty;
+        try
         {
-            using var pending = PendingIntent.GetActivity(this, connect ? 1 : 0, intent, PendingIntentFlags.Immutable);
-            if (pending is not null)
+            var prefs = UiPreferences.Load();
+            language = prefs.Language;
+            if (connect && !LegalTexts.Accepted(prefs))
             {
-                StartActivityAndCollapse(pending);
+                ShowMessage(language, "Android_TileSetupRequired");
+                return;
+            }
+
+            if (connect)
+            {
+                using var consent = VpnService.Prepare(this);
+                if (consent is not null)
+                {
+                    ShowMessage(language, "Android_TileSetupRequired");
+                    return;
+                }
+            }
+
+            var agent = AndroidAgentConnection.Current ?? new AndroidAgentConnection();
+            agent.Start();
+            await agent.ReadyAsync();
+            if (version != _toggleVersion || (connect && agent.Latest?.Active == true))
+            {
+                return;
+            }
+
+            if (connect && string.IsNullOrEmpty(agent.Latest?.SelectedTarget))
+            {
+                ShowMessage(language, "Android_TileSetupRequired");
+                return;
+            }
+
+            var desired = connect ? "connect" : "disconnect";
+            var ack = await agent.SetConnectionAsync(desired, allowPermissionPrompt: false);
+            if (ack.Ok)
+            {
+                global::Android.Util.Log.Debug(Tag, $"[FIX] VPN {desired} request accepted from Quick Settings");
+            }
+            else if (ack != VpnConnectPreparation.Cancelled)
+            {
+                ShowMessage(language, "Status_Failed");
             }
         }
-        else
+        catch (Exception ex)
         {
-            StartActivityAndCollapse(intent);
+            global::Android.Util.Log.Error(Tag, ex.ToString());
+            ShowMessage(language, "Status_Failed");
         }
     }
+
+    private void ShowMessage(string language, string key) =>
+        Toast.MakeText(Application.Context, Loc.GetIn(language, key), ToastLength.Short)?.Show();
 
     private void OnTunnelEvent(Intent intent)
     {

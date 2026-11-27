@@ -1414,6 +1414,9 @@
   <data name="MainVm_NoticeConnectFailed_PermissionDenied" xml:space="preserve">
     <value>Could not connect: the VPN permission was refused.</value>
   </data>
+  <data name="Android_TileSetupRequired" xml:space="preserve">
+    <value>Open AmneziaGeo to set up the VPN and connect once.</value>
+  </data>
   <data name="MainVm_NoticeConnectFailed_TooManyRoutes" xml:space="preserve">
     <value>The routing list is too large for this device ({0}).</value>
   </data>
