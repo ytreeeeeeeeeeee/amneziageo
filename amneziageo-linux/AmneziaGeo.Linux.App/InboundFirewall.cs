@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
@@ -11,7 +12,7 @@ namespace AmneziaGeo.Linux.App;
 /// </summary>
 internal static class InboundFirewall
 {
-    private const string Table = "amneziageo-inbound";
+    private const string Table = BuildIdentity.LinuxPackage + "-inbound";
 
     // ICMPv6 discovery and the errors a live flow needs; without them IPv6 breaks on the tunnel.
     private const string KeepIcmpV6 =

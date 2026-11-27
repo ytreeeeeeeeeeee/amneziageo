@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -123,17 +124,17 @@ internal sealed class UiPreferences
 
     private static string DbPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "AmneziaGeo",
+        BuildIdentity.Name,
         "state.db");
 
     private static string LegacyFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "AmneziaGeo",
+        BuildIdentity.Name,
         "ui-prefs.json");
 
     private static string LegacyMarkerPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "AmneziaGeo",
+        BuildIdentity.Name,
         "tray-lang");
 
     /// <summary>

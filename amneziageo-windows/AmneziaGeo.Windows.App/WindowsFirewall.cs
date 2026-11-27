@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -1379,10 +1380,10 @@ internal sealed partial class WindowsFirewall(ILogger<WindowsFirewall> logger) :
 
     // ---- interop ------------------------------------------------------------------------------
 
-    private static readonly Guid SublayerKey = new("c3a4f1d2-8b6e-4a2f-9c5d-1e7a3b9f4d80");
+    private static readonly Guid SublayerKey = new(BuildIdentity.IsTest ? "63a4c8a0-33a3-4a7a-866c-ce013a26ec5b" : "c3a4f1d2-8b6e-4a2f-9c5d-1e7a3b9f4d80");
 
     // Base of the per-adapter group holding the inbound block.
-    private static readonly Guid InboundSublayerBase = new("5f2d7c14-9a3e-4b6d-8f21-0c4e9a7b35d0");
+    private static readonly Guid InboundSublayerBase = new(BuildIdentity.IsTest ? "24d2184f-2b00-4dda-afba-cce87ed262c7" : "5f2d7c14-9a3e-4b6d-8f21-0c4e9a7b35d0");
 
     // Layer / condition GUIDs (fwpmu.h).
     private static readonly Guid LayerAleAuthConnectV4 = new(0xc38d57d1, 0x05a7, 0x4c33, 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82);

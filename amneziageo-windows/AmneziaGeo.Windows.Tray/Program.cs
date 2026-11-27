@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -17,8 +18,8 @@ namespace AmneziaGeo.Windows.Tray;
 internal static unsafe class Program
 {
     // Matches the GUI's AppUserModelID so a taskbar pin groups with the launched window.
-    private const string AppUserModelId = "AmneziaGeo.AmneziaGeo";
-    private const string ClassName = "AmneziaGeoTray";
+    private const string AppUserModelId = BuildIdentity.Name + "." + BuildIdentity.Name;
+    private const string ClassName = BuildIdentity.Name + "Tray";
 
     // Fallback so the cold-launch popup still shows if no snapshot arrives.
     private const uint PopupTimerId = 1;
@@ -155,7 +156,7 @@ internal static unsafe class Program
         _taskbarCreatedMsg = Native.RegisterWindowMessageW("TaskbarCreated");
 
         // A normal (never shown) window: it can take the foreground for the menu and receive the broadcast.
-        _hwnd = Native.CreateWindowExW(0, ClassName, "AmneziaGeo", 0, 0, 0, 0, 0, 0, 0, hInstance, 0);
+        _hwnd = Native.CreateWindowExW(0, ClassName, BuildIdentity.Name, 0, 0, 0, 0, 0, 0, 0, hInstance, 0);
 
         _icons =
         [
@@ -203,7 +204,7 @@ internal static unsafe class Program
     {
         var path = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AmneziaGeo",
+            BuildIdentity.Name,
             "logs",
             "log.db");
         ClientLog.Open(path, ClientLog.TraySource);
@@ -215,7 +216,7 @@ internal static unsafe class Program
         try
         {
             var pids = new List<int>();
-            foreach (var process in Process.GetProcessesByName("AmneziaGeo.Windows.Tray"))
+            foreach (var process in Process.GetProcessesByNameBuildIdentity.WindowsTrayProcess)
             {
                 using (process)
                 {
@@ -443,7 +444,7 @@ internal static unsafe class Program
     private static bool ConfirmExitDuringDownload()
     {
         Native.SetForegroundWindow(_hwnd);
-        return Native.MessageBoxW(_hwnd, Labels.ExitDownloadPrompt, "AmneziaGeo", Native.MB_YESNO | Native.MB_ICONWARNING | Native.MB_TOPMOST) == Native.IDYES;
+        return Native.MessageBoxW(_hwnd, Labels.ExitDownloadPrompt, BuildIdentity.Name, Native.MB_YESNO | Native.MB_ICONWARNING | Native.MB_TOPMOST) == Native.IDYES;
     }
 
     // Gives the UI byte-pump a moment to observe the cancel, delete its partial, and report the download stopped
@@ -592,7 +593,7 @@ internal static unsafe class Program
         try
         {
             using var process = Process.GetProcessById((int)pid);
-            return string.Equals(process.ProcessName, "AmneziaGeo.Windows.Ui", StringComparison.OrdinalIgnoreCase);
+            return string.Equals(process.ProcessName, BuildIdentity.WindowsUiProcess, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -716,7 +717,7 @@ internal static unsafe class Program
 
     private static string StateDbPath() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "AmneziaGeo",
+        BuildIdentity.Name,
         "state.db");
 
     // A download-completed edge from the agent link: balloon once per newly-downloaded version (when
@@ -834,7 +835,7 @@ internal static unsafe class Program
         {
             var path = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AmneziaGeo",
+                BuildIdentity.Name,
                 "update-origin");
             if (!File.Exists(path))
             {
@@ -858,7 +859,7 @@ internal static unsafe class Program
         {
             var path = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AmneziaGeo",
+                BuildIdentity.Name,
                 "update-origin");
             File.Delete(path);
         }
@@ -1082,7 +1083,7 @@ internal static unsafe class Program
     // forced kill only if a process hangs, so no GUI window outlives the tray it was supposed to exit with.
     private static void CloseUi()
     {
-        var processes = Process.GetProcessesByName("AmneziaGeo.Windows.Ui");
+        var processes = Process.GetProcessesByNameBuildIdentity.WindowsUiProcess;
         if (processes.Length == 0)
         {
             return;
@@ -1138,7 +1139,7 @@ internal static unsafe class Program
     // Starts the GUI process; reason names what asked for it, so the journal ties a click to its outcome (#209).
     private static void LaunchUi(string reason, params string[] args)
     {
-        var exe = Path.Combine(AppContext.BaseDirectory, "AmneziaGeo.Windows.Ui.exe");
+        var exe = Path.Combine(AppContext.BaseDirectory, BuildIdentity.WindowsUiProcess + ".exe");
         var mode = args.Length == 0 ? reason : $"{reason}, {string.Join(' ', args)}";
         try
         {

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -13,7 +14,7 @@ namespace AmneziaGeo.Linux.App;
 internal sealed class LinuxHotspot(AgentLog log, string tunnelInterface) : IDisposable
 {
     // Own nftables table; the rules of other software are never touched.
-    private const string Table = "amneziageo-share";
+    private const string Table = BuildIdentity.LinuxPackage + "-share";
 
     // Where the resolver of this agent listens.
     private const string Resolver = "127.0.0.71";

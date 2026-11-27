@@ -1,3 +1,5 @@
+using AmneziaGeo.Decl;
+
 namespace AmneziaGeo.Ui.Services;
 
 /// <summary>
@@ -16,7 +18,7 @@ internal static class AppLocator
         }
 
         var baseDir = AppContext.BaseDirectory;
-        var inPlace = Path.Combine(baseDir, "AmneziaGeo.Windows.App.exe");
+        var inPlace = Path.Combine(baseDir, BuildIdentity.WindowsAppProcess + ".exe");
         if (File.Exists(inPlace))
         {
             return inPlace;
@@ -34,7 +36,7 @@ internal static class AppLocator
             return null;
         }
 
-        var candidate = Path.Combine(dir.FullName, "AmneziaGeo.Windows.App", "bin", config, "net10.0", "AmneziaGeo.Windows.App.exe");
+        var candidate = Path.Combine(dir.FullName, "AmneziaGeo.Windows.App", "bin", config, "net10.0", BuildIdentity.WindowsAppProcess + ".exe");
         return File.Exists(candidate) ? candidate : null;
     }
 }

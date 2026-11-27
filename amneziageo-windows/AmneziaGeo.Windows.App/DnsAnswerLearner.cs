@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
@@ -17,7 +18,7 @@ internal sealed partial class DnsAnswerLearner(DnsProxy proxy, Func<IPAddress, b
     private static readonly Guid DnsClientProvider = new("1C95126E-7EEA-49A9-A3FE-A378B03DDB4D");
     // Event 3008: a DNS query completed, in the caller's process context.
     private const int DnsQueryCompletedId = 3008;
-    private const string SessionName = "AmneziaGeoDnsAnswers";
+    private const string SessionName = BuildIdentity.Name + "DnsAnswers";
     // How soon the session hands over the events it holds.
     private const uint FlushTimerMs = 50;
     private const uint RealTimeMode = 0x100;

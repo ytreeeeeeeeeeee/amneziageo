@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -36,7 +37,7 @@ internal static unsafe class NotificationGate
     {
         try
         {
-            var processes = Process.GetProcessesByName("AmneziaGeo.Windows.Ui");
+            var processes = Process.GetProcessesByNameBuildIdentity.WindowsUiProcess;
             try
             {
                 if (processes.Length == 0)

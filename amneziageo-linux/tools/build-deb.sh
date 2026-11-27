@@ -20,6 +20,8 @@ UPDATE_URL="https://github.com/ytreeeeeeeeeeee/amneziageo/releases/latest/downlo
 CHANNEL=""
 # Folder with the packages of the release before; empty builds no patch.
 EARLIER=""
+PRODUCT="amneziageo"
+TEST_BUILD=false
 
 usage() {
   cat <<EOF
@@ -29,6 +31,7 @@ usage: build-deb.sh [options]
   --version N.N.N.N   package version (default: 0.0.1.<commit count>)
   --out <dir>         where the packages land (default: $OUT)
   --debug             build the Debug configuration
+  --test-build        packages and settings for AmneziaGeo Test
   --no-gui            skip the amneziageo-gui package
   --update-url <url>  update manifest the agent checks against (empty turns the check off)
   --channel <kind>    kind of the release: stable, beta or test; the update check starts on its channel
@@ -52,6 +55,7 @@ while [ $# -gt 0 ]; do
     --version) VERSION="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --debug) CONFIGURATION="Debug"; shift ;;
+    --test-build) TEST_BUILD=true; shift ;;
     --no-gui) WITH_GUI="no"; shift ;;
     --update-url) UPDATE_URL="$2"; shift 2 ;;
     --channel) CHANNEL="$2"; shift 2 ;;
@@ -66,6 +70,16 @@ case "$CHANNEL" in
   ''|stable|beta|test) ;;
   *) echo "invalid channel '$CHANNEL' (expected stable, beta or test)" >&2; exit 2 ;;
 esac
+
+if $TEST_BUILD; then
+  PRODUCT="amneziageo-test"
+  UPDATE_URL=""
+  CHANNEL="test"
+  if [ -n "$EARLIER" ]; then
+    echo '--earlier is only available for release packages' >&2
+    exit 2
+  fi
+fi
 
 if [ -z "$VERSION" ]; then
   VERSION="0.0.1.$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 0)"
@@ -90,6 +104,19 @@ rid_of() {
     arm64) echo "linux-arm64" ;;
     *) echo "unsupported architecture '$1' (expected amd64 or arm64)" >&2; return 1 ;;
   esac
+}
+
+install_variant() {
+  local mode="$1" source="$2" destination="$3"
+  install -m "$mode" "$source" "$destination"
+  if $TEST_BUILD; then
+    sed -i -e 's/amneziageo/amneziageo-test/g' \
+      -e 's@bor-project/amneziageo-test@bor-project/amneziageo@g' \
+      -e '/^\(Name=\|Description=\)/s/AmneziaGeo/AmneziaGeo Test/g' \
+      -e 's/AMNEZIAGEO_IFACE=awg0/AMNEZIAGEO_IFACE=awg-test/' \
+      -e 's/^AUTO_START=1$/AUTO_START=0/' \
+      -e '/^RuntimeDirectory=amneziawg$/d' "$destination"
+  fi
 }
 
 # Emits the AmneziaWG engine for the target architecture.
@@ -124,10 +151,10 @@ EOF
 # Agent, engine, console client, unit and the default settings.
 stage_core() {
   local arch="$1" rid="$2" tree="$3"
-  local libdir="$tree/usr/lib/amneziageo"
+  local libdir="$tree/usr/lib/$PRODUCT"
 
   mkdir -p "$libdir" "$tree/usr/bin" "$tree/usr/lib/systemd/system" "$tree/etc/default" \
-           "$tree/var/lib/amneziageo" "$tree/usr/share/doc/amneziageo"
+           "$tree/var/lib/$PRODUCT" "$tree/usr/share/doc/$PRODUCT"
 
   for project in AmneziaGeo.Linux.App AmneziaGeo.Linux.Cli; do
     dotnet publish "$ROOT/amneziageo-linux/$project/$project.csproj" \
@@ -135,6 +162,7 @@ stage_core() {
       -r "$rid" \
       --self-contained true \
       -p:Version="$VERSION" \
+      -p:AmneziaGeoTestBuild="$TEST_BUILD" \
       -p:UpdateUrl="$UPDATE_URL" \
       -p:ReleaseChannel="$CHANNEL" \
       -o "$libdir" \
@@ -143,39 +171,40 @@ stage_core() {
   done
 
   build_engine "$arch" "$libdir/amneziawg-go"
-  ln -sf ../lib/amneziageo/amneziageo "$tree/usr/bin/amneziageo"
+  ln -sf "../lib/$PRODUCT/amneziageo" "$tree/usr/bin/$PRODUCT"
 
-  install -m 0644 "$PACKAGING/systemd/amneziageo-agent.service" "$tree/usr/lib/systemd/system/amneziageo-agent.service"
-  install -m 0644 "$PACKAGING/systemd/amneziageo.default" "$tree/etc/default/amneziageo"
-  install -m 0644 "$PACKAGING/deb/copyright" "$tree/usr/share/doc/amneziageo/copyright"
+  install_variant 0644 "$PACKAGING/systemd/amneziageo-agent.service" "$tree/usr/lib/systemd/system/$PRODUCT-agent.service"
+  install_variant 0644 "$PACKAGING/systemd/amneziageo.default" "$tree/etc/default/$PRODUCT"
+  install -m 0644 "$PACKAGING/deb/copyright" "$tree/usr/share/doc/$PRODUCT/copyright"
 }
 
 # Desktop interface, its menu entry and its icons.
 stage_gui() {
   local arch="$1" rid="$2" tree="$3"
-  local libdir="$tree/usr/lib/amneziageo-gui"
+  local libdir="$tree/usr/lib/$PRODUCT-gui"
 
-  mkdir -p "$libdir" "$tree/usr/bin" "$tree/usr/share/applications" "$tree/usr/share/doc/amneziageo-gui"
+  mkdir -p "$libdir" "$tree/usr/bin" "$tree/usr/share/applications" "$tree/usr/share/doc/$PRODUCT-gui"
 
   dotnet publish "$ROOT/amneziageo-linux/AmneziaGeo.Linux.Ui/AmneziaGeo.Linux.Ui.csproj" \
     -c "$CONFIGURATION" \
     -r "$rid" \
     --self-contained true \
     -p:Version="$VERSION" \
+    -p:AmneziaGeoTestBuild="$TEST_BUILD" \
     -o "$libdir" \
     -v minimal \
     --nologo
 
-  ln -sf ../lib/amneziageo-gui/AmneziaGeo.Linux.Ui "$tree/usr/bin/amneziageo-gui"
-  install -m 0644 "$PACKAGING/desktop/amneziageo.desktop" "$tree/usr/share/applications/amneziageo.desktop"
+  ln -sf "../lib/$PRODUCT-gui/AmneziaGeo.Linux.Ui" "$tree/usr/bin/$PRODUCT-gui"
+  install_variant 0644 "$PACKAGING/desktop/amneziageo.desktop" "$tree/usr/share/applications/$PRODUCT.desktop"
 
   for pair in 48x48:mdpi 72x72:hdpi 96x96:xhdpi 192x192:xxxhdpi; do
     local size="${pair%%:*}" density="${pair##*:}"
     mkdir -p "$tree/usr/share/icons/hicolor/$size/apps"
-    install -m 0644 "$ICONS/mipmap-$density/appicon.png" "$tree/usr/share/icons/hicolor/$size/apps/amneziageo.png"
+    install -m 0644 "$ICONS/mipmap-$density/appicon.png" "$tree/usr/share/icons/hicolor/$size/apps/$PRODUCT.png"
   done
 
-  install -m 0644 "$PACKAGING/deb/copyright" "$tree/usr/share/doc/amneziageo-gui/copyright"
+  install -m 0644 "$PACKAGING/deb/copyright" "$tree/usr/share/doc/$PRODUCT-gui/copyright"
 }
 
 # Distribution modes, not the umask of the build host.
@@ -185,16 +214,16 @@ normalize() {
   find "$tree" -type d -exec chmod 0755 {} +
   find "$tree" -type f -exec chmod 0644 {} +
 
-  for executable in usr/lib/amneziageo/AmneziaGeo.Linux.App usr/lib/amneziageo/amneziageo \
-                    usr/lib/amneziageo/amneziawg-go usr/lib/amneziageo/createdump \
-                    usr/lib/amneziageo-gui/AmneziaGeo.Linux.Ui usr/lib/amneziageo-gui/createdump; do
+  for executable in "usr/lib/$PRODUCT/AmneziaGeo.Linux.App" "usr/lib/$PRODUCT/amneziageo" \
+                    "usr/lib/$PRODUCT/amneziawg-go" "usr/lib/$PRODUCT/createdump" \
+                    "usr/lib/$PRODUCT-gui/AmneziaGeo.Linux.Ui" "usr/lib/$PRODUCT-gui/createdump"; do
     if [ -f "$tree/$executable" ]; then
       chmod 0755 "$tree/$executable"
     fi
   done
 
-  if [ -d "$tree/var/lib/amneziageo" ]; then
-    chmod 0700 "$tree/var/lib/amneziageo"
+  if [ -d "$tree/var/lib/$PRODUCT" ]; then
+    chmod 0700 "$tree/var/lib/$PRODUCT"
   fi
 }
 
@@ -232,23 +261,24 @@ patch_from() {
 # Control files, checksums, the package itself and its patch from the release before.
 pack() {
   local package="$1" arch="$2" tree="$3"
-  local source="$PACKAGING/deb/$package"
+  local source="$PACKAGING/deb/${package/#$PRODUCT/amneziageo}"
   local size
 
   normalize "$tree"
   size="$(du -ks "$tree" | cut -f1)"
   mkdir -p "$tree/DEBIAN"
-  sed -e "s/@VERSION@/$VERSION/g" -e "s/@ARCH@/$arch/g" -e "s/@SIZE@/$size/g" -e "s/@ICU@/$ICU/g" "$source/control" > "$tree/DEBIAN/control"
+  install_variant 0644 "$source/control" "$tree/DEBIAN/control"
+  sed -i -e "s/@VERSION@/$VERSION/g" -e "s/@ARCH@/$arch/g" -e "s/@SIZE@/$size/g" -e "s/@ICU@/$ICU/g" "$tree/DEBIAN/control"
 
   for name in conffiles; do
     if [ -f "$source/$name" ]; then
-      install -m 0644 "$source/$name" "$tree/DEBIAN/$name"
+      install_variant 0644 "$source/$name" "$tree/DEBIAN/$name"
     fi
   done
 
   for name in postinst prerm postrm; do
     if [ -f "$source/$name" ]; then
-      install -m 0755 "$source/$name" "$tree/DEBIAN/$name"
+      install_variant 0755 "$source/$name" "$tree/DEBIAN/$name"
     fi
   done
 
@@ -266,23 +296,23 @@ trap 'rm -rf "$STAGE"' EXIT
 
 for arch in $ARCHES; do
   rid="$(rid_of "$arch")"
-  echo "== amneziageo $VERSION, $arch ($rid, $CONFIGURATION) =="
+  echo "== $PRODUCT $VERSION, $arch ($rid, $CONFIGURATION) =="
 
   core="$STAGE/$arch/amneziageo"
   stage_core "$arch" "$rid" "$core"
-  pack amneziageo "$arch" "$core"
+  pack "$PRODUCT" "$arch" "$core"
 
   if [ "$WITH_GUI" = "yes" ]; then
     gui="$STAGE/$arch/amneziageo-gui"
     stage_gui "$arch" "$rid" "$gui"
-    pack amneziageo-gui "$arch" "$gui"
+    pack "$PRODUCT-gui" "$arch" "$gui"
   fi
 done
 
 cat <<EOF
 
 Install them with apt, which pulls in the shared libraries the packages name:
-  sudo apt install $OUT/amneziageo_${VERSION}_<arch>.deb $OUT/amneziageo-gui_${VERSION}_<arch>.deb
+  sudo apt install $OUT/${PRODUCT}_${VERSION}_<arch>.deb $OUT/$PRODUCT-gui_${VERSION}_<arch>.deb
 
-The agent starts and is enabled at boot right away; the library lives in /var/lib/amneziageo.
+The agent data lives in /var/lib/$PRODUCT.
 EOF

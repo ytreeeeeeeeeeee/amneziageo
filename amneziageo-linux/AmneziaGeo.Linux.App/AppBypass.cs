@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.ComponentModel;
 using System.Globalization;
 using AmneziaGeo.Routing;
@@ -15,13 +16,13 @@ internal sealed class AppBypass : IDisposable
     /// <summary>
     /// The routing table the mark selects.
     /// </summary>
-    public const string Table = "51822";
+    public const string Table = BuildIdentity.IsTest ? "52822" : "51822";
 
     private const string Mark = SteeringRules.DirectMark;
     // The interface group of the tunnel, whose routes the mark passes over.
-    private const string TunnelGroup = "51822";
-    private const int OwnRulePriority = 5050;
-    private const int HopRulePriority = 5051;
+    private const string TunnelGroup = BuildIdentity.IsTest ? "52822" : "51822";
+    private const int OwnRulePriority = BuildIdentity.IsTest ? 6050 : 5050;
+    private const int HopRulePriority = BuildIdentity.IsTest ? 6051 : 5051;
     private const string FilterRoot = "/proc/sys/net/ipv4/conf";
     private const string Fallback = "the applications the list keeps direct ride the tunnel with everything else";
 

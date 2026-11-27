@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using AmneziaGeo.Dal;
 
 namespace AmneziaGeo.Windows.Tray;
@@ -244,7 +245,7 @@ internal static class Labels
         {
             var path = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AmneziaGeo",
+                BuildIdentity.Name,
                 "state.db");
             return new LocalKeyValueStore(path).Read("ui", "language")?.Trim() ?? string.Empty;
         }

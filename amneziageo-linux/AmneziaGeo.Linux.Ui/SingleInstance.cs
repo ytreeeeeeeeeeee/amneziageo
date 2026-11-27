@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System;
 using System.IO;
 using System.IO.Pipes;
@@ -13,7 +14,7 @@ namespace AmneziaGeo.Linux.Ui;
 /// </summary>
 internal static class SingleInstance
 {
-    private const string PipeName = "AmneziaGeo.Ui.Activate";
+    private const string PipeName = BuildIdentity.Name + ".Ui.Activate";
 
     // Сколько ждать ответа открытого окна, прежде чем считать замок брошенным.
     private const int HandoverMs = 700;
@@ -143,7 +144,7 @@ internal static class SingleInstance
         get
         {
             var data = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var root = string.IsNullOrEmpty(data) ? Path.GetTempPath() : Path.Combine(data, "AmneziaGeo");
+            var root = string.IsNullOrEmpty(data) ? Path.GetTempPath() : Path.Combine(data, BuildIdentity.Name);
             return Path.Combine(root, "ui.lock");
         }
     }

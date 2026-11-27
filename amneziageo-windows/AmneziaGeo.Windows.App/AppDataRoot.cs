@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -9,7 +10,7 @@ namespace AmneziaGeo.Windows.App;
 /// </summary>
 internal static class AppDataRoot
 {
-    private const string AppFolder = "AmneziaGeo";
+    private const string AppFolder = BuildIdentity.Name;
 
     /// <summary>
     /// Machine-wide root for shared assets (geo bases, logs, tunnel runtime state); stable across users and sessions.

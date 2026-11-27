@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using AmneziaGeo.Ipc;
 using Windows.Devices.Radios;
 using Windows.Networking.Connectivity;
@@ -39,7 +40,7 @@ internal static class WindowsTethering
 
     // Name the gateway adapter carries. The sharing hands every client packet to the connection the point was
     // raised over, so raising it over the gateway is what puts the clients under the rules of this machine.
-    public const string GatewayProfile = "AmneziaGeo Gateway";
+    public const string GatewayProfile = BuildIdentity.Label + " Gateway";
 
     /// <summary>
     /// Reads what the machine can do and what stands, counting a point as up only under the name given.

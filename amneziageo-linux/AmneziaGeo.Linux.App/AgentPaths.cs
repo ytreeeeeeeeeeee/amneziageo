@@ -1,3 +1,5 @@
+using AmneziaGeo.Decl;
+
 namespace AmneziaGeo.Linux.App;
 
 /// <summary>
@@ -30,7 +32,7 @@ internal static class AgentPaths
     {
         var custom = Environment.GetEnvironmentVariable("AMNEZIAGEO_DATA");
         var root = string.IsNullOrWhiteSpace(custom)
-            ? Path.Combine(DataHome(), "AmneziaGeo")
+            ? Path.Combine(DataHome(), BuildIdentity.Name)
             : custom.Trim();
         Directory.CreateDirectory(Path.Combine(root, "logs"));
         return root;

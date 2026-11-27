@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -78,7 +79,7 @@ public static class Program
         try
         {
             await agent.InitializeAsync(cts.Token).ConfigureAwait(false);
-            log.Info("agent", "listening on pipe AmneziaGeo.Agent");
+            log.Info("agent", "listening on pipe " + AmneziaGeo.Decl.BuildIdentity.AgentPipe);
             var supervisor = agent.RunSupervisorAsync(cts.Token);
             await server.RunAsync(cts.Token).ConfigureAwait(false);
             await supervisor.ConfigureAwait(false);
@@ -202,7 +203,7 @@ public static class Program
             }
 
             options = new Options(
-                iface ?? "awg0",
+                iface ?? BuildIdentity.LinuxInterface,
                 engine ?? Path.Combine(AppContext.BaseDirectory, "amneziawg-go"),
                 data,
                 help,
@@ -210,7 +211,7 @@ public static class Program
             return true;
         }
 
-        private static Options Empty() => new("awg0", string.Empty, null, false, false);
+        private static Options Empty() => new(BuildIdentity.LinuxInterface, string.Empty, null, false, false);
 
         // Accepts both "--flag value" and "--flag=value".
         private static (string Flag, string? Inline) Split(string argument)

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
@@ -14,7 +15,7 @@ internal sealed class LocalDohServer : IDisposable
 {
     private const int Port = 443;
     private const string PathPart = "/dns-query";
-    private const string Subject = "CN=AmneziaGeo Local Resolver";
+    private const string Subject = "CN=" + BuildIdentity.Label + " Local Resolver";
     private const string AppId = "{b0f0f0a1-5a2d-4d0e-9a1d-0f4a2b6c8d31}";
 
     private readonly IPAddress _address;

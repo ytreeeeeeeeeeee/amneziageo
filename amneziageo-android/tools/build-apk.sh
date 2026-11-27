@@ -16,6 +16,7 @@ VERSION=""
 ABIS=""
 UPDATE_URL="https://github.com/ytreeeeeeeeeeee/amneziageo/releases/latest/download/update.json"
 CHANNEL=""
+TEST_BUILD=false
 
 usage() {
   cat <<EOF
@@ -28,6 +29,7 @@ usage: build-apk.sh [options]
                       one ABI names the APK after it: AmneziaGeo-<version>-android-arm64.apk
   --update-url <url>  update metadata baked into the package (default: $UPDATE_URL)
   --channel <kind>    kind of the release: stable, beta or test; beta and test carry the console over adb
+  --test-build        build the separate org.amneziageo.android.test application
   --prerelease        the same as --channel beta
   --help              this help
 
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
     --abi) ABIS="$(printf '%s' "$2" | tr ',' ';')"; shift 2 ;;
     --update-url) UPDATE_URL="$2"; shift 2 ;;
     --channel) CHANNEL="$2"; shift 2 ;;
+    --test-build) TEST_BUILD=true; shift ;;
     --prerelease) CHANNEL="beta"; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument '$1'" >&2; usage >&2; exit 2 ;;
@@ -54,6 +57,11 @@ case "$CONFIGURATION" in
   Release|Debug) ;;
   *) echo "invalid configuration '$CONFIGURATION' (expected Release or Debug)" >&2; exit 2 ;;
 esac
+
+if $TEST_BUILD; then
+  UPDATE_URL=""
+  CHANNEL="test"
+fi
 
 case "$CHANNEL" in
   ''|stable|beta|test) ;;
@@ -96,6 +104,7 @@ args=(
   "-p:ApplicationVersion=$CODE"
   "-p:UpdateUrl=$UPDATE_URL"
   "-p:ReleaseChannel=$CHANNEL"
+  "-p:AmneziaGeoTestBuild=$TEST_BUILD"
 )
 
 if [ -n "$ABIS" ]; then
@@ -120,9 +129,15 @@ echo '== build + sign APK =='
 dotnet build "${args[@]}" -v minimal --nologo
 
 BIN="$ANDROID_DIR/AmneziaGeo.Android.Ui/bin/$CONFIGURATION/net10.0-android"
-apk="$(find "$BIN" -name '*-Signed.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
-if [ -z "$apk" ]; then
-  apk="$(find "$BIN" -name '*.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+product=AmneziaGeo
+if $TEST_BUILD; then
+  product=AmneziaGeo-Test
+  apk="$(find "$BIN" -name 'org.amneziageo.android.test-Signed.apk' -print -quit)"
+else
+  apk="$(find "$BIN" -name '*-Signed.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+  if [ -z "$apk" ]; then
+    apk="$(find "$BIN" -name '*.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+  fi
 fi
 if [ -z "$apk" ]; then
   echo "APK not found under $BIN after build." >&2
@@ -131,8 +146,8 @@ fi
 
 # One ABI names the package after it, as the release publishes it for the app's own update.
 case "$ABIS" in
-  ''|*';'*) name="AmneziaGeo-$VERSION-android.apk" ;;
-  *) name="AmneziaGeo-$VERSION-$ABIS.apk" ;;
+  ''|*';'*) name="$product-$VERSION-android.apk" ;;
+  *) name="$product-$VERSION-$ABIS.apk" ;;
 esac
 cp -f "$apk" "$DIST/$name"
 

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.ComponentModel;
 using System.Globalization;
 using AmneziaGeo.Geo;
@@ -16,10 +17,10 @@ internal sealed class DirectPath
     /// <summary>
     /// The routing table the ranges stand in.
     /// </summary>
-    public const string Table = "51821";
+    public const string Table = BuildIdentity.IsTest ? "52821" : "51821";
 
-    private const int OwnRulePriority = 5100;
-    private const int RangeRulePriority = 5101;
+    private const int OwnRulePriority = BuildIdentity.IsTest ? 6100 : 5100;
+    private const int RangeRulePriority = BuildIdentity.IsTest ? 6101 : 5101;
     private const string Fallback = "the direct ranges go past the tunnel only once a connection to them is seen";
 
     private readonly string _gateway;

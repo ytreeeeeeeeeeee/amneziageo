@@ -6,6 +6,7 @@ using AndroidX.Core.App;
 using AndroidX.Core.Content;
 using AmneziaGeo.Android.Engine;
 using AmneziaGeo.Android.Ui.Services;
+using AmneziaGeo.Decl;
 
 namespace AmneziaGeo.Android.Ui;
 
@@ -14,7 +15,7 @@ namespace AmneziaGeo.Android.Ui;
 /// storage permission dialogs.
 /// </summary>
 [Activity(
-    Label = "AmneziaGeo",
+    Label = BuildIdentity.Label,
     Icon = "@mipmap/appicon",
     Banner = "@drawable/banner",
     Theme = "@style/AppTheme",

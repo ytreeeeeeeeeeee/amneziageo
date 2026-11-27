@@ -8,6 +8,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationId>org.amneziageo.android</ApplicationId>
+    <ApplicationId Condition="'$(AmneziaGeoTestBuild)' == 'true'">org.amneziageo.android.test</ApplicationId>
+    <ApplicationTitle Condition="'$(AmneziaGeoTestBuild)' != 'true'">AmneziaGeo</ApplicationTitle>
+    <ApplicationTitle Condition="'$(AmneziaGeoTestBuild)' == 'true'">AmneziaGeo Test</ApplicationTitle>
+    <AndroidManifestPlaceholders>appLabel=$(ApplicationTitle);fileProviderAuthority=$(ApplicationId).files</AndroidManifestPlaceholders>
     <ApplicationVersion>1</ApplicationVersion>
     <ApplicationDisplayVersion>0.0.1</ApplicationDisplayVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>

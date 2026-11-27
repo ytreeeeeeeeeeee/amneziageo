@@ -1,3 +1,5 @@
+using AmneziaGeo.Decl;
+
 namespace AmneziaGeo.Windows.App;
 
 /// <summary>
@@ -10,7 +12,7 @@ internal static class TunnelPaths
     /// </summary>
     public static string ServiceName(string name)
     {
-        return $"AmneziaGeo${TunnelDevice.NameOf(name)}";
+        return $"{BuildIdentity.Name}${TunnelDevice.NameOf(name)}";
     }
 
     /// <summary>
@@ -18,7 +20,7 @@ internal static class TunnelPaths
     /// </summary>
     public static string AgentServiceName()
     {
-        return "AmneziaGeoAgent";
+        return BuildIdentity.WindowsAgentService;
     }
 
     /// <summary>

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -17,7 +18,7 @@ namespace AmneziaGeo.Windows.App;
 /// </summary>
 internal sealed class AppGateway : IDisposable
 {
-    private const string AdapterPrefix = "AmneziaGeo Apps";
+    private const string AdapterPrefix = BuildIdentity.Label + " Apps";
     private const int FirstOctet = 73;
     private const int LastOctet = 99;
     private const string GatewayExe = "gateway.exe";

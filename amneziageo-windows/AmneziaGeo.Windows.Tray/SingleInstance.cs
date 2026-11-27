@@ -1,3 +1,5 @@
+using AmneziaGeo.Decl;
+
 namespace AmneziaGeo.Windows.Tray;
 
 /// <summary>
@@ -6,10 +8,10 @@ namespace AmneziaGeo.Windows.Tray;
 /// </summary>
 internal static class SingleInstance
 {
-    private const string MutexName = @"Local\AmneziaGeo.Tray.SingleInstance";
-    private const string ActivateEventName = @"Local\AmneziaGeo.Tray.Activate";
+    private const string MutexName = @"Local\" + BuildIdentity.Name + ".Tray.SingleInstance";
+    private const string ActivateEventName = @"Local\" + BuildIdentity.Name + ".Tray.Activate";
     // Signalled by the installer so an upgrade can retire the resident tray cleanly (icon removed, exe freed).
-    private const string QuitEventName = @"Local\AmneziaGeo.Tray.Quit";
+    private const string QuitEventName = @"Local\" + BuildIdentity.Name + ".Tray.Quit";
 
     // Held for the whole process lifetime so the GC cannot drop the lock.
     private static Mutex? _mutex;

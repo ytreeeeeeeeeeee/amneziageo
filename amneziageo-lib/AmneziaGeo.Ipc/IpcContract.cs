@@ -8,7 +8,7 @@ public static class IpcContract
     /// <summary>
     /// The named-pipe name the agent listens on.
     /// </summary>
-    public const string PipeName = "AmneziaGeo.Agent";
+    public const string PipeName = AmneziaGeo.Decl.BuildIdentity.AgentPipe;
 
     /// <summary>
     /// Envelope type for a client greeting.

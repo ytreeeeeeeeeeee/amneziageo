@@ -1002,12 +1002,12 @@ internal partial class ConnectionsViewModel : ViewModelBase
             using var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
             if (enabled)
             {
-                var tray = Path.Combine(AppContext.BaseDirectory, "AmneziaGeo.Windows.Tray.exe");
-                run.SetValue("AmneziaGeo", $"\"{tray}\" --autostart");
+                var tray = Path.Combine(AppContext.BaseDirectory, BuildIdentity.WindowsTrayProcess + ".exe");
+                run.SetValue(BuildIdentity.Name, $"\"{tray}\" --autostart");
             }
             else
             {
-                run.DeleteValue("AmneziaGeo", false);
+                run.DeleteValue(BuildIdentity.Name, false);
             }
         }
         catch (Exception ex)

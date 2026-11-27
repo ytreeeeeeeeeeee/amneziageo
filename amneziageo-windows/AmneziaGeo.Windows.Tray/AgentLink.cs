@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Buffers;
 using System.IO.Pipes;
 using System.Security.Principal;
@@ -17,7 +18,7 @@ namespace AmneziaGeo.Windows.Tray;
 internal static class AgentLink
 {
     // IpcContract.PipeName.
-    private const string PipeName = "AmneziaGeo.Agent";
+    private const string PipeName = BuildIdentity.AgentPipe;
 
     // IpcContract.OpAttachUi / OpSetConnection / OpCheckUpdate, camelCase per IpcJson naming policy.
     private const string AttachCommand = "{\"type\":\"command\",\"command\":{\"op\":\"attach-ui\",\"args\":[]}}";

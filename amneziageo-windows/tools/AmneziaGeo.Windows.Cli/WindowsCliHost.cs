@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using AmneziaGeo.Cli;
 using AmneziaGeo.Cli.Fleet;
@@ -13,12 +14,12 @@ internal sealed class WindowsCliHost : ICliHost
     /// <summary>
     /// Service the installer registers the agent under.
     /// </summary>
-    public const string ServiceName = "AmneziaGeoAgent";
+    public const string ServiceName = BuildIdentity.WindowsAgentService;
 
     private const string _pipeDirectory = @"\\.\pipe\";
 
     /// <inheritdoc/>
-    public string ExeName => "amneziageo";
+    public string ExeName => BuildIdentity.LinuxPackage;
 
     /// <inheritdoc/>
     public string ExtraUsage => $"""

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 
 using AmneziaGeo.Cli;
@@ -12,7 +13,7 @@ internal static class Systemd
     /// <summary>
     /// Unit name.
     /// </summary>
-    public const string Unit = "amneziageo-agent.service";
+    public const string Unit = BuildIdentity.LinuxPackage + "-agent.service";
 
     /// <summary>
     /// Where 'daemon install' writes the unit file.
@@ -27,12 +28,12 @@ internal static class Systemd
     /// <summary>
     /// Default library root of a service install.
     /// </summary>
-    public const string DefaultDataRoot = "/var/lib/amneziageo";
+    public const string DefaultDataRoot = "/var/lib/" + BuildIdentity.LinuxPackage;
 
     /// <summary>
     /// Default install directory of a service install.
     /// </summary>
-    public const string DefaultPrefix = "/opt/amneziageo";
+    public const string DefaultPrefix = "/opt/" + BuildIdentity.LinuxPackage;
 
     /// <summary>
     /// Path the installed unit file sits at, or null.
@@ -176,7 +177,7 @@ internal static class DaemonCommands
         var text = Systemd.UnitText(
             agentPath,
             flags.Value("data") ?? Systemd.DefaultDataRoot,
-            flags.Value("iface") ?? "awg0",
+            flags.Value("iface") ?? BuildIdentity.LinuxInterface,
             flags.Value("engine"));
 
         if (flags.Has("print"))

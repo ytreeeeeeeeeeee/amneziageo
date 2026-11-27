@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -18,7 +19,7 @@ namespace AmneziaGeo.Windows.App;
 /// </summary>
 internal sealed class HotspotGateway(DnsProxy proxy, RouteManager routes, WindowsFirewall firewall, IProxyOutbound outbound, int mtu, Action<IPAddress> note, ILogger<HotspotGateway> logger, SubstitutedAddresses? substituted = null) : IDisposable
 {
-    private const string AdapterName = "AmneziaGeo Gateway";
+    private const string AdapterName = BuildIdentity.Label + " Gateway";
     // Address the adapter answers on.
     private const string AdapterAddress = "172.31.72.1/24";
     // Hop the adapter answers for, and the one its routes go through.

@@ -38,6 +38,11 @@ internal static class TunnelDevice
     public static string NameOf(string configName)
     {
         var name = configName ?? string.Empty;
+        if (AmneziaGeo.Decl.BuildIdentity.IsTest && !name.StartsWith("agt-", StringComparison.OrdinalIgnoreCase))
+        {
+            name = "agt-" + name;
+        }
+
         if (IsAcceptable(name))
         {
             return name;

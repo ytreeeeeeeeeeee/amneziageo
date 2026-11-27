@@ -4,6 +4,7 @@ set -e
 DATA=/var/lib/amneziageo
 UNIT=amneziageo-agent.service
 LEGACY=/etc/systemd/system/amneziageo-agent.service
+AUTO_START=1
 
 case "$1" in
   configure)
@@ -17,10 +18,12 @@ case "$1" in
     # The agent runs after every install; it enables its unit at boot itself while survive-reboot is on.
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
-      if systemctl is-active --quiet "$UNIT"; then
-        echo "amneziageo: restarting the agent drops the tunnel until it dials again"
+      if [ "$AUTO_START" = 1 ]; then
+        if systemctl is-active --quiet "$UNIT"; then
+          echo "amneziageo: restarting the agent drops the tunnel until it dials again"
+        fi
+        systemctl restart "$UNIT" || true
       fi
-      systemctl restart "$UNIT" || true
     fi
     ;;
 esac

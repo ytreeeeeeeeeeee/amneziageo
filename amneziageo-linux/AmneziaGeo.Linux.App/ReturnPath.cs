@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Globalization;
 using System.Text;
 
@@ -9,13 +10,13 @@ namespace AmneziaGeo.Linux.App;
 /// </summary>
 internal static class ReturnPath
 {
-    private const string Table = "amneziageo-return";
+    private const string Table = BuildIdentity.LinuxPackage + "-return";
 
     // The connection mark, the routing table it selects and the priorities of the two routing rules.
-    private const int Mark = 16711;
-    private const int RouteTable = 16711;
-    private const int LocalRulePriority = 16710;
-    private const int GatewayRulePriority = 16711;
+    private const int Mark = BuildIdentity.IsTest ? 17711 : 16711;
+    private const int RouteTable = BuildIdentity.IsTest ? 17711 : 16711;
+    private const int LocalRulePriority = BuildIdentity.IsTest ? 17710 : 16710;
+    private const int GatewayRulePriority = BuildIdentity.IsTest ? 17711 : 16711;
 
     /// <summary>
     /// Marks the connections opened towards this machine beside the tunnel and routes their answers through the

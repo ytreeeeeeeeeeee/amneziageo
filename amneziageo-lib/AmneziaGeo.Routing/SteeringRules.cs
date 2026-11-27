@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Text;
 
 namespace AmneziaGeo.Routing;
@@ -12,17 +13,17 @@ public static class SteeringRules
     /// <summary>
     /// The mark that selects the routing table of the tunnel.
     /// </summary>
-    public const string Mark = "0x51820";
+    public const string Mark = BuildIdentity.IsTest ? "0x52820" : "0x51820";
 
     /// <summary>
     /// The table the mark is set in.
     /// </summary>
-    public const string Table = "amneziageo";
+    public const string Table = BuildIdentity.LinuxPackage;
 
     /// <summary>
     /// The table the blocked ranges are refused in.
     /// </summary>
-    public const string BlockTable = "amneziageo-block";
+    public const string BlockTable = BuildIdentity.LinuxPackage + "-block";
 
     /// <summary>
     /// The set of the ranges a list sends through the tunnel.
@@ -47,22 +48,22 @@ public static class SteeringRules
     /// <summary>
     /// The mark that selects the routing table of the applications a list keeps past the tunnel.
     /// </summary>
-    public const string DirectMark = "0x51822";
+    public const string DirectMark = BuildIdentity.IsTest ? "0x52822" : "0x51822";
 
     /// <summary>
     /// The mark that selects the routing table of the applications a list carries through the tunnel.
     /// </summary>
-    public const string AppMark = "0x51823";
+    public const string AppMark = BuildIdentity.IsTest ? "0x52823" : "0x51823";
 
     /// <summary>
     /// The table the applications a list keeps past the tunnel are marked in.
     /// </summary>
-    public const string DirectTable = "amneziageo-direct";
+    public const string DirectTable = BuildIdentity.LinuxPackage + "-direct";
 
     /// <summary>
     /// The cgroup the applications a list keeps past the tunnel live in.
     /// </summary>
-    public const string DirectGroup = "amneziageo-direct";
+    public const string DirectGroup = BuildIdentity.LinuxPackage + "-direct";
 
     private const string Blocked = "blocked";
 

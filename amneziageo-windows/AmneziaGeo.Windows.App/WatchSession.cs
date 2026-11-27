@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -11,12 +12,12 @@ internal static class WatchSession
     /// <summary>
     /// The session of connections.
     /// </summary>
-    public const string Flows = "AmneziaGeoFlow";
+    public const string Flows = BuildIdentity.Name + "Flow";
 
     /// <summary>
     /// The session of name lookups.
     /// </summary>
-    public const string Names = "AmneziaGeoDns";
+    public const string Names = BuildIdentity.Name + "Dns";
 
     /// <summary>
     /// The session of a kind for a tunnel: the kind alone for the tunnel that carries the machine, the kind with a

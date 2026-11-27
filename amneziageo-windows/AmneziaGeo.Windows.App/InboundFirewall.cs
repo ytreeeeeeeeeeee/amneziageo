@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Globalization;
 using AmneziaGeo.Ipc;
@@ -46,7 +47,7 @@ internal static class InboundFirewall
         Netsh($"advfirewall firewall delete rule name=\"{RuleName(name)}\"", logger);
     }
 
-    private static string RuleName(string name) => $"AmneziaGeo inbound: {name}";
+    private static string RuleName(string name) => $"{BuildIdentity.Label} inbound: {name}";
 
     /// <summary>
     /// Opens the firewall at the addresses of the machine inside the tunnel for the signal of the server to
@@ -79,7 +80,7 @@ internal static class InboundFirewall
         Netsh($"advfirewall firewall delete rule name=\"{SignalRuleName(name)}\"", logger);
     }
 
-    private static string SignalRuleName(string name) => $"AmneziaGeo signal: {name}";
+    private static string SignalRuleName(string name) => $"{BuildIdentity.Label} signal: {name}";
 
     private static bool Netsh(string arguments, ILogger logger)
     {

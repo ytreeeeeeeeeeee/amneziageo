@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Runtime.InteropServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -12,7 +13,7 @@ namespace AmneziaGeo.Windows.App;
 /// </summary>
 internal static class InstallerMaintenance
 {
-    private const string TransientPrefix = "AmneziaGeo$";
+    private const string TransientPrefix = BuildIdentity.Name + "$";
 
     private const string RetiredLibrary = "state.db.legacy";
 

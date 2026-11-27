@@ -10,7 +10,6 @@ namespace AmneziaGeo.Android.Ui.Services;
 internal static class AndroidExport
 {
     // Provider authority declared in the manifest.
-    private const string Authority = "org.amneziageo.android.files";
 
     /// <summary>
     /// Регистрирует пути отправки в общем UI.
@@ -73,7 +72,7 @@ internal static class AndroidExport
             Directory.CreateDirectory(folder);
             var path = System.IO.Path.Combine(folder, Safe(name));
             System.IO.File.WriteAllBytes(path, content);
-            return FileProvider.GetUriForFile(context, Authority, new Java.IO.File(path));
+            return FileProvider.GetUriForFile(context, context.PackageName + ".files", new Java.IO.File(path));
         }
         catch (Exception ex)
         {

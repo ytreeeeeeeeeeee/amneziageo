@@ -4,6 +4,7 @@ using Android.App;
 using Android.Content;
 using AmneziaGeo.Android.Ui.Services;
 using AmneziaGeo.Cli;
+using AmneziaGeo.Decl;
 
 namespace AmneziaGeo.Android.Ui;
 
@@ -11,7 +12,7 @@ namespace AmneziaGeo.Android.Ui;
 /// Runs a console command that arrived as a broadcast and answers in the reply data.
 /// </summary>
 #if DEBUG_COMMANDS
-[BroadcastReceiver(Name = "org.amneziageo.android.CliReceiver", Exported = true, Enabled = true, Permission = ShellPermission)]
+[BroadcastReceiver(Name = BuildIdentity.AndroidPackage + ".CliReceiver", Exported = true, Enabled = true, Permission = ShellPermission)]
 [IntentFilter([CliReceiver.Action])]
 #endif
 public sealed class CliReceiver : BroadcastReceiver
@@ -19,7 +20,7 @@ public sealed class CliReceiver : BroadcastReceiver
     /// <summary>
     /// Action the broadcast carries.
     /// </summary>
-    public const string Action = "org.amneziageo.android.CLI";
+    public const string Action = BuildIdentity.AndroidPackage + ".CLI";
 
     /// <summary>
     /// Held by the adb shell and by no ordinary application.

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using AmneziaGeo.Cli;
 using AmneziaGeo.Ipc;
 
@@ -14,7 +15,7 @@ internal sealed class LinuxCliHost : ICliHost
     public const string SocketPath = "/tmp/CoreFxPipe_" + IpcContract.PipeName;
 
     /// <inheritdoc/>
-    public string ExeName => "amneziageo";
+    public string ExeName => BuildIdentity.LinuxPackage;
 
     /// <inheritdoc/>
     public string ExtraUsage => """

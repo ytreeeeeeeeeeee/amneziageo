@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Net.NetworkInformation;
 using AmneziaGeo.Routing;
@@ -13,7 +14,7 @@ namespace AmneziaGeo.Windows.App;
 /// </summary>
 internal sealed class LocalProxyService(SettingsStore settings, ILogger<LocalProxyService> logger) : BackgroundService
 {
-    private const string RuleName = "AmneziaGeo local proxy";
+    private const string RuleName = BuildIdentity.Label + " local proxy";
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(5);
 
     private readonly LocalProxyServer _server = new(new DirectProxyOutbound(), line => logger.LogInformation("{Line}", line));

@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using AmneziaGeo.Dal;
 using Avalonia;
 using System.Runtime.InteropServices;
@@ -10,7 +11,7 @@ namespace AmneziaGeo.Windows.Ui;
 public static partial class Program
 {
     // Stable taskbar identity.
-    private const string AppUserModelId = "AmneziaGeo.AmneziaGeo";
+    private const string AppUserModelId = BuildIdentity.Name + "." + BuildIdentity.Name;
 
     [STAThread]
     private static void Main(string[] args)
@@ -64,7 +65,7 @@ public static partial class Program
     {
         var path = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AmneziaGeo",
+            BuildIdentity.Name,
             "logs",
             "log.db");
         ClientLog.Open(path, ClientLog.UiSource);

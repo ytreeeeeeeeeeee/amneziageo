@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Net;
 
 namespace AmneziaGeo.Linux.App;
@@ -9,11 +10,11 @@ internal static class ResolvConf
 {
     private const string DefaultPath = "/etc/resolv.conf";
     private const string StubPath = "/run/systemd/resolve/resolv.conf";
-    private const string LinkMarker = "#amneziageo-link:";
+    private const string LinkMarker = "#" + BuildIdentity.LinuxPackage + "-link:";
 
     // A run that was killed cannot put the file back itself, so the copy waits in the library, which a reboot
     // leaves in place - the run directory of earlier agents does not.
-    private const string RuntimeBackup = "/run/amneziageo-resolv.bak";
+    private const string RuntimeBackup = "/run/" + BuildIdentity.LinuxPackage + "-resolv.bak";
 
     // The resolver file AMNEZIAGEO_RESOLV_CONF names instead of the machine's own.
     private static readonly string? CustomPath = Environment.GetEnvironmentVariable("AMNEZIAGEO_RESOLV_CONF") is { Length: > 0 } custom

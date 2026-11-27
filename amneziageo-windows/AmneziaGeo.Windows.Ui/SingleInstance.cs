@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Diagnostics;
 using System.Threading;
 using AmneziaGeo.Dal;
@@ -18,16 +19,16 @@ internal static class SingleInstance
 {
     // Per-session (Local\) names: one UI per user session. Handles held in static fields for the whole
     // process lifetime so the GC cannot collect them and drop the lock.
-    private const string MutexName = @"Local\AmneziaGeo.Ui.SingleInstance";
-    private const string ActivateEventName = @"Local\AmneziaGeo.Ui.Activate";
+    private const string MutexName = @"Local\" + BuildIdentity.Name + ".Ui.SingleInstance";
+    private const string ActivateEventName = @"Local\" + BuildIdentity.Name + ".Ui.Activate";
     // Signalled by a later "--update" launch (tray menu / balloon) so the running instance downloads the update.
-    private const string UpdateEventName = @"Local\AmneziaGeo.Ui.Update";
+    private const string UpdateEventName = @"Local\" + BuildIdentity.Name + ".Ui.Update";
     // Signalled by a later "--apply" launch (tray menu / balloon) so the running instance installs the download.
-    private const string ApplyEventName = @"Local\AmneziaGeo.Ui.Apply";
+    private const string ApplyEventName = @"Local\" + BuildIdentity.Name + ".Ui.Apply";
     // Signalled by a later "--takeover" launch (tray) so the running instance raises the tunnel-takeover prompt.
-    private const string TakeoverEventName = @"Local\AmneziaGeo.Ui.Takeover";
+    private const string TakeoverEventName = @"Local\" + BuildIdentity.Name + ".Ui.Takeover";
     // Set by the owning instance once an activation has actually surfaced the window.
-    private const string ActivatedEventName = @"Local\AmneziaGeo.Ui.Activated";
+    private const string ActivatedEventName = @"Local\" + BuildIdentity.Name + ".Ui.Activated";
 
     // How long a launch waits for that confirmation before opening a window itself, and how often it looks.
     private static readonly TimeSpan _activationTimeout = TimeSpan.FromSeconds(3);
@@ -152,7 +153,7 @@ internal static class SingleInstance
     {
         try
         {
-            foreach (var process in Process.GetProcessesByName("AmneziaGeo.Windows.Ui"))
+            foreach (var process in Process.GetProcessesByNameBuildIdentity.WindowsUiProcess)
             {
                 using (process)
                 {
@@ -180,7 +181,7 @@ internal static class SingleInstance
         try
         {
             var pids = new List<int>();
-            foreach (var process in Process.GetProcessesByName("AmneziaGeo.Windows.Ui"))
+            foreach (var process in Process.GetProcessesByNameBuildIdentity.WindowsUiProcess)
             {
                 using (process)
                 {

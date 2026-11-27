@@ -1,3 +1,4 @@
+using AmneziaGeo.Decl;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Net;
@@ -17,13 +18,13 @@ namespace AmneziaGeo.Linux.App;
 /// </summary>
 internal sealed class AppTunnel : IDisposable
 {
-    private const string CgroupName = "amneziageo";
-    private const string Table = "51820";
-    private const string AppTable = "51823";
+    private const string CgroupName = BuildIdentity.LinuxPackage;
+    private const string Table = BuildIdentity.IsTest ? "52820" : "51820";
+    private const string AppTable = BuildIdentity.IsTest ? "52823" : "51823";
     private const string Mark = SteeringRules.Mark;
     private const string AppMark = SteeringRules.AppMark;
     private const string NftTable = SteeringRules.Table;
-    private const int RulePriority = 5000;
+    private const int RulePriority = BuildIdentity.IsTest ? 6000 : 5000;
 
     private readonly string _iface;
     private readonly AppImages _images;
@@ -458,7 +459,7 @@ internal sealed class AppTunnel : IDisposable
     // the physical link, and the peer answers only the address the tunnel carries.
     private async Task<bool> MarkAsync(CancellationToken ct)
     {
-        var path = Path.Combine(Path.GetTempPath(), "amneziageo-apps.nft");
+        var path = Path.Combine(Path.GetTempPath(), BuildIdentity.LinuxPackage + "-apps.nft");
         var text = SteeringRules.Marks(_iface, _images.Empty ? null : CgroupName, _ranges, _allUdp, _endpoint,
             [.. _spared.Select(GeoIpRanges.Format)], _past);
         try
@@ -493,7 +494,7 @@ internal sealed class AppTunnel : IDisposable
     // Hands netfilter the lines in one go.
     private bool Load(string text)
     {
-        var path = Path.Combine(Path.GetTempPath(), "amneziageo-ranges.nft");
+        var path = Path.Combine(Path.GetTempPath(), BuildIdentity.LinuxPackage + "-ranges.nft");
         try
         {
             File.WriteAllText(path, text);

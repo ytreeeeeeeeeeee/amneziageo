@@ -1027,7 +1027,7 @@ internal sealed partial class GeneralViewModel : ViewModelBase
             return;
         }
 
-        var exe = Path.Combine(AppContext.BaseDirectory, "AmneziaGeo.Windows.App.exe");
+        var exe = Path.Combine(AppContext.BaseDirectory, BuildIdentity.WindowsAppProcess + ".exe");
         try
         {
             Process.Start(new ProcessStartInfo(exe)
