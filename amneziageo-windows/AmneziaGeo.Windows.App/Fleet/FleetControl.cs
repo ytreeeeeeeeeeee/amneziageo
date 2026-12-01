@@ -571,7 +571,7 @@ internal sealed class FleetControl(FleetLive live) : TunnelDutyRoster
     }
 
     /// <summary>
-    /// What a tunnel carries of the addressed rules: it moves only while its own share does.
+    /// Tracks all destinations that can change the winner of a shared rule.
     /// </summary>
     public long StampOf(string name)
     {
@@ -580,10 +580,13 @@ internal sealed class FleetControl(FleetLive live) : TunnelDutyRoster
         lock (_gate)
         {
             var hash = new HashCode();
+            hash.Add(ResolveAvailableLocked(RuleTarget.Default, roundTrips, fallen), StringComparer.Ordinal);
             foreach (var key in _targets.Keys.Order(StringComparer.Ordinal))
             {
                 hash.Add(key, StringComparer.Ordinal);
-                hash.Add(ShareOfLocked(key, name, roundTrips, fallen));
+                var route = _targets[key];
+                hash.Add(ResolveAvailableLocked(route.Target, roundTrips, fallen), StringComparer.Ordinal);
+                hash.Add(ResolveAvailableLocked(route.Fallback, roundTrips, fallen), StringComparer.Ordinal);
             }
 
             return hash.ToHashCode();
@@ -669,6 +672,33 @@ internal sealed class FleetControl(FleetLive live) : TunnelDutyRoster
         lock (_gate)
         {
             return _wanted.Contains(name) ? _wanted.ToArray() : [.. _wanted, name];
+        }
+    }
+
+    /// <inheritdoc/>
+    public override async Task<IReadOnlyList<RoutingRuleSource>> ShareSetAsync(IStateStore store, string name,
+        IReadOnlyList<RoutingRuleSource> sources, CancellationToken ct)
+    {
+        var limits = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+        foreach (var member in Wanted)
+        {
+            var text = await store.GetConfigTextAsync(member, ct);
+            if ((await ServerOfferStore.ReadAsync(store, member, text, ct)).PresetsOnly)
+            {
+                var limit = await ServerListsOnly.OfAsync(store, member, text, ct);
+                limits[member] = limit?.Lists.ToHashSet() ?? [];
+            }
+        }
+        var roundTrips = live.RoundTrips();
+        var fallen = Standing(live.Fallen(), name);
+        lock (_gate)
+        {
+            return ShareSet(name, sources, TargetOfLocked, (id, target) =>
+            {
+                var resolved = ResolveAvailableLocked(target, roundTrips, fallen);
+                return resolved is null
+                    || (limits.TryGetValue(resolved, out var allowed) && !allowed.Contains(id)) ? null : resolved;
+            });
         }
     }
 
@@ -857,22 +887,10 @@ internal sealed class FleetControl(FleetLive live) : TunnelDutyRoster
         return true;
     }
 
-    // How one rule reads on a tunnel: its own, kept off the tunnel, dropped, or somebody else's.
-    private int ShareOfLocked(string key, string name, IReadOnlyDictionary<string, int> roundTrips, IReadOnlySet<string> fallen)
+    private string? ResolveAvailableLocked(RuleTarget target, IReadOnlyDictionary<string, int> roundTrips, IReadOnlySet<string> fallen)
     {
-        var route = _targets[key];
-        var rides = ResolveLocked(route.Target, roundTrips, fallen) ?? ResolveLocked(route.Fallback, roundTrips, fallen);
-        if (string.Equals(rides, name, StringComparison.Ordinal))
-        {
-            return 1;
-        }
-
-        if (rides == RuleTarget.Block)
-        {
-            return 2;
-        }
-
-        return rides == RuleTarget.Direct ? 3 : 0;
+        var destination = ResolveLocked(target, roundTrips, fallen);
+        return destination is not null && !fallen.Contains(destination) ? destination : null;
     }
 
     private RuleRoute TargetOfLocked(string key)

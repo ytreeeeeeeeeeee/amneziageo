@@ -49,7 +49,19 @@ public sealed class RoutingNamesTests : IDisposable
 
         Assert.Equal(Exit.Ok, await RoutingCommands.RunAsync(link, ["use", key]));
 
-        Assert.Equal([IpcContract.OpAssignRouting, id], link.Sent[^1]);
+        Assert.Equal([IpcContract.OpEditRoutingSelection, "use", id], link.Sent[^1]);
+    }
+
+    [Theory]
+    [InlineData("use")]
+    [InlineData("disuse")]
+    public async Task SetEdit_SendsEveryUnambiguousMatchOnce(string action)
+    {
+        var link = new Link();
+        Assert.Equal(Exit.Ok, await RoutingCommands.RunAsync(link, [action, "8", "main", "absent", "home", "9"]));
+        Assert.Equal([IpcContract.OpEditRoutingSelection, action, "8", "9"], Assert.Single(link.Sent));
+        Assert.Contains("not found", _console.ToString(), StringComparison.Ordinal);
+        Assert.Contains("ids 6, 8", _console.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -80,7 +92,7 @@ public sealed class RoutingNamesTests : IDisposable
     [InlineData("use main")]
     [InlineData("show main")]
     [InlineData("set main")]
-    [InlineData("add main proxy|cidr:10.0.0.0/24")]
+    [InlineData("add-rule main proxy|cidr:10.0.0.0/24")]
     [InlineData("delete-rule main proxy|cidr:10.0.0.0/24")]
     [InlineData("remove main")]
     [InlineData("update main")]

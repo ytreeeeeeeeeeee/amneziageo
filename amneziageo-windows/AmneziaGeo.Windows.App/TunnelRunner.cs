@@ -246,17 +246,19 @@ internal sealed class TunnelRunner(
         // Routing list owns DNS/exclusions/AllUdp/IPv6/global-proxy when assigned; else per-config defaults.
         // Loaded early because the IPv6 opt-in below gates the v6-strip, and the global-proxy flag decides split.
         var activeRoutingListId = await store.GetActiveRoutingListIdAsync(name);
-        var routingSettings = activeRoutingListId is long activeListId
+        var routingSettings = geo?.AppliedSet?.Settings ?? (activeRoutingListId is long activeListId
             ? await store.GetRoutingSettingsAsync(activeListId)
-            : null;
+            : null);
         // The assigned list's Direct/Block buckets (its Proxy bucket already rode the projection into geo).
-        var activeList = activeRoutingListId is long bucketListId
+        var activeList = geo?.AppliedList() ?? (activeRoutingListId is long bucketListId
             ? await store.GetRoutingListAsync(bucketListId)
-            : null;
+            : null);
 
         // A program the list names stands for what this machine found for it last; the search runs again behind the
         // connect, and what it finds is put in force on the tunnel standing.
-        var namesApps = activeList is not null && AppFinds.NamesOf(activeList.Rules).Count > 0;
+        var namesApps = geo?.AppliedSet is { } set
+            ? set.Sources.Any(s => AppFinds.NamesOf(s.Rules).Count > 0)
+            : activeList is not null && AppFinds.NamesOf(activeList.Rules).Count > 0;
         if (activeList is not null)
         {
             activeList = await AppFinds.ExpandListAsync(store, activeList);
@@ -680,7 +682,10 @@ internal sealed class TunnelRunner(
         _standingBasis = new StandingBasis(geoSplit, ownNetworks, new HashSet<string>(resolverRoutes, StringComparer.Ordinal), [.. pinnedRoutes], inboundRoutes, inboundAddresses);
         _standing = standing;
         pinnedRoutes.AddRange(inboundReturn);
-        var routing = new RoutingCache(applier, liveDestinations, geoSplit, proxyRanges, listDirect, blockRoutes, appSettings.RouteTtlSeconds, loggerFactory.CreateLogger<RoutingCache>(), pinnedRoutes, duties.CarriesDefault);
+        var routing = new RoutingCache(applier, liveDestinations, geoSplit, proxyRanges, listDirect, blockRoutes, appSettings.RouteTtlSeconds, loggerFactory.CreateLogger<RoutingCache>(), pinnedRoutes, duties.CarriesDefault)
+        {
+            DomainRulesFirst = geo?.AppliedSet is not null,
+        };
         routing.Spare(TunnelAddressCheck.Expected(WgConfigEditor.GetAddresses(config)));
         routing.Stand(aroundLocal.Kept);
         // What the previous session used most is taken back from the store: the verdicts an address settled are
@@ -851,7 +856,7 @@ internal sealed class TunnelRunner(
         // The names the network of the machine answers leave by the routing table, over plain DNS, and follow it when
         // the machine moves to another network.
         var networkAnswers = vpnDns.Network;
-        var proxy = StartProxy(trackDomains ? domains : [], blockDomains, stripV6, geoSplit, tunnelResolver, localResolver, lanResolvers, exclusionDomains, directDomains, tracker, appDns, passDns, routing, duties.HoldsResolver, networkAnswers ? () => null : TunnelInterface, networkAnswers ? AmneziaGeo.Ipc.DnsTransports.Plain : appSettings.DnsTransport, appSettings.RouteTtlSeconds, networkAnswers);
+        var proxy = StartProxy(trackDomains || routing.DomainRulesFirst ? domains : [], blockDomains, stripV6, geoSplit, tunnelResolver, localResolver, lanResolvers, exclusionDomains, directDomains, tracker, appDns, passDns, routing, duties.HoldsResolver, networkAnswers ? () => null : TunnelInterface, networkAnswers ? AmneziaGeo.Ipc.DnsTransports.Plain : appSettings.DnsTransport, appSettings.RouteTtlSeconds, networkAnswers);
         session.SetProxy(proxy);
 
         // The names kept on the own network with these suffixes.
@@ -2110,7 +2115,7 @@ internal sealed class TunnelRunner(
             var alongside = new List<uint>();
             foreach (var peer in TunnelPaths.Peers(await store.GetSettingAsync(TunnelPaths.PeersKey(name), ct)))
             {
-                if (!string.Equals(peer, name, StringComparison.Ordinal) && routes.FindInterfaceIndex(peer) is { } sibling)
+                if (!string.Equals(peer, name, StringComparison.Ordinal) && routes.FindTunnelIndex(peer) is { } sibling)
                 {
                     alongside.Add(sibling);
                 }
@@ -2148,7 +2153,7 @@ internal sealed class TunnelRunner(
 
             lent = new FleetLentNames(store, name, loggerFactory.CreateLogger<FleetLentNames>());
             await lent.ReloadAsync(ct);
-            proxy.SetLentNames(lent.Owner, lent.CarryAsync);
+            proxy.SetLentNames(host => lent.Owner(host, null), lent.CarryAsync, lent.Owner);
             _lent = lent;
             return true;
         }
@@ -2194,7 +2199,8 @@ internal sealed class TunnelRunner(
             // Read before the rebuild: these are the destinations a rule by name has to be applied to.
             var held = routing.Snapshot();
             var aroundLocal = PrivateNetworks.AroundLocal(current.Routes, routes.LocalSubnets());
-            var edited = await store.GetRoutingListAsync(current.ListId, ct).ConfigureAwait(false);
+            var edited = (await store.GetActiveTunnelGeoAsync(tunnelName, ct))?.AppliedList()
+                ?? await store.GetRoutingListAsync(current.ListId, ct).ConfigureAwait(false);
             if (edited is not null)
             {
                 session.SetListName(edited.Name);
@@ -2424,7 +2430,7 @@ internal sealed class TunnelRunner(
             var alongside = new List<uint>();
             foreach (var peer in peers)
             {
-                if (routes.FindInterfaceIndex(peer) is { } sibling)
+                if (routes.FindTunnelIndex(peer) is { } sibling)
                 {
                     alongside.Add(sibling);
                 }

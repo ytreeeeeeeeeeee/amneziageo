@@ -116,6 +116,7 @@ public sealed class RoutingCache
     private readonly ILiveDestinations _live;
     private readonly bool _split;
     private readonly bool _carriesDefault;
+    public bool DomainRulesFirst { get; init; }
     // The direct ranges of a full tunnel stand in the routes of the machine.
     private readonly bool _directStanding;
     private long _idleTtlMs;
@@ -408,7 +409,12 @@ public sealed class RoutingCache
         existing.Rules = rules.Generation;
 
         // An adopted address belongs to the domain tracker; the two must not install competing routes for it.
-        if (existing.Plan == RoutePlan.External || (existing.Verdict == verdict && !Replanned(rules, existing)))
+        var replacesApp = DomainRulesFirst && existing.ByApp;
+        if (replacesApp)
+        {
+            existing.ByApp = false;
+        }
+        if (existing.Plan == RoutePlan.External || (!replacesApp && existing.Verdict == verdict && !Replanned(rules, existing)))
         {
             if (!Installed(existing))
             {
@@ -762,8 +768,8 @@ public sealed class RoutingCache
                 Address = address,
                 Numeric = value,
                 Verdict = verdict,
-                Plan = Decide(rules, verdict, value, route.ByApp),
-                ByApp = route.ByApp,
+                Plan = Decide(rules, verdict, value, route.ByApp && !(DomainRulesFirst && carried is not null)),
+                ByApp = route.ByApp && !(DomainRulesFirst && carried is not null),
                 ByName = carried is not null,
                 Rules = rules.Generation,
                 LastTouch = now - (long)Math.Max((stamp - route.SeenAt).TotalMilliseconds, 0),
@@ -1056,7 +1062,7 @@ public sealed class RoutingCache
     private void Promote(Entry entry, long now)
     {
         var wanted = CarriesEverything ? RoutePlan.Bypass : RoutePlan.Tunnel;
-        if (entry.Plan == wanted || entry.Plan is RoutePlan.Drop or RoutePlan.External
+        if ((DomainRulesFirst && entry.ByName) || entry.Plan == wanted || entry.Plan is RoutePlan.Drop or RoutePlan.External
             || (!CarriesEverything && entry.Plan is RoutePlan.Tunnel)
             || Volatile.Read(ref _local).Contains(entry.Numeric))
         {
@@ -1112,12 +1118,17 @@ public sealed class RoutingCache
         {
             var entry = pair.Value;
             entry.Rules = rules.Generation;
-            if (entry.Plan == RoutePlan.External || entry.ByApp)
+            if (entry.Plan == RoutePlan.External)
             {
                 continue;
             }
 
             var named = byName?.Invoke(entry.Address) ?? RouteVerdict.None;
+            if (entry.ByApp && (!DomainRulesFirst || named == RouteVerdict.None))
+            {
+                continue;
+            }
+            entry.ByApp = false;
             entry.ByName = named != RouteVerdict.None;
             var verdict = entry.ByName ? named : Evaluate(rules, entry.Numeric);
             if (verdict == entry.Verdict && !Replanned(rules, entry))

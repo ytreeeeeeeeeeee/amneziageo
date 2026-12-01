@@ -1,6 +1,10 @@
 using AmneziaGeo.Dal;
 using AmneziaGeo.Decl;
+using AmneziaGeo.Geo;
+using AmneziaGeo.Ipc.Fleet;
+using AmneziaGeo.Routing;
 using AmneziaGeo.Windows.App;
+using AmneziaGeo.Windows.App.Fleet;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -127,6 +131,95 @@ public sealed class MultiUserStoreTests : IAsyncLifetime
         await MachineMigration.SplitLegacyAsync(_machine, _user, NullLogger.Instance);
 
         Assert.Single(await _machine.ListGeoSourcesAsync());
+    }
+
+    [Theory]
+    [InlineData("auto")]
+    [InlineData("best")]
+    public async Task CompareResolvedTunnelsBeforeUsingFallbacks(string mode)
+    {
+        var fleet = new FleetControl(new FleetLive());
+        fleet.Add("AMS");
+        fleet.Add("WAW");
+        fleet.SetRole("AMS", TunnelRoles.Primary);
+        var rule = new GeoRule(GeoRuleKind.Domain, "github.com");
+        RoutingRuleSource[] sources = [new(1, "Work", [rule]), new(2, "Video", [rule])];
+        fleet.SetTarget(FleetTargets.Key(1, GeoConfigurator.Format(rule)), RuleRoute.Parse("WAW,block"));
+        fleet.SetTarget(FleetTargets.Key(2, GeoConfigurator.Format(rule)), RuleRoute.Parse($"{mode},direct"));
+
+        async Task<IEnumerable<long>> Contributors(string config)
+        {
+            var share = await fleet.ShareSetAsync(_scoped, config, sources, CancellationToken.None);
+            return share.Where(s => s.Matches!.Count > 0).Select(s => s.Id).ToArray();
+        }
+
+        Assert.Equal([2L], await Contributors("AMS"));
+        Assert.Empty(await Contributors("WAW"));
+        Array.Reverse(sources);
+        Assert.Equal([2L], await Contributors("AMS"));
+        fleet.Remove("AMS");
+        Assert.Equal([2L, 1L], await Contributors("WAW"));
+        fleet.Remove("WAW");
+        var fallback = await fleet.ShareSetAsync(_scoped, "AMS", sources, CancellationToken.None);
+        var match = Assert.Single(fallback.SelectMany(s => s.Matches!));
+        Assert.Equal(rule with { Role = RouteRole.Block }, match.Effective);
+
+        fleet.SetTarget(FleetTargets.Key(1, GeoConfigurator.Format(rule)), RuleRoute.Parse("WAW,AMS"));
+        fleet.SetTarget(FleetTargets.Key(2, GeoConfigurator.Format(rule)), RuleRoute.Parse("AMS,WAW"));
+        Assert.Empty(await Contributors("AMS"));
+        fleet.Add("AMS");
+        Assert.Equal([2L], await Contributors("AMS"));
+    }
+
+    [Fact]
+    public async Task SetProjectionCombinesRulesSettingsAndSourcesAndKeepsWorkingSetOnFailure()
+    {
+        await _user.InitializeRoutingSelectionAsync();
+        var geo = new GeoConfigurator(_scoped, new WindowsGeoFileStore());
+        var work = await geo.ApplyToRoutingListAsync(0, "Work",
+            ["block|domain:github.com", "direct|cidr:1.1.1.1/32"]);
+        var video = await geo.ApplyToRoutingListAsync(0, "Video",
+            ["proxy|domain:github.com", "proxy|domain:api.github.com", "direct|cidr:1.1.1.1/32"]);
+        await _scoped.SetRoutingSettingsAsync(new RoutingSettings(work, "10.0.0.0/8", true, "split", false));
+        await _scoped.SetRoutingSettingsAsync(new RoutingSettings(video, "example.org", false, "full", true));
+        await _user.SetRoutingMembershipAsync([video], true);
+        await _user.SetRoutingEnabledAsync(true);
+
+        Task Project(IReadOnlyList<long>? ids = null) => RoutingProjection.ProjectAsync(_scoped, geo,
+            new TunnelDutyRoster(), "AMS", NullLogger.Instance, CancellationToken.None, ids);
+        await Project();
+        var projection = (await _scoped.GetActiveTunnelGeoAsync("AMS"))!;
+        var list = projection.AppliedList()!;
+        var set = projection.AppliedSet!;
+        Assert.True(set.Settings.UseGlobalProxy);
+        Assert.True(set.Settings.AllUdp);
+        Assert.Contains("example.org", set.Settings.Exclusions);
+        Assert.Contains("10.0.0.0/8", set.Settings.Exclusions);
+        Assert.Equal(RouteVerdict.Block, NameRules.Of(list).Verdict("github.com"));
+        Assert.Equal(RouteVerdict.Proxy, NameRules.Of(list).Verdict("api.github.com"));
+        var unfolded = await geo.UnfoldEachAsync(list.Rules);
+        var report = await new TargetInspector(list, false, sources: set.Sources, expanded: unfolded)
+            .InspectAsync("1.1.1.1", "AMS", new TargetProbes(), CancellationToken.None);
+        var origin = Assert.Single(report.Facts, f => f.Kind == "source");
+        Assert.Contains("1.1.1.1", origin.Name);
+        Assert.Contains("Work", origin.Detail);
+        Assert.Contains("Video", origin.Detail);
+
+        await _scoped.SetRoutingSettingsAsync(new RoutingSettings(video, "example.org", false, "split", false));
+        await _user.SetRoutingEnabledAsync(false);
+        await Project([]);
+        Assert.True((await _scoped.GetActiveTunnelGeoAsync("AMS"))!.AppliedSet!.Settings.UseGlobalProxy);
+        await _user.SetRoutingEnabledAsync(true);
+
+        var revision = await _scoped.GetActiveRoutingListGenerationAsync("AMS");
+        await _scoped.RemoveRoutingListAsync(video);
+        await Project([work, video]);
+        Assert.Equal("Video", RoutingProjection.Errors(_user)["AMS"]);
+        Assert.Equal(revision, await _scoped.GetActiveRoutingListGenerationAsync("AMS"));
+        Assert.Equal([work, video], (await _scoped.GetActiveTunnelGeoAsync("AMS"))!.AppliedSet!.Sources.Select(s => s.Id));
+        await Project();
+        Assert.Empty(RoutingProjection.Errors(_user));
+        Assert.Equal(work, Assert.Single((await _scoped.GetActiveTunnelGeoAsync("AMS"))!.AppliedSet!.Sources).Id);
     }
 
     private static void TryDelete(string path)

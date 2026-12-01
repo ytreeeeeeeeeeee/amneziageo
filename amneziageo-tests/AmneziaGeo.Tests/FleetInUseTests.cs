@@ -31,6 +31,32 @@ public sealed class FleetInUseTests
         Assert.Equal([true, true, false], Used(catalogue));
     }
 
+    [Fact]
+    public async Task SelectingAnAlreadyConnectedReserveKeepsItConnected()
+    {
+        var link = new Silent();
+        var host = new MainWindowViewModel(link, new UiPreferences());
+        var snapshot = Snapshot(wanted: ["reserve"], resume: []) with
+        {
+            BoundTarget = "primary",
+            BoundStatus = ConnectionStatus.Connected,
+            Active = true,
+        };
+        host.Config.Apply(snapshot);
+        host.Home.Apply(snapshot);
+        var reserve = Assert.Single(host.Config.Configs, row => row.Name == "reserve");
+        Assert.Equal(ConnectionStatus.Connected, reserve.Status);
+        Assert.True(host.Home.IsTunnelActive);
+        Assert.Equal("primary", host.Home.BoundTarget);
+        link.Sent.Clear();
+
+        await host.Home.UseConfigAsync(reserve);
+
+        Assert.Same(reserve, host.Home.ActiveConfig);
+        Assert.Equal(ConnectionStatus.Connected, reserve.Status);
+        Assert.DoesNotContain(link.Sent, command => command.Op is FleetOps.Connect or FleetOps.Disconnect);
+    }
+
     private static FleetConfigViewModel Catalogue(IAgentConnection link, StatusSnapshot snapshot)
     {
         var host = new MainWindowViewModel(link, new UiPreferences());
@@ -84,6 +110,8 @@ public sealed class FleetInUseTests
     // Answers every command without doing anything.
     private sealed class Silent : IAgentConnection
     {
+        public List<IpcCommand> Sent { get; } = [];
+
         public event Action? Connected
         {
             add { }
@@ -106,7 +134,11 @@ public sealed class FleetInUseTests
         {
         }
 
-        public Task<IpcAck> SendCommandAsync(IpcCommand command) => Task.FromResult(new IpcAck(true, string.Empty));
+        public Task<IpcAck> SendCommandAsync(IpcCommand command)
+        {
+            Sent.Add(command);
+            return Task.FromResult(new IpcAck(true, string.Empty));
+        }
 
         public Task<IpcAck> SendCommandRawAsync(IpcCommand command) => SendCommandAsync(command);
 

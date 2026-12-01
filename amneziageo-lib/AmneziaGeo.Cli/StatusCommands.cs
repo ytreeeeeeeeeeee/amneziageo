@@ -142,6 +142,11 @@ internal static class StatusCommands
 
     private static string RoutingLabel(StatusSnapshot snapshot)
     {
+        if (snapshot.RoutingSelection is { } saved)
+        {
+            return saved.Enabled ? string.Join(", ", (snapshot.RoutingLists ?? [])
+                .Where(list => saved.ListIds.Contains(list.Id)).Select(list => list.Name)) : "off";
+        }
         if (snapshot.SelectedRoutingList is not { } id)
         {
             return "off";

@@ -92,6 +92,9 @@ public static class CliRunner
     public static string Usage(ICliHost host)
     {
         var extra = host.ExtraUsage.Length > 0 ? host.ExtraUsage.TrimEnd() + "\n\n" : string.Empty;
+        var routingSelection = OperatingSystem.IsWindows()
+            ? "routing use <id|name> [<id|name>...]\n  routing disuse <id|name> [<id|name>...]\n  routing enable\n  routing disable"
+            : "routing use <id|name|none>";
         return $"""
             {host.ExeName} - console client of the AmneziaGeo agent.
 
@@ -142,11 +145,11 @@ public static class CliRunner
 
             routing lists
               routing list
-              routing use <id|name|none>
+              {routingSelection}
               routing show <id|name>
               routing create <name> [rule...]
               routing set <id|name> [rule...]       replace every rule
-              routing add <id|name> <rule...>       append rules; a listed token takes the new role
+              routing {RoutingCommands.AddRuleCommand} <id|name> <rule...>       append rules; a listed token takes the new role
               routing delete-rule <id|name> <rule...>
               routing remove <id|name>
               routing update <id|name>              take the newer version its server handed out

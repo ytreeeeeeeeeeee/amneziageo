@@ -230,7 +230,10 @@ internal sealed partial class FleetConnectionViewModel : ConnectionViewModel
             await WaitForMemberDownAsync(card);
         }
 
-        await DialAsync(row);
+        if (row.Status is not (ConnectionStatus.Connected or ConnectionStatus.Connecting))
+        {
+            await DialAsync(row, raise: true);
+        }
     }
 
     // Поднятые серверы набора, кроме названного.

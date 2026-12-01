@@ -1,5 +1,6 @@
 using AmneziaGeo.Decl;
 using AmneziaGeo.Geo;
+using AmneziaGeo.Routing;
 using AmneziaGeo.Windows.App.Fleet;
 using Xunit;
 
@@ -16,8 +17,8 @@ public sealed class FleetLentNamesTests
     {
         var owners = new List<FleetLentOwner>
         {
-            new("bravo", new DomainMatcher([new GeoDomain(GeoDomainKind.Domain, "youtube.com")])),
-            new("charlie", new DomainMatcher([new GeoDomain(GeoDomainKind.Full, "rutracker.org")])),
+            new("bravo", new NameRules([new GeoDomain(GeoDomainKind.Domain, "youtube.com")], [], [])),
+            new("charlie", new NameRules([new GeoDomain(GeoDomainKind.Full, "rutracker.org")], [], [])),
         };
 
         Assert.Equal("bravo", FleetLentNames.OwnerOf(owners, "www.youtube.com"));
@@ -27,5 +28,15 @@ public sealed class FleetLentNamesTests
         Assert.Null(FleetLentNames.OwnerOf(owners, "example.com"));
         Assert.Null(FleetLentNames.OwnerOf(owners, "forum.rutracker.org"));
         Assert.Null(FleetLentNames.OwnerOf([], "www.youtube.com"));
+    }
+
+    [Fact]
+    public void NarrowerRuleOnPeerWinsButEqualBlockStaysLocal()
+    {
+        var peer = new FleetLentOwner("WAW", new NameRules([new GeoDomain(GeoDomainKind.Domain, "api.github.com", true)], [], []));
+        Assert.Equal("WAW", FleetLentNames.OwnerOf([peer], "api.github.com",
+            new NameMatch(RouteVerdict.Block, GeoDomainKind.Domain, "github.com", true)));
+        Assert.Null(FleetLentNames.OwnerOf([peer], "api.github.com",
+            new NameMatch(RouteVerdict.Block, GeoDomainKind.Domain, "api.github.com", true)));
     }
 }

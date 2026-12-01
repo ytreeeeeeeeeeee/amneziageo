@@ -44,6 +44,31 @@ public sealed class NameRules
     /// </summary>
     public RouteVerdict Verdict(string name) => Match(name)?.Verdict ?? RouteVerdict.None;
 
+    /// <summary>Compares matches from different projections using the same precedence as Match.</summary>
+    public static int Compare(NameMatch left, NameMatch right)
+    {
+        static int Kind(NameMatch match) => match.Named ? 4 : match.Kind switch
+        {
+            GeoDomainKind.Full => 3,
+            GeoDomainKind.Domain => 2,
+            GeoDomainKind.Plain => 1,
+            _ => 0,
+        };
+
+        var kind = Kind(left).CompareTo(Kind(right));
+        if (kind != 0)
+        {
+            return kind;
+        }
+
+        if (left.Kind is GeoDomainKind.Domain or GeoDomainKind.Plain && left.Value.Length != right.Value.Length)
+        {
+            return left.Value.Length.CompareTo(right.Value.Length);
+        }
+
+        return Rank(left.Verdict).CompareTo(Rank(right.Verdict));
+    }
+
     /// <summary>
     /// The rule that decides the name, or null.
     /// </summary>

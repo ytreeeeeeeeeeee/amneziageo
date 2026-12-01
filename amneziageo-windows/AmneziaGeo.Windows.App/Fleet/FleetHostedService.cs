@@ -346,8 +346,7 @@ internal sealed class FleetHostedService(
         }
     }
 
-    // Hands every tunnel of the set the ones standing alongside it and has them square their leak protection with
-    // the new list. A tunnel that came up after the one carrying the machine was armed is let through it here.
+    // Refreshes leak protection and DNS ownership after publishing the new peers to every tunnel.
     private async Task SquarePeersAsync(CancellationToken ct)
     {
         var standing = _members.Keys.ToArray();
@@ -359,7 +358,11 @@ internal sealed class FleetHostedService(
 
         foreach (var name in standing)
         {
-            _ = Task.Run(() => RuntimeSnapshotPipe.Send(name, RuntimeSnapshotPipe.OpPeers, logger), CancellationToken.None);
+            _ = Task.Run(() =>
+            {
+                RuntimeSnapshotPipe.Send(name, RuntimeSnapshotPipe.OpPeers, logger);
+                RuntimeSnapshotPipe.Send(name, RuntimeSnapshotPipe.OpLent, logger);
+            }, CancellationToken.None);
         }
     }
 
@@ -371,7 +374,9 @@ internal sealed class FleetHostedService(
         {
             var before = await AppsOfAsync(member.Name, ct);
             var stood = await RangesOfAsync(member.Name, ct);
-            await RoutingProjection.ProjectAsync(store, geo, fleet, member.Name, logger, ct);
+            var current = await store.GetActiveTunnelGeoAsync(member.Name, ct);
+            await RoutingProjection.ProjectAsync(store, geo, fleet, member.Name, logger, ct,
+                current?.AppliedSet?.Sources.Select(s => s.Id).ToArray() ?? []);
             if (!(await AppsOfAsync(member.Name, ct)).SetEquals(before))
             {
                 logger.LogInformation("{Name}: the app rules addressed to it changed, so it is connected again to take them up", member.Name);
@@ -429,7 +434,7 @@ internal sealed class FleetHostedService(
         }
 
         var listId = await store.GetActiveRoutingListIdAsync(name, ct);
-        var list = listId is null ? null : await store.GetRoutingListAsync(listId.Value, ct);
+        var list = projected.AppliedList() ?? (listId is null ? null : await store.GetRoutingListAsync(listId.Value, ct));
         var named = GeoMaterializer.NamedRanges(list?.Rules ?? projected.Rules, RouteRole.Proxy, projected.Routes);
         return new HashSet<string>(named, StringComparer.Ordinal);
     }

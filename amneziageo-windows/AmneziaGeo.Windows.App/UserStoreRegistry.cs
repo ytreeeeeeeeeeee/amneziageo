@@ -14,7 +14,7 @@ internal sealed class UserStoreRegistry
     /// <summary>
     /// Returns the initialized state store for a user data root, opening it once.
     /// </summary>
-    public IStateStore GetOrOpen(string userRoot)
+    public SqliteStateStore GetOrOpen(string userRoot)
     {
         var key = Normalize(userRoot);
         return _stores.GetOrAdd(key, root => new Lazy<SqliteStateStore>(() => Open(root))).Value;
@@ -41,6 +41,7 @@ internal sealed class UserStoreRegistry
         Directory.CreateDirectory(root);
         var store = new SqliteStateStore(Path.Combine(root, "state.db"));
         store.InitializeAsync().GetAwaiter().GetResult();
+        store.InitializeRoutingSelectionAsync().GetAwaiter().GetResult();
         return store;
     }
 

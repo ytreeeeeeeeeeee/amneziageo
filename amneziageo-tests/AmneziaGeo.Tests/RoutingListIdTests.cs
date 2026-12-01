@@ -24,6 +24,44 @@ public sealed class RoutingListIdTests : IDisposable
     }
 
     [Fact]
+    public async Task WindowsSet_MigratesTheSelectedIdAndRemembersEditsWhileDisabled()
+    {
+        var store = await OpenAsync();
+        var a = await store.SaveRoutingListAsync(List("a", "10.1.0.0/16"));
+        var b = await store.SaveRoutingListAsync(List("b", "10.2.0.0/16"));
+        await store.SetSelectedRoutingListAsync(a);
+        await store.InitializeRoutingSelectionAsync();
+        var selection = await store.GetRoutingSelectionAsync();
+        Assert.True(selection.Enabled);
+        Assert.Equal([a], selection.ListIds);
+        Assert.True(await store.SetRoutingEnabledAsync(false));
+        await store.SetRoutingMembershipAsync([b, b], true);
+        await store.SetRoutingMembershipAsync([a], false);
+        await store.InitializeRoutingSelectionAsync();
+        selection = await store.GetRoutingSelectionAsync();
+        Assert.False(selection.Enabled);
+        Assert.Equal([b], selection.ListIds);
+        Assert.True(await store.SetRoutingEnabledAsync(true));
+        await store.RemoveRoutingListAsync(b);
+        selection = await store.GetRoutingSelectionAsync();
+        Assert.False(selection.Enabled);
+        Assert.Empty(selection.ListIds);
+    }
+
+    [Fact]
+    public async Task WindowsSet_FirstListJoinsWithoutEnablingRouting()
+    {
+        var store = await OpenAsync();
+        await store.InitializeRoutingSelectionAsync();
+        Assert.False(await store.SetRoutingEnabledAsync(true));
+        var first = await store.SaveRoutingListAsync(List("a", "10.1.0.0/16"));
+        await store.SaveRoutingListAsync(List("b", "10.2.0.0/16"));
+        var selection = await store.GetRoutingSelectionAsync();
+        Assert.Equal([first], selection.ListIds);
+        Assert.False(selection.Enabled);
+    }
+
+    [Fact]
     public async Task TwoListsUnderOneName_LiveSideBySide()
     {
         var store = await OpenAsync();

@@ -34,6 +34,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
 
     // One search of the programs of the machine at a time.
     private readonly SemaphoreSlim _finding = new(1, 1);
+    private readonly SemaphoreSlim _editingSelection = new(1, 1);
     private ConfigRepository configRepo => CurrentScope.ConfigRepo;
     private GeoConfigurator geo => CurrentScope.Geo;
 
@@ -276,6 +277,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
                 IpcContract.OpSetRoutingSettings => await OfferedLists.ReadOnlyRefusalAsync(store, command.Args, ct) ?? await SetRoutingSettingsAsync(command.Args, ct),
                 IpcContract.OpGetRoutingSettings => await GetRoutingSettingsAsync(command.Args, ct),
                 IpcContract.OpAssignRouting => await AssignRoutingAsync(command.Args, ct),
+                IpcContract.OpEditRoutingSelection => await EditRoutingSelectionAsync(command.Args, ct),
                 IpcContract.OpSetConnection => await SetConnectionAsync(command.Args, ct),
                 IpcContract.OpSetSetting => await SetSettingAsync(command.Args, ct),
                 IpcContract.OpSelectConfig => await SelectConfigAsync(command.Args, ct),
@@ -1614,6 +1616,10 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         ArgumentNullException.ThrowIfNull(scoped);
 
         var routed = await ServerListsOnly.RoutingOnAsync(scoped, config, ct).ConfigureAwait(false);
+        if (scoped is ScopedStateStore)
+        {
+            return routed;
+        }
         if (routed)
         {
             logger.LogInformation("{Config}: its server allows none but its own routing lists; the configuration takes the routing list", config);
@@ -1670,16 +1676,15 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             }
 
             logger.LogInformation("programs found again for {Names}", string.Join(", ", search.Changed.Select(name => "app:" + name)));
-            if (activeScope.IsOwnedBy(scope.UserRoot, scope.Sid)
-                && await scope.Store.GetSelectedRoutingListAsync().ConfigureAwait(false) is { } listId
-                && await scope.Store.GetRoutingListStampAsync(listId).ConfigureAwait(false) is { } stamp
-                && AppFinds.NamesOf(stamp.Rules).Intersect(search.Changed, StringComparer.OrdinalIgnoreCase).Any())
+            if (activeScope.IsOwnedBy(scope.UserRoot, scope.Sid))
             {
                 foreach (var member in RunningMembers())
                 {
-                    if (await scope.Store.GetActiveRoutingListIdAsync(member).ConfigureAwait(false) == listId)
+                    var sources = (await scope.Store.GetActiveTunnelGeoAsync(member))?.AppliedSet?.Sources;
+                    if (sources is not null && sources.Any(s => AppFinds.NamesOf(s.Rules).Intersect(search.Changed, StringComparer.OrdinalIgnoreCase).Any()))
                     {
-                        await RoutingProjection.ProjectAsync(scope.Store, scope.Geo, Roster, member, logger, CancellationToken.None).ConfigureAwait(false);
+                        await RoutingProjection.ProjectAsync(scope.Store, scope.Geo, Roster, member, logger, CancellationToken.None,
+                            sources.Select(s => s.Id).ToArray()).ConfigureAwait(false);
                     }
                 }
 
@@ -1833,21 +1838,14 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
 
         var resultId = await geo.ApplyToRoutingListAsync(id, name, args.Skip(2).ToList(), ct);
 
-        // The first list applies at once.
-        if (id == 0 && lists.Count == 0)
-        {
-            await store.SetSelectedRoutingListAsync(resultId, ct);
-        }
-
         // Flag a reconnect only when the running tunnel routes through this list and a connect-time rule changed.
         if (RunningMembers().Count > 0)
         {
-            var listId = await store.GetSelectedRoutingListAsync(ct);
             var eager = DirectIsEager(await store.GetRoutingListAsync(resultId, ct));
             var newReconnect = args.Skip(2).Where(r => RequiresReconnect(r, eager)).ToHashSet(StringComparer.Ordinal);
-            if (listId == resultId && !newReconnect.SetEquals(previousReconnect))
+            if (!newReconnect.SetEquals(previousReconnect))
             {
-                MarkRestartRequired();
+                await MarkListRestartAsync(resultId, ct);
             }
         }
 
@@ -1861,16 +1859,31 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     // Each tunnel carries its own share of the list, so the shares are cut afresh before the edit is announced.
     private async Task ReprojectAsync(long listId, CancellationToken ct)
     {
-        if (await store.GetSelectedRoutingListAsync(ct) != listId)
+        if (!activeScope.IsOwnedBy(CurrentScope.UserRoot, CurrentScope.Sid))
         {
             return;
         }
 
         foreach (var member in RunningMembers())
         {
-            if (await store.GetActiveRoutingListIdAsync(member, ct) == listId)
+            var sources = (await store.GetActiveTunnelGeoAsync(member, ct))?.AppliedSet?.Sources;
+            if (sources?.Any(s => s.Id == listId) == true)
             {
-                await RoutingProjection.ProjectAsync(store, geo, Roster, member, logger, ct);
+                await RoutingProjection.ProjectAsync(store, geo, Roster, member, logger, ct, sources.Select(s => s.Id).ToArray());
+            }
+        }
+    }
+
+    private async Task MarkListRestartAsync(long id, CancellationToken ct)
+    {
+        if (activeScope.IsOwnedBy(CurrentScope.UserRoot, CurrentScope.Sid))
+        {
+            foreach (var member in RunningMembers())
+            {
+                if ((await store.GetActiveTunnelGeoAsync(member, ct))?.AppliedSet?.Sources.Any(s => s.Id == id) == true)
+                {
+                    MarkRestartRequired(member);
+                }
             }
         }
     }
@@ -1916,7 +1929,40 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             return new IpcAck(false, "remove-routing-list requires a positive id");
         }
 
-        await store.RemoveRoutingListAsync(id, ct);
+        await _editingSelection.WaitAsync(ct);
+        try
+        {
+            var library = registry.GetOrOpen(CurrentScope.UserRoot);
+            var selection = await library.GetRoutingSelectionAsync(ct);
+            long? replacement = null;
+            if (selection.Enabled && selection.ListIds.Contains(id)
+                && activeScope.IsOwnedBy(CurrentScope.UserRoot, CurrentScope.Sid))
+            {
+                var affected = new List<ListsLimit>();
+                foreach (var member in RunningMembers())
+                {
+                    var limit = await ServerListsOnly.OfAsync(store, member, ct);
+                    if (limit is not null && limit.Allows(id) && !selection.ListIds.Any(other => other != id && limit.Allows(other)))
+                    {
+                        affected.Add(limit);
+                    }
+                }
+                if (affected.Count > 0)
+                {
+                    var first = (await store.ListRoutingListSummariesAsync(ct)).FirstOrDefault(row => row.Id != id);
+                    if (first is not null && affected.All(limit => limit.Allows(first.Id)))
+                    {
+                        replacement = first.Id;
+                    }
+                }
+            }
+            await library.RemoveRoutingListAsync(id, replacement, ct);
+            await MarkListRestartAsync(id, ct);
+        }
+        finally
+        {
+            _editingSelection.Release();
+        }
         await KeepAddressesAsync(id, new HashSet<string>(StringComparer.Ordinal), ct).ConfigureAwait(false);
         logger.LogInformation("removed routing list {Id}", id);
         return new IpcAck(true, $"removed routing list {id}");
@@ -2036,10 +2082,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         // Settings apply on a fresh tunnel; flag a reconnect when the running tunnel routes through this list.
         if (changed && RunningMembers().Count > 0)
         {
-            if (await store.GetSelectedRoutingListAsync(ct) == id)
-            {
-                MarkRestartRequired();
-            }
+            await MarkListRestartAsync(id, ct);
         }
 
         logger.LogInformation("routing list {Id} saved: exclusions {Len} characters, all UDP through the tunnel: {Udp}, mode {Mode}, everything through the tunnel except the direct list: {Global}", id, exclusions.Length, allUdp, mode, useGlobalProxy);
@@ -2067,6 +2110,64 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             useGlobalProxy = settings?.UseGlobalProxy ?? false,
         });
         return new IpcAck(true, json);
+    }
+
+    private async Task<IpcAck> EditRoutingSelectionAsync(IReadOnlyList<string> args, CancellationToken ct)
+    {
+        await _editingSelection.WaitAsync(ct);
+        try
+        {
+            var library = registry.GetOrOpen(CurrentScope.UserRoot);
+            var before = await library.GetRoutingSelectionAsync(ct);
+            var owned = activeScope.IsOwnedBy(CurrentScope.UserRoot, CurrentScope.Sid);
+            if (args is ["enable"] or ["disable"])
+            {
+                if (!await library.SetRoutingEnabledAsync(args[0] == "enable", ct))
+                {
+                    return new IpcAck(false, IpcMessage.Key("Agent_RoutingEmptyCatalogue"));
+                }
+            }
+            else if (args.Count > 1 && args[0] is "use" or "disuse"
+                && RoutingListIds.Parse(args.Skip(1).ToArray()) is { } ids && ids.All(id => id > 0))
+            {
+                var use = args[0] == "use";
+                if (!use && owned && before.Enabled)
+                {
+                    foreach (var member in RunningMembers())
+                    {
+                        if (await ServerListsOnly.OfAsync(store, member, ct) is not { } limit)
+                        {
+                            continue;
+                        }
+
+                        var applicable = before.ListIds.Intersect(limit.Lists).ToArray();
+                        if (applicable.Length > 0 && !applicable.Except(ids).Any())
+                        {
+                            return new IpcAck(false, IpcMessage.Key("Agent_RoutingListsServerOnly", member));
+                        }
+                    }
+                }
+
+                await library.SetRoutingMembershipAsync(ids, use, ct);
+            }
+            else
+            {
+                return new IpcAck(false, "expected enable, disable, use <ids> or disuse <ids>");
+            }
+
+            var after = await library.GetRoutingSelectionAsync(ct);
+            if (owned && RunningMembers().Count > 0 && (before.Enabled != after.Enabled
+                || (after.Enabled && !before.ListIds.SequenceEqual(after.ListIds))))
+            {
+                MarkRestartRequired();
+            }
+
+            return new IpcAck(true, string.Empty);
+        }
+        finally
+        {
+            _editingSelection.Release();
+        }
     }
 
     private async Task<IpcAck> AssignRoutingAsync(IReadOnlyList<string> args, CancellationToken ct)
@@ -2097,13 +2198,23 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             return refusal;
         }
 
-        var currentList = await store.GetSelectedRoutingListAsync(ct);
-        Journal(SwitchLog.RoutingList(await ListNameAsync(currentList, ct), await ListNameAsync(listId, ct)));
-        await store.SetSelectedRoutingListAsync(listId, ct);
-        if (currentList != listId && RunningMembers().Count > 0)
+        var library = registry.GetOrOpen(CurrentScope.UserRoot);
+        await _editingSelection.WaitAsync(ct);
+        try
         {
-            // Routing applies on a fresh tunnel; flag a restart instead of re-applying live.
-            MarkRestartRequired();
+            var before = await library.GetRoutingSelectionAsync(ct);
+            await library.AssignLegacyRoutingListAsync(listId, ct);
+            Journal(SwitchLog.RoutingList(before.Enabled ? string.Join(", ", (await store.ListRoutingListSummariesAsync(ct))
+                .Where(s => before.ListIds.Contains(s.Id)).Select(s => s.Name)) : string.Empty, await ListNameAsync(listId, ct)));
+            if (RunningMembers().Count > 0 && activeScope.IsOwnedBy(CurrentScope.UserRoot, CurrentScope.Sid)
+                && (before.Enabled != listId.HasValue || (listId.HasValue && !before.ListIds.SequenceEqual([listId.Value]))))
+            {
+                MarkRestartRequired();
+            }
+        }
+        finally
+        {
+            _editingSelection.Release();
         }
 
         logger.LogInformation("routing list {List} now applies to every configuration; with none picked, all traffic goes through the tunnel", listId);
@@ -2683,7 +2794,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             var ownerGeo = new GeoConfigurator(owner, geoFiles);
             foreach (var member in members)
             {
-                await RoutingProjection.ProjectAsync(owner, ownerGeo, Roster, member, logger, ct);
+                await RoutingProjection.ProjectAsync(owner, ownerGeo, Roster, member, logger, ct, appliedIds: []);
             }
 
             AnnounceRules();
@@ -2723,7 +2834,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         }
 
         // Only refresh when something consumes geo routing.
-        if (await store.GetSelectedRoutingListAsync(ct) is null && !control.Running)
+        if (!control.Running && !(await registry.GetOrOpen(CurrentScope.UserRoot).GetRoutingSelectionAsync(ct)).Enabled)
         {
             return;
         }
@@ -3363,7 +3474,25 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         // The live connection view belongs to the tunnel owner; other users see their own idle library.
         var owned = activeScope.IsOwnedBy(scope.UserRoot, scope.Sid);
         var selectedTarget = await store.GetSettingAsync(AgentControl.SelectedTargetKey, ct) ?? string.Empty;
-        var selectedRouting = await store.GetSelectedRoutingListAsync(ct);
+        var selection = await registry.GetOrOpen(scope.UserRoot).GetRoutingSelectionAsync(ct);
+        long? selectedRouting = selection.Enabled && selection.ListIds.Count > 0 ? selection.ListIds[0] : null;
+        var automatic = new Dictionary<string, long>(StringComparer.Ordinal);
+        var required = new Dictionary<long, string>();
+        foreach (var member in owned ? RunningMembers() : [])
+        {
+            if (await ServerListsOnly.OfAsync(store, member, ct) is { } restriction)
+            {
+                var chosen = selection.Enabled ? selection.ListIds.Intersect(restriction.Lists).ToArray() : [];
+                if (chosen.Length == 0)
+                {
+                    automatic[member] = restriction.Pick;
+                }
+                else if (chosen.Length == 1)
+                {
+                    required[chosen[0]] = member;
+                }
+            }
+        }
         var boundTarget = owned ? BoundTarget : null;
         var limit = owned ? await ServerListsOnly.FirstAsync(store, RunningMembers(), ct).ConfigureAwait(false) : null;
         var foundApps = await AppFinds.ReadAsync(store, ct).ConfigureAwait(false);
@@ -3529,7 +3658,9 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             UpdateSource: updateRoute.Key,
             UpdateSourceError: updateFault.Text,
             UpdateSourceErrorSince: updateFault.Since,
-            UpdateSetupPin: update?.Route?.Pin ?? string.Empty), scope, states);
+            UpdateSetupPin: update?.Route?.Pin ?? string.Empty, RoutingSelection: selection,
+            AutomaticRoutingLists: automatic, RequiredRoutingLists: required,
+            RoutingApplyErrors: RoutingProjection.Errors(registry.GetOrOpen(scope.UserRoot))), scope, states);
     }
 
     /// <summary>

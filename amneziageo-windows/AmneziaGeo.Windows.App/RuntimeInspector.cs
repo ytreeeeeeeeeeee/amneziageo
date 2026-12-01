@@ -49,8 +49,8 @@ internal sealed class RuntimeInspector(SettingsStore settings, UapiClient uapi, 
         var transport = await store.GetConfigTransportAsync(config, ct);
         var geo = await store.GetActiveTunnelGeoAsync(config, ct);
         var listId = await store.GetActiveRoutingListIdAsync(config, ct);
-        var list = listId is long bucketId ? await store.GetRoutingListAsync(bucketId, ct) : null;
-        var routing = listId is long settingsId ? await store.GetRoutingSettingsAsync(settingsId, ct) : null;
+        var list = geo?.AppliedList() ?? (listId is long bucketId ? await store.GetRoutingListAsync(bucketId, ct) : null);
+        var routing = geo?.AppliedSet?.Settings ?? (listId is long settingsId ? await store.GetRoutingSettingsAsync(settingsId, ct) : null);
         var materialization = await store.GetActiveRoutingListMaterializationAsync(config, ct);
         var app = await settings.LoadAsync(ct);
         var split = list is not null ? !(routing?.UseGlobalProxy ?? false) : geo?.GeoSplit ?? false;

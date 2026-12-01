@@ -10,7 +10,7 @@ namespace AmneziaGeo.Dal;
 /// <summary>
 /// SQLite-backed state store.
 /// </summary>
-public sealed class SqliteStateStore(string databasePath) : IStateStore
+public sealed partial class SqliteStateStore(string databasePath) : IStateStore
 {
     private readonly string _connectionString = new SqliteConnectionStringBuilder
     {
@@ -302,6 +302,8 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
 
             // Routing list a live projection came from (null for full-tunnel / no-list).
             await AddColumnAsync(connection, schema, "tunnel_geo", "proj_routing_list_id", "INTEGER", ct).ConfigureAwait(false);
+            await AddColumnAsync(connection, schema, "tunnel_geo", "proj_set", "TEXT", ct).ConfigureAwait(false);
+            await AddColumnAsync(connection, schema, "tunnel_geo", "proj_revision", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
 
             // HTTP validators for conditional update-checks.
             await AddColumnAsync(connection, schema, "geo_files", "etag", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
@@ -856,7 +858,7 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                     SELECT projected, geo_split, rules_json, routes_json, domains_json,
                            proj_split, proj_routes_json, proj_domains_json, proj_apps_json,
                            proj_direct_routes_json, proj_direct_domains_json,
-                           proj_block_routes_json, proj_block_domains_json
+                           proj_block_routes_json, proj_block_domains_json, proj_set
                     FROM tunnel_geo
                     WHERE name = $name;
                     """;
@@ -880,8 +882,9 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                         var projDirectDomains = JsonSerializer.Deserialize<List<GeoDomain>>(reader.GetString(10)) ?? [];
                         var projBlockRoutes = JsonSerializer.Deserialize<List<string>>(reader.GetString(11)) ?? [];
                         var projBlockDomains = JsonSerializer.Deserialize<List<GeoDomain>>(reader.GetString(12)) ?? [];
-                        return new TunnelGeo(name, reader.GetInt32(5) != 0, [], projRoutes, projDomains, projApps,
-                            projDirectRoutes, projDirectDomains, projBlockRoutes, projBlockDomains);
+                        var set = reader.IsDBNull(13) ? null : JsonSerializer.Deserialize<AppliedRoutingSet>(reader.GetString(13));
+                        return new TunnelGeo(name, reader.GetInt32(5) != 0, set?.Rules ?? [], projRoutes, projDomains, projApps,
+                            projDirectRoutes, projDirectDomains, projBlockRoutes, projBlockDomains, set);
                     }
 
                     var rules = JsonSerializer.Deserialize<List<GeoRule>>(reader.GetString(2)) ?? [];
@@ -894,7 +897,15 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
     }
 
     /// <inheritdoc/>
-    public async Task SaveTunnelProjectionAsync(string name, bool split, IReadOnlyList<string> routes, IReadOnlyList<GeoDomain> domains, IReadOnlyList<string> apps, IReadOnlyList<string> directRoutes, IReadOnlyList<GeoDomain> directDomains, IReadOnlyList<string> blockRoutes, IReadOnlyList<GeoDomain> blockDomains, long? routingListId, CancellationToken ct = default)
+    public Task SaveTunnelProjectionAsync(string name, bool split, IReadOnlyList<string> routes, IReadOnlyList<GeoDomain> domains, IReadOnlyList<string> apps, IReadOnlyList<string> directRoutes, IReadOnlyList<GeoDomain> directDomains, IReadOnlyList<string> blockRoutes, IReadOnlyList<GeoDomain> blockDomains, long? routingListId, CancellationToken ct = default)
+        => SaveProjectionCoreAsync(name, split, routes, domains, apps, directRoutes, directDomains, blockRoutes, blockDomains, routingListId, null, ct);
+
+    /// <summary>Publishes all buckets and their source rules in one database write.</summary>
+    public Task SaveAppliedSetAsync(string name, RoutingList list, AppliedRoutingSet set, CancellationToken ct)
+        => SaveProjectionCoreAsync(name, true, list.Routes, list.Domains, list.Apps, list.DirectRoutes, list.DirectDomains,
+            list.BlockRoutes, list.BlockDomains, set.Settings.ListId, set, ct);
+
+    private async Task SaveProjectionCoreAsync(string name, bool split, IReadOnlyList<string> routes, IReadOnlyList<GeoDomain> domains, IReadOnlyList<string> apps, IReadOnlyList<string> directRoutes, IReadOnlyList<GeoDomain> directDomains, IReadOnlyList<string> blockRoutes, IReadOnlyList<GeoDomain> blockDomains, long? routingListId, AppliedRoutingSet? set, CancellationToken ct)
     {
         var lease = await LeaseAsync(ct).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
@@ -907,8 +918,8 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                 // Insert keeps user columns at defaults; conflict path preserves the config's own split.
                 command.CommandText =
                     """
-                    INSERT INTO tunnel_geo (name, geo_split, rules_json, routes_json, domains_json, projected, proj_split, proj_routes_json, proj_domains_json, proj_apps_json, proj_direct_routes_json, proj_direct_domains_json, proj_block_routes_json, proj_block_domains_json, proj_routing_list_id, updated_at)
-                    VALUES ($name, 0, '[]', '[]', '[]', 1, $split, $routes, $domains, $apps, $directRoutes, $directDomains, $blockRoutes, $blockDomains, $list, $updated)
+                    INSERT INTO tunnel_geo (name, geo_split, rules_json, routes_json, domains_json, projected, proj_split, proj_routes_json, proj_domains_json, proj_apps_json, proj_direct_routes_json, proj_direct_domains_json, proj_block_routes_json, proj_block_domains_json, proj_routing_list_id, proj_set, proj_revision, updated_at)
+                    VALUES ($name, 0, '[]', '[]', '[]', 1, $split, $routes, $domains, $apps, $directRoutes, $directDomains, $blockRoutes, $blockDomains, $list, $set, 1, $updated)
                     ON CONFLICT(name) DO UPDATE SET
                         projected                = 1,
                         proj_split               = excluded.proj_split,
@@ -920,6 +931,8 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                         proj_block_routes_json   = excluded.proj_block_routes_json,
                         proj_block_domains_json  = excluded.proj_block_domains_json,
                         proj_routing_list_id     = excluded.proj_routing_list_id,
+                        proj_set                 = excluded.proj_set,
+                        proj_revision            = tunnel_geo.proj_revision + 1,
                         updated_at               = excluded.updated_at;
                     """;
                 command.Parameters.AddWithValue("$name", name);
@@ -932,6 +945,7 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                 command.Parameters.AddWithValue("$blockRoutes", JsonSerializer.Serialize(blockRoutes));
                 command.Parameters.AddWithValue("$blockDomains", JsonSerializer.Serialize(blockDomains));
                 command.Parameters.AddWithValue("$list", (object?)routingListId ?? DBNull.Value);
+                command.Parameters.AddWithValue("$set", set is null ? DBNull.Value : JsonSerializer.Serialize(set));
                 command.Parameters.AddWithValue("$updated", Timestamp());
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -2789,7 +2803,10 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
     }
 
     /// <inheritdoc/>
-    public async Task RemoveRoutingListAsync(long id, CancellationToken ct = default)
+    public Task RemoveRoutingListAsync(long id, CancellationToken ct = default) => RemoveRoutingListAsync(id, null, ct);
+
+    /// <summary>Optionally includes a replacement in the Windows set before deleting its last active member.</summary>
+    public async Task RemoveRoutingListAsync(long id, long? replacement, CancellationToken ct)
     {
         var lease = await LeaseAsync(ct).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
@@ -2852,6 +2869,12 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                 await using (deleteList.ConfigureAwait(false))
                 {
                     deleteList.Transaction = transaction;
+                    if (replacement is { } next)
+                    {
+                        deleteList.CommandText = "INSERT OR IGNORE INTO routing_selection SELECT id FROM routing_lists WHERE id = $next;";
+                        deleteList.Parameters.AddWithValue("$next", next);
+                        await deleteList.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
                     deleteList.CommandText = "DELETE FROM routing_lists WHERE id = $id;";
                     deleteList.Parameters.AddWithValue("$id", id);
                     await deleteList.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -2982,9 +3005,9 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
             {
                 command.CommandText =
                     """
-                    SELECT rl.generation
+                    SELECT CASE WHEN tg.proj_set IS NULL THEN rl.generation ELSE tg.proj_revision END
                     FROM tunnel_geo tg
-                    JOIN routing_lists rl ON rl.id = tg.proj_routing_list_id
+                    LEFT JOIN routing_lists rl ON rl.id = tg.proj_routing_list_id
                     WHERE tg.name = $name AND tg.projected = 1;
                     """;
                 command.Parameters.AddWithValue("$name", tunnel);
@@ -3009,12 +3032,13 @@ public sealed class SqliteStateStore(string databasePath) : IStateStore
                 // Read the share this tunnel carries, stamped with the list's current generation.
                 command.CommandText =
                     """
-                    SELECT rl.id, rl.generation, tg.proj_routes_json, tg.proj_domains_json,
+                    SELECT tg.proj_routing_list_id, CASE WHEN tg.proj_set IS NULL THEN rl.generation ELSE tg.proj_revision END,
+                           tg.proj_routes_json, tg.proj_domains_json,
                            tg.proj_direct_routes_json, tg.proj_direct_domains_json,
                            tg.proj_block_routes_json, tg.proj_block_domains_json
                     FROM tunnel_geo tg
-                    JOIN routing_lists rl ON rl.id = tg.proj_routing_list_id
-                    WHERE tg.name = $name AND tg.projected = 1;
+                    LEFT JOIN routing_lists rl ON rl.id = tg.proj_routing_list_id
+                    WHERE tg.name = $name AND tg.projected = 1 AND (rl.id IS NOT NULL OR tg.proj_set IS NOT NULL);
                     """;
                 command.Parameters.AddWithValue("$name", tunnel);
 

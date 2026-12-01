@@ -153,7 +153,7 @@ internal static class SingleInstance
     {
         try
         {
-            foreach (var process in Process.GetProcessesByNameBuildIdentity.WindowsUiProcess)
+            foreach (var process in Process.GetProcessesByName(BuildIdentity.WindowsUiProcess))
             {
                 using (process)
                 {
@@ -181,7 +181,7 @@ internal static class SingleInstance
         try
         {
             var pids = new List<int>();
-            foreach (var process in Process.GetProcessesByNameBuildIdentity.WindowsUiProcess)
+            foreach (var process in Process.GetProcessesByName(BuildIdentity.WindowsUiProcess))
             {
                 using (process)
                 {

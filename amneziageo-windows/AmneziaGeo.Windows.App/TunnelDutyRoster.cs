@@ -45,6 +45,58 @@ internal class TunnelDutyRoster
         return Alone(name, listId, rules, targets);
     }
 
+    /// <summary>Resolves competing assignments before cutting out the current tunnel's rules.</summary>
+    public virtual async Task<IReadOnlyList<RoutingRuleSource>> ShareSetAsync(IStateStore store, string name,
+        IReadOnlyList<RoutingRuleSource> sources, CancellationToken ct)
+    {
+        var targets = FleetTargets.Parse(await store.GetSettingAsync(FleetKeys.Targets, ct).ConfigureAwait(false));
+        var allowed = sources.Where(s => s.AppliesToTunnel).Select(s => s.Id).ToHashSet();
+        return ShareSet(name, sources, key => targets.GetValueOrDefault(key, RuleRoute.Default), (id, target) =>
+            Resolve(target, name) is { } dest && (dest != name || allowed.Contains(id)) ? dest : null);
+    }
+
+    internal static IReadOnlyList<RoutingRuleSource> ShareSet(string name, IReadOnlyList<RoutingRuleSource> sources,
+        Func<string, RuleRoute> address, Func<long, RuleTarget, string?> resolve)
+    {
+        var matches = sources.ToDictionary(source => source.Id, _ => new List<RoutingRuleMatch>());
+        var entries = sources.SelectMany(source => source.Rules.Where(rule => source.AppliesToTunnel || rule.Role == RouteRole.Proxy)
+            .Select(rule => (source.Id, Rule: rule, source.AppliesToTunnel, source.Automatic)));
+        foreach (var group in entries.GroupBy(entry => GeoConfigurator.Format(entry.Rule), StringComparer.OrdinalIgnoreCase))
+        {
+            var choices = group.Select(entry =>
+            {
+                var route = address(FleetTargets.Key(entry.Id, GeoConfigurator.Format(entry.Rule)));
+                var primary = entry.Rule.Role switch
+                {
+                    RouteRole.Block => RuleTarget.Block,
+                    RouteRole.Direct => RuleTarget.Direct,
+                    _ when entry.Automatic => name,
+                    _ => resolve(entry.Id, route.Target),
+                };
+                return (entry.Id, entry.Rule, Primary: primary, route.Fallback, entry.AppliesToTunnel);
+            }).Where(c => c.AppliesToTunnel || c.Primary is not (RuleTarget.Block or RuleTarget.Direct)).ToArray();
+            var useFallback = choices.All(choice => choice.Primary is null);
+            var candidates = choices.Select(choice => (choice.Id, choice.Rule,
+                Destination: useFallback ? resolve(choice.Id, choice.Fallback) : choice.Primary)).ToArray();
+            var winner = candidates.Select(c => c.Destination).OfType<string>()
+                .OrderBy(d => d switch { RuleTarget.Block => 0, RuleTarget.Direct => 1, _ => 2 })
+                .ThenBy(d => d, StringComparer.Ordinal).FirstOrDefault();
+            if (winner is null || (winner != name && winner is not (RuleTarget.Block or RuleTarget.Direct)))
+            {
+                continue;
+            }
+            var role = winner switch
+            {
+                RuleTarget.Block => RouteRole.Block, RuleTarget.Direct => RouteRole.Direct, _ => RouteRole.Proxy,
+            };
+            foreach (var candidate in candidates.Where(c => c.Destination == winner))
+            {
+                matches[candidate.Id].Add(new RoutingRuleMatch(candidate.Rule, candidate.Rule with { Role = role }));
+            }
+        }
+        return sources.Select(source => source with { Matches = matches[source.Id] }).ToArray();
+    }
+
     /// <summary>
     /// The share of the only tunnel on a machine: a rule addressed to another configuration takes its fallback, and
     /// one whose both ends name other configurations leaves the tunnel.

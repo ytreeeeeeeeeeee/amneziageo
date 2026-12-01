@@ -151,6 +151,9 @@ public static class IpcContract
     /// </summary>
     public const string OpAssignRouting = "assign-routing";
 
+    /// <summary>Windows saved-set edits: use or disuse followed by list ids, or enable/disable alone.</summary>
+    public const string OpEditRoutingSelection = "edit-routing-selection";
+
     /// <summary>
     /// Command to set a routing list's traffic settings. Args: routing list id, exclusions (one entry per
     /// line / comma-separated), all-UDP ("on"/"off"), mode ("split"/"full", derived from global-proxy),

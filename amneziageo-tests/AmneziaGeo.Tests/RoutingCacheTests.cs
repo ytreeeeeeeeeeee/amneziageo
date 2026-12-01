@@ -156,6 +156,25 @@ public sealed class RoutingCacheTests
         return new RoutingCache(applier, new IdleLive(), split, proxy ?? [], direct ?? [], block ?? [], ttlSeconds, NullLogger<RoutingCache>.Instance, pinned, hot: hot, directStanding: directStanding);
     }
 
+    [Theory]
+    [InlineData(true, RouteVerdict.Direct, RoutePlan.Permit)]
+    [InlineData(false, RouteVerdict.Proxy, RoutePlan.None)]
+    public void RoutingSetKeepsDomainDecisionRegardlessOfAppObservationOrder(bool split, RouteVerdict verdict, RoutePlan expected)
+    {
+        var cache = new RoutingCache(new FakeApplier(), new IdleLive(), split, [], [], [], 300, NullLogger<RoutingCache>.Instance)
+        {
+            DomainRulesFirst = true,
+        };
+        var address = Numeric(YandexAddress);
+        cache.Note(address, true);
+        cache.Note(address, verdict);
+        cache.Note(address, true);
+        var held = Assert.Single(cache.Snapshot());
+        Assert.Equal(expected, held.Plan);
+        Assert.True(held.ByName);
+        Assert.False(held.ByApp);
+    }
+
     private static uint Numeric(string address)
     {
         Assert.True(GeoIpRanges.TryToNumeric(IPAddress.Parse(address), out var value));

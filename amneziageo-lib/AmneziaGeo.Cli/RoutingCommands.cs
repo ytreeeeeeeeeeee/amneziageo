@@ -9,6 +9,8 @@ namespace AmneziaGeo.Cli;
 /// </summary>
 internal static class RoutingCommands
 {
+    internal static string AddRuleCommand => OperatingSystem.IsWindows() ? "add-rule" : "add";
+
     /// <summary>
     /// Runs one routing command.
     /// </summary>
@@ -16,18 +18,21 @@ internal static class RoutingCommands
     {
         if (args.Count == 0)
         {
-            return Reply.Usage("usage: amneziageo routing <list|use|show|create|set|add|delete-rule|remove|update|order|settings|configure>");
+            var selection = OperatingSystem.IsWindows() ? "use|disuse|enable|disable" : "use";
+            return Reply.Usage($"usage: amneziageo routing <list|{selection}|show|create|set|{AddRuleCommand}|delete-rule|remove|update|order|settings|configure>");
         }
 
         var rest = (IReadOnlyList<string>)[.. args.Skip(1)];
         return args[0] switch
         {
             "list" => List(agent),
+            "use" or "disuse" or "enable" or "disable" when OperatingSystem.IsWindows() =>
+                await EditSelectionAsync(agent, args[0], rest).ConfigureAwait(false),
             "use" => await UseAsync(agent, rest).ConfigureAwait(false),
             "show" => await ShowAsync(agent, rest).ConfigureAwait(false),
             "create" => await CreateAsync(agent, rest).ConfigureAwait(false),
             "set" => await SetAsync(agent, rest).ConfigureAwait(false),
-            "add" => await AmendAsync(agent, rest, add: true).ConfigureAwait(false),
+            var verb when verb == AddRuleCommand => await AmendAsync(agent, rest, add: true).ConfigureAwait(false),
             "delete-rule" => await AmendAsync(agent, rest, add: false).ConfigureAwait(false),
             "remove" => await RemoveAsync(agent, rest).ConfigureAwait(false),
             "update" => await UpdateAsync(agent, rest).ConfigureAwait(false),
@@ -36,6 +41,30 @@ internal static class RoutingCommands
             "configure" => await ConfigureAsync(agent, rest).ConfigureAwait(false),
             _ => Reply.Usage($"unknown routing command '{args[0]}'"),
         };
+    }
+
+    private static async Task<int> EditSelectionAsync(IAgentLink agent, string action, IReadOnlyList<string> args)
+    {
+        if (action is "enable" or "disable")
+        {
+            return args.Count == 0
+                ? Reply.Report(await agent.SendAsync(IpcContract.OpEditRoutingSelection, action).ConfigureAwait(false))
+                : Reply.Usage($"usage: amneziageo routing {action}");
+        }
+
+        if (args.Count == 0)
+        {
+            return Reply.Usage($"usage: amneziageo routing {action} <id|name> [<id|name>...]");
+        }
+
+        var ids = args.Select(key => Resolve(agent, key)).OfType<RoutingListEntry>()
+            .Select(list => list.Id.ToString(CultureInfo.InvariantCulture)).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            return Exit.Usage;
+        }
+
+        return Reply.Report(await agent.SendAsync(IpcContract.OpEditRoutingSelection, [action, .. ids]).ConfigureAwait(false));
     }
 
     // Picks the routing list every config uses; "none" routes everything through the tunnel.
@@ -267,7 +296,7 @@ internal static class RoutingCommands
 
     private static async Task<int> AmendAsync(IAgentLink agent, IReadOnlyList<string> args, bool add)
     {
-        var verb = add ? "add" : "delete-rule";
+        var verb = add ? AddRuleCommand : "delete-rule";
         if (args.Count < 2)
         {
             return Reply.Usage($"usage: amneziageo routing {verb} <id|name> <rule...>");
@@ -335,7 +364,11 @@ internal static class RoutingCommands
             return Exit.Usage;
         }
 
-        if (agent.Snapshot.SelectedRoutingList == list.Id)
+        if (agent.Snapshot.RoutingSelection is { } saved && saved.Enabled && saved.ListIds.Contains(list.Id))
+        {
+            return Reply.Usage($"'{list.Name}' is in use; remove it from the set with 'routing disuse' first");
+        }
+        if (agent.Snapshot.RoutingSelection is null && agent.Snapshot.SelectedRoutingList == list.Id)
         {
             return Reply.Usage($"'{list.Name}' is the one in use; pick another with 'routing use' first");
         }

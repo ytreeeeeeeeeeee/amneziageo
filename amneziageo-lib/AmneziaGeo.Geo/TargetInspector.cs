@@ -29,7 +29,8 @@ public sealed record TargetProbes(
 /// and the matchers here are the ones the tunnel itself routes by, so the answer is the routing, not a guess.
 /// Where the platform passes the applications of the direct bucket over in this mode, their rules name nothing.
 /// </summary>
-public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps = AppScope.None, bool directApps = true)
+public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps = AppScope.None, bool directApps = true,
+    IReadOnlyList<RoutingRuleSource>? sources = null, IReadOnlyList<RuleUnfold>? expanded = null)
 {
     // Port a reachability probe knocks on when the target names none.
     private const int ProbePort = 443;
@@ -70,7 +71,58 @@ public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps
         }
 
         var (key, args) = TargetVerdict.Decide(findings, token);
+        DescribeSource(token, findings, facts);
         return new TargetReport(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), config, token, facts, key, args);
+    }
+
+    private void DescribeSource(string target, TargetFindings findings, List<CheckFact> facts)
+    {
+        if (sources is null || list is null || expanded is null || findings.MatchedRule.Length == 0)
+        {
+            return;
+        }
+
+        var match = findings.Kind == CheckTargetKind.Domain ? NameRules.Of(list).Match(Host(target)) : null;
+        var address = facts.FirstOrDefault(f => f.Kind == "address" && IPAddress.TryParse(f.Name, out var ip)
+            && ForAddress(ip).Rule == findings.MatchedRule)?.Name;
+        var ranks = new List<(GeoRule Rule, int Width)>();
+        foreach (var item in expanded.Where(item => Role(item.Rule.Role) == findings.Role))
+        {
+            if (GeoConfigurator.Format(item.Rule).Equals(findings.MatchedRule, StringComparison.OrdinalIgnoreCase)
+                || (match is { } name && item.Domains.Any(d => d.Kind == name.Kind && d.Named == name.Named
+                    && string.Equals(d.Value, name.Value, StringComparison.OrdinalIgnoreCase))))
+            {
+                ranks.Add((item.Rule, int.MaxValue));
+            }
+            else if (match is null && IPAddress.TryParse(address, out var ip))
+            {
+                foreach (var entry in item.Routes)
+                {
+                    if (GeoIpRanges.TryToNumeric(ip, out var value) && GeoIpRanges.TryParse(entry, out var start, out var end, out var bits)
+                        && start <= value && value <= end)
+                    {
+                        ranks.Add((item.Rule, bits));
+                    }
+                }
+            }
+        }
+
+        if (ranks.Count == 0)
+        {
+            return;
+        }
+
+        var best = ranks.Max(r => r.Width);
+        var winners = ranks.Where(r => r.Width == best).Select(r => GeoConfigurator.FormatWithRole(r.Rule))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var origins = sources.SelectMany(source => (source.Matches ?? source.Rules.Select(r => new RoutingRuleMatch(r, r)).ToArray())
+            .Where(m => winners.Contains(GeoConfigurator.FormatWithRole(m.Effective)))
+            .Select(m => (source.Name, Token: GeoConfigurator.FormatWithRole(m.Rule))));
+        foreach (var group in origins.GroupBy(o => o.Token, StringComparer.OrdinalIgnoreCase))
+        {
+            facts.Add(new CheckFact("source", group.Key, findings.Role.ToString().ToLowerInvariant(),
+                string.Join(", ", group.Select(o => o.Name).Distinct())));
+        }
     }
 
     // How many applications the list names.

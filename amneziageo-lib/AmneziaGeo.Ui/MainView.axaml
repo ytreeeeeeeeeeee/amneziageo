@@ -322,8 +322,8 @@
                               HorizontalAlignment="Left" HorizontalContentAlignment="Left"
                               VerticalAlignment="Center" Margin="-7,0,0,0"
                               Command="{Binding Routing.OpenHomeRoutingCommand}"
-                              ToolTip.Tip="{l:Tr Main_RoutingSection}">
-                        <Grid ColumnDefinitions="Auto,Auto" ColumnSpacing="4">
+                              ToolTip.Tip="{Binding Routing.HomeRoutingList}">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
                           <TextBlock Grid.Column="0" Text="{Binding Routing.HomeRoutingList}" FontSize="12"
                                      VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                           <PathIcon Grid.Column="1" Data="{StaticResource AgChevronGeometry}" Width="9" Height="9"
@@ -335,6 +335,7 @@
                                     IsEnabled="{Binding !Routing.HomeRoutingLocked}"
                                     ToolTip.Tip="{Binding Routing.HomeRoutingTip}" ToolTip.ShowOnDisabled="True" />
                     </Grid>
+                    <TextBlock Text="{Binding Routing.RoutingApplyError}" IsVisible="{Binding !!Routing.RoutingApplyError}" TextWrapping="Wrap" />
                   </StackPanel>
                 </StackPanel>
               </ScrollViewer>

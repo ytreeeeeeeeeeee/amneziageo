@@ -17,7 +17,7 @@ namespace AmneziaGeo.Windows.App;
 /// Runs the diagnostic checks and keeps their answers where the support archive picks them up. A run is stored
 /// whole rather than logged: the capture floor is errors by default, so a healthy run would leave no trace at all.
 /// </summary>
-internal sealed class CheckService(AgentControl control, RuntimeInspector inspector, LiveSession session, SqliteLogStore logStore, FleetLive live, UapiClient uapi, ILogger<CheckService> logger)
+internal sealed class CheckService(AgentControl control, RuntimeInspector inspector, LiveSession session, SqliteLogStore logStore, FleetLive live, UapiClient uapi, ILogger<CheckService> logger, IGeoFileStore? geoFiles = null, FleetControl? fleet = null)
 {
     /// <summary>
     /// Runs the ladder from the local gateway out to a download, and returns the measured legs with the verdict.
@@ -159,7 +159,22 @@ internal sealed class CheckService(AgentControl control, RuntimeInspector inspec
             return new IpcAck(false, "check-target requires a domain, an address, an app token or a geo rule");
         }
 
-        var (list, split) = await ActiveListAsync(store, config, ct).ConfigureAwait(false);
+        var projection = await store.GetActiveTunnelGeoAsync(config, ct);
+        var origins = projection?.AppliedSet;
+        var list = projection?.AppliedList();
+        var split = origins is not null && !origins.Settings.UseGlobalProxy;
+        if (!Connected(config) && store is ScopedStateStore scoped && geoFiles is not null)
+        {
+            var preview = await RoutingProjection.BuildSetAsync(scoped, new GeoConfigurator(store, geoFiles),
+                fleet is not null && fleet.Wanted.Count > 0 ? fleet : new TunnelDutyRoster(), config, null, ct);
+            list = preview?.List;
+            origins = preview?.Set;
+            split = origins is not null && !origins.Settings.UseGlobalProxy;
+        }
+        else if (list is null && store is not ScopedStateStore)
+        {
+            (list, split) = await ActiveListAsync(store, config, ct).ConfigureAwait(false);
+        }
         var held = Held(config);
         // An app rule here adds the addresses its application reaches; the rest of the list keeps deciding.
         var apps = list is { Apps.Count: > 0 } ? AppScope.Additive : AppScope.None;
@@ -167,7 +182,10 @@ internal sealed class CheckService(AgentControl control, RuntimeInspector inspec
         var probes = new TargetProbes(
             address => held.GetValueOrDefault(address.ToString()),
             Trace: Connected(config) ? (address, token) => TraceAsync(store, config, address, token) : null);
-        var report = await new TargetInspector(list, split, apps, directApps: !split)
+        var expanded = origins is not null && geoFiles is not null
+            ? await new GeoConfigurator(store, geoFiles).UnfoldEachAsync(origins.Rules, ct)
+            : [];
+        var report = await new TargetInspector(list, split, apps, directApps: !split, sources: origins?.Sources, expanded: expanded)
             .InspectAsync(target, config, probes, ct)
             .ConfigureAwait(false);
 
@@ -377,6 +395,11 @@ internal sealed class CheckService(AgentControl control, RuntimeInspector inspec
     // The list the tunnel decides by: the one the running tunnel materialized, else the one the next connect uses.
     private static async Task<(RoutingList? List, bool Split)> ActiveListAsync(IStateStore store, string config, CancellationToken ct)
     {
+        var geo = await store.GetActiveTunnelGeoAsync(config, ct).ConfigureAwait(false);
+        if (geo?.AppliedList() is { } effective)
+        {
+            return (effective, !geo.AppliedSet!.Settings.UseGlobalProxy);
+        }
         var listId = await store.GetActiveRoutingListIdAsync(config, ct).ConfigureAwait(false)
             ?? (await ConfigRouting.AllowedAsync(store, config, ct).ConfigureAwait(false)
                 ? await store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false)
@@ -385,7 +408,6 @@ internal sealed class CheckService(AgentControl control, RuntimeInspector inspec
             ? await AppFinds.ExpandListAsync(store, stored, ct).ConfigureAwait(false)
             : null;
         var routing = listId is long settings ? await store.GetRoutingSettingsAsync(settings, ct).ConfigureAwait(false) : null;
-        var geo = await store.GetActiveTunnelGeoAsync(config, ct).ConfigureAwait(false);
         return (list, list is not null ? !(routing?.UseGlobalProxy ?? false) : geo?.GeoSplit ?? false);
     }
 

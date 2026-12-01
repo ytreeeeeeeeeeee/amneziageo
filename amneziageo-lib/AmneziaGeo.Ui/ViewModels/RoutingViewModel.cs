@@ -103,6 +103,9 @@ internal partial class RoutingViewModel : ViewModelBase
 
     // The configuration standing up whose server allows none but its own routing lists, and those lists.
     private string _serverListsOf = string.Empty;
+    private RoutingSelection? _selection;
+    private IReadOnlyDictionary<string, long>? _automaticLists;
+    private IReadOnlyDictionary<long, string>? _requiredLists;
     private IReadOnlyList<long> _serverLists = [];
 
     // What the switch of the open list shows for a moment while a press the server holds is taken back.
@@ -661,6 +664,11 @@ internal partial class RoutingViewModel : ViewModelBase
         }
 
         _serverListsOf = snapshot.ServerListsOf;
+        _selection = snapshot.RoutingSelection;
+        RoutingApplyError = string.Join(Environment.NewLine, (snapshot.RoutingApplyErrors ?? new Dictionary<string, string>())
+            .Select(p => Loc.Instance.Get("Main_RoutingApplyError", p.Key, p.Value)));
+        _automaticLists = snapshot.AutomaticRoutingLists;
+        _requiredLists = snapshot.RequiredRoutingLists;
         _serverLists = snapshot.ServerLists ?? [];
         _foundApps = snapshot.FoundApps;
         RoutingEditor?.ApplyFoundApps(_foundApps);
@@ -714,7 +722,7 @@ internal partial class RoutingViewModel : ViewModelBase
     /// </summary>
     public bool HomeRoutingOn
     {
-        get => SelectedRoutingListId is not null;
+        get => _selection?.Enabled ?? (SelectedRoutingListId is not null);
         set
         {
             if (value == HomeRoutingOn)
@@ -729,14 +737,21 @@ internal partial class RoutingViewModel : ViewModelBase
                 return;
             }
 
-            _ = AssignRoutingAsync(value ? PreferredDefaultList().Id : null);
+            if (_selection is not null)
+            {
+                _ = EditSelectionAsync(value ? "enable" : "disable");
+            }
+            else
+            {
+                _ = AssignRoutingAsync(value ? PreferredDefaultList().Id : null);
+            }
         }
     }
 
     /// <summary>
     /// Стоит ли тумблер главного экрана на месте: сервер конфигурации разрешает только свои списки.
     /// </summary>
-    public bool HomeRoutingLocked => _serverListsOf.Length > 0;
+    public bool HomeRoutingLocked => _selection is null && _serverListsOf.Length > 0;
 
     /// <summary>
     /// Подсказка тумблера главного экрана.
@@ -758,14 +773,36 @@ internal partial class RoutingViewModel : ViewModelBase
     /// <summary>
     /// Имя списка в строке главного экрана.
     /// </summary>
-    public string HomeRoutingList => HasRoutingLists
-        ? PreferredDefaultList().Name
-        : Loc.Instance.Get("Main_HomeRoutingNone");
+    public string HomeRoutingList
+    {
+        get
+        {
+            if (_selection is null)
+            {
+                return HasRoutingLists ? PreferredDefaultList().Name : Loc.Instance.Get("Main_HomeRoutingNone");
+            }
+
+            var names = RoutingLists.Where(row => row.IsSelected).Select(row => row.Name).ToArray();
+            var summary = Loc.Instance.Get("Main_RoutingSetSummary", names.Length, string.Join(", ", names));
+            if (_automaticLists is null || _automaticLists.Count == 0)
+            {
+                return summary.TrimEnd();
+            }
+
+            return string.Join(Environment.NewLine, new[] { summary.TrimEnd() }
+                .Concat(_automaticLists.Select(pair => $"{pair.Key}: {CatalogueRow(pair.Value)?.Name}")));
+        }
+    }
+
+    [ObservableProperty]
+    private string _routingApplyError = string.Empty;
 
     /// <summary>
     /// Whether the open list is the one every config routes by.
     /// </summary>
-    public bool IsOpenListActive => EditRoutingList is { } open && SelectedRoutingListId == open.Id;
+    public bool IsOpenListActive => EditRoutingList is { } open && IsIncluded(open.Id);
+
+    private bool IsIncluded(long id) => _selection?.ListIds.Contains(id) ?? (SelectedRoutingListId == id);
 
     /// <summary>
     /// Whether every config routes by the open list. Setting it makes the open list the picked one, or leaves
@@ -787,7 +824,10 @@ internal partial class RoutingViewModel : ViewModelBase
                 return;
             }
 
-            _ = AssignRoutingAsync(value && EditRoutingList is { } open ? open.Id : null);
+            if (EditRoutingList is { } open)
+            {
+                _ = SetIncludedAsync(open.Id, value);
+            }
         }
     }
 
@@ -841,8 +881,28 @@ internal partial class RoutingViewModel : ViewModelBase
         OnPropertyChanged(nameof(UseOpenList));
     }
 
+    private Task SetIncludedAsync(long id, bool include) => _selection is null
+        ? AssignRoutingAsync(include ? id : null)
+        : EditSelectionAsync(include ? "use" : "disuse", id.ToString(CultureInfo.InvariantCulture));
+
+    private async Task EditSelectionAsync(params string[] args)
+    {
+        var ack = await _connection.SendCommandAsync(new IpcCommand(IpcContract.OpEditRoutingSelection, args));
+        if (!ack.Ok)
+        {
+            _host.Home.ShowNotice(IpcMessage.TryParse(ack.Message, out var key, out var values)
+                ? Loc.Instance.Get(key, values) : ack.Message);
+        }
+        OnPropertyChanged(nameof(UseOpenList));
+        NotifyHomeRouting();
+    }
+
     public void Reset()
     {
+        _selection = null;
+        RoutingApplyError = string.Empty;
+        _automaticLists = null;
+        _requiredLists = null;
         _catalogueKnown = false;
         _enterDeferred = false;
         OnPropertyChanged(nameof(ShowCatalogueLoader));
@@ -939,7 +999,7 @@ internal partial class RoutingViewModel : ViewModelBase
             return;
         }
 
-        _ = AssignRoutingAsync(item.IsSelected ? null : item.Id);
+        _ = SetIncludedAsync(item.Id, !item.IsSelected);
     }
 
     /// <summary>
@@ -1034,14 +1094,18 @@ internal partial class RoutingViewModel : ViewModelBase
     private void MarkSelectedList()
     {
         var live = string.Equals(_boundStatus, ConnectionStatus.Connected, StringComparison.Ordinal);
+        var included = _selection?.ListIds.ToHashSet();
         foreach (var row in RoutingLists)
         {
-            row.IsSelected = SelectedRoutingListId is { } id && row.Id == id;
-            row.IsLive = row.IsSelected && live;
-            row.LockedBy = _serverListsOf.Length > 0 && (row.IsSelected || !_serverLists.Contains(row.Id)) ? _serverListsOf : string.Empty;
+            row.IsSelected = included?.Contains(row.Id) ?? (SelectedRoutingListId == row.Id);
+            row.IsLive = row.IsSelected && live && HomeRoutingOn;
+            row.LockedBy = _selection is not null ? _requiredLists?.GetValueOrDefault(row.Id) ?? string.Empty
+                : _serverListsOf.Length > 0 && (row.IsSelected || !_serverLists.Contains(row.Id)) ? _serverListsOf : string.Empty;
         }
 
         OnPropertyChanged(nameof(OpenListLocked));
+        OnPropertyChanged(nameof(IsOpenListActive));
+        OnPropertyChanged(nameof(UseOpenList));
         OnPropertyChanged(nameof(OpenListLockTip));
         EnsurePickedCard();
         NotifyHomeRouting();
@@ -2084,7 +2148,10 @@ internal partial class RoutingViewModel : ViewModelBase
         if (_assignAfterSave)
         {
             _assignAfterSave = false;
-            await AssignRoutingAsync(RoutingEditor.Id);
+            if (_selection is null)
+            {
+                await AssignRoutingAsync(RoutingEditor.Id);
+            }
         }
 
         IsCreatingSectionRouting = false;
@@ -2161,7 +2228,7 @@ internal partial class RoutingViewModel : ViewModelBase
         var deletedId = RoutingEditor.Id;
 
         // Применённый список удаляется как любой другой: правила переходят на первый оставшийся, а без него снимаются.
-        if (SelectedRoutingListId == deletedId)
+        if (_selection is null && SelectedRoutingListId == deletedId)
         {
             await AssignRoutingAsync(RoutingLists.FirstOrDefault(r => r.Id != deletedId)?.Id);
         }

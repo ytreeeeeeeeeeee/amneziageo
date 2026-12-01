@@ -147,7 +147,7 @@ public sealed class GeoIpRanges
     /// <summary>
     /// Reads a CIDR or a bare address into its range and prefix length.
     /// </summary>
-    internal static bool TryParse(string entry, out uint start, out uint end, out int bits)
+    public static bool TryParse(string entry, out uint start, out uint end, out int bits)
     {
         start = 0;
         end = 0;

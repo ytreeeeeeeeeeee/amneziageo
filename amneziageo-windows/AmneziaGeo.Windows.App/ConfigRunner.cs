@@ -580,6 +580,13 @@ internal sealed class ConfigRunner(
             rerouted: () => broker.RerouteOthers(config),
             take: broker.TakeReadOnlyVersionsAsync);
         await offers.BeforeConnectAsync(config, text, null, ct).ConfigureAwait(false);
+        while ((await ServerOfferStore.ReadAsync(store, config, text, ct)).PresetsOnly
+            && await ServerListsOnly.OfAsync(store, config, text, ct) is null)
+        {
+            logger.LogInformation("{Config}: waiting for the server's routing lists", config);
+            await Task.Delay(_livenessPoll, ct).ConfigureAwait(false);
+            await offers.AskAsync(config, text, ct).ConfigureAwait(false);
+        }
         if (await broker.KeepServerListsAsync(store, config, ct).ConfigureAwait(false))
         {
             broker.RerouteOthers(config);

@@ -37,7 +37,7 @@ internal static unsafe class NotificationGate
     {
         try
         {
-            var processes = Process.GetProcessesByNameBuildIdentity.WindowsUiProcess;
+            var processes = Process.GetProcessesByName(BuildIdentity.WindowsUiProcess);
             try
             {
                 if (processes.Length == 0)

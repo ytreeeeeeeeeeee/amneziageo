@@ -40,7 +40,7 @@ internal sealed class FleetLentNames(IStateStore store, string tunnel, ILogger l
                 continue;
             }
 
-            owners.Add(new FleetLentOwner(peer, new DomainMatcher(domains)));
+            owners.Add(new FleetLentOwner(peer, new NameRules(domains, [], [])));
             logger.LogInformation("{Peer}: {Count} name(s) are named by rules riding it, so this tunnel hands their lookups over instead of answering them", peer, domains.Count);
         }
 
@@ -50,25 +50,33 @@ internal sealed class FleetLentNames(IStateStore store, string tunnel, ILogger l
     /// <summary>
     /// The tunnel a rule named the name on, or null.
     /// </summary>
-    public string? Owner(string name)
+    public string? Owner(string name, NameMatch? local)
     {
-        return OwnerOf(_owners, name);
+        return OwnerOf(_owners, name, local);
     }
 
     /// <summary>
     /// The tunnel out of the given ones a rule named the name on, or null.
     /// </summary>
-    public static string? OwnerOf(IReadOnlyList<FleetLentOwner> owners, string name)
+    public static string? OwnerOf(IReadOnlyList<FleetLentOwner> owners, string name, NameMatch? local = null)
     {
+        var best = local;
+        string? tunnel = null;
         foreach (var owner in owners)
         {
-            if (owner.Matcher.IsTunneled(name))
+            if (owner.Matcher.Match(name) is not { } match)
             {
-                return owner.Tunnel;
+                continue;
+            }
+            var comparison = best is { } previous ? NameRules.Compare(match, previous) : 1;
+            if (comparison > 0 || (comparison == 0 && tunnel is not null && string.CompareOrdinal(owner.Tunnel, tunnel) < 0))
+            {
+                best = match;
+                tunnel = owner.Tunnel;
             }
         }
 
-        return null;
+        return tunnel;
     }
 
     /// <summary>
@@ -111,4 +119,4 @@ internal sealed class FleetLentNames(IStateStore store, string tunnel, ILogger l
 /// </summary>
 /// <param name="Tunnel">The tunnel the names ride.</param>
 /// <param name="Matcher">The names its rules matched.</param>
-internal sealed record FleetLentOwner(string Tunnel, DomainMatcher Matcher);
+internal sealed record FleetLentOwner(string Tunnel, NameRules Matcher);

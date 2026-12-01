@@ -3053,4 +3053,13 @@
   <data name="Notice_StoppedChannel" xml:space="preserve">
     <value>Туннель остановлен</value>
   </data>
+  <data name="Agent_RoutingEmptyCatalogue" xml:space="preserve">
+    <value>Сначала создайте или импортируйте список маршрутизации.</value>
+  </data>
+  <data name="Main_RoutingSetSummary" xml:space="preserve">
+    <value>В наборе: {0}. {1}</value>
+  </data>
+  <data name="Main_RoutingApplyError" xml:space="preserve">
+    <value>{0}: не удалось применить списки маршрутизации ({1}).</value>
+  </data>
 </root>

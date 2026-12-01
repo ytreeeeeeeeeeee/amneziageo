@@ -39,7 +39,7 @@ public sealed class RoutingCommandsTests : IDisposable
     {
         var link = new Link("proxy|geosite:youtube\ndirect|domain:bing.com");
 
-        Assert.Equal(Exit.Ok, await RoutingCommands.RunAsync(link, ["add", "main", "block|domain:bing.com"]));
+        Assert.Equal(Exit.Ok, await RoutingCommands.RunAsync(link, ["add-rule", "main", "block|domain:bing.com"]));
 
         Assert.Equal(new[] { IpcContract.OpSaveRoutingList, "6", "main", "proxy|geosite:youtube", "block|domain:bing.com" }, link.Sent[^1]);
     }
@@ -49,7 +49,7 @@ public sealed class RoutingCommandsTests : IDisposable
     {
         var link = new Link("proxy|geosite:youtube\ndirect|domain:bing.com");
 
-        Assert.Equal(Exit.Ok, await RoutingCommands.RunAsync(link, ["add", "main", "direct|domain:bing.com"]));
+        Assert.Equal(Exit.Ok, await RoutingCommands.RunAsync(link, ["add-rule", "main", "direct|domain:bing.com"]));
 
         Assert.DoesNotContain(link.Sent, sent => sent[0] == IpcContract.OpSaveRoutingList);
     }

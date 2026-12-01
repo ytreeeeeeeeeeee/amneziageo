@@ -3053,4 +3053,13 @@ an address is downloaded; Ctrl+Shift+V pastes from the terminal</value>
   <data name="Notice_StoppedChannel" xml:space="preserve">
     <value>Tunnel stopped</value>
   </data>
+  <data name="Agent_RoutingEmptyCatalogue" xml:space="preserve">
+    <value>Create or import a routing list first.</value>
+  </data>
+  <data name="Main_RoutingSetSummary" xml:space="preserve">
+    <value>Lists selected: {0}. {1}</value>
+  </data>
+  <data name="Main_RoutingApplyError" xml:space="preserve">
+    <value>{0}: could not apply routing lists ({1}).</value>
+  </data>
 </root>

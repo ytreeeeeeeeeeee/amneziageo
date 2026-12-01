@@ -216,7 +216,7 @@ internal static unsafe class Program
         try
         {
             var pids = new List<int>();
-            foreach (var process in Process.GetProcessesByNameBuildIdentity.WindowsTrayProcess)
+            foreach (var process in Process.GetProcessesByName(BuildIdentity.WindowsTrayProcess))
             {
                 using (process)
                 {
@@ -1083,7 +1083,7 @@ internal static unsafe class Program
     // forced kill only if a process hangs, so no GUI window outlives the tray it was supposed to exit with.
     private static void CloseUi()
     {
-        var processes = Process.GetProcessesByNameBuildIdentity.WindowsUiProcess;
+        var processes = Process.GetProcessesByName(BuildIdentity.WindowsUiProcess);
         if (processes.Length == 0)
         {
             return;

@@ -106,6 +106,7 @@ internal sealed class DnsProxy
     // Names another tunnel of the set carries: which one owns a name, and how it is asked to carry it. Both
     // stay empty on a machine that keeps one tunnel.
     private volatile Func<string, string?>? _lentOwner;
+    private volatile Func<string, NameMatch?, string?>? _competingOwner;
     private volatile Func<string, string, Task<IReadOnlyList<string>>>? _lentCarry;
     // Block bucket: names refused with NXDOMAIN before any tunnel/bypass decision; never tunneled or resolved.
     private volatile IReadOnlyList<GeoDomain> _blockDomains;
@@ -399,9 +400,11 @@ internal sealed class DnsProxy
     /// Points the names another tunnel of the set carries at it: the first delegate names that tunnel, the
     /// second has it look the name up and put the addresses on its own path.
     /// </summary>
-    public void SetLentNames(Func<string, string?> owner, Func<string, string, Task<IReadOnlyList<string>>> carry)
+    public void SetLentNames(Func<string, string?> owner, Func<string, string, Task<IReadOnlyList<string>>> carry,
+        Func<string, NameMatch?, string?>? competingOwner = null)
     {
         _lentOwner = owner;
+        _competingOwner = competingOwner;
         _lentCarry = carry;
         ClearCache();
     }
@@ -592,7 +595,8 @@ internal sealed class DnsProxy
     /// </summary>
     public void PassKnown(string name)
     {
-        if (_routing is null || !_cache.TryGetValue(CacheKey(name, TypeA), out var entry) || entry.Expiry <= Environment.TickCount64)
+        if (_routing is null || (_routing.DomainRulesFirst && NameVerdict(name) != RouteVerdict.None)
+            || !_cache.TryGetValue(CacheKey(name, TypeA), out var entry) || entry.Expiry <= Environment.TickCount64)
         {
             return;
         }
@@ -1018,9 +1022,9 @@ internal sealed class DnsProxy
                 return;
             }
 
-            // Block bucket wins over everything: a matched name is refused (NXDOMAIN) before any tunnel/bypass
-            // decision, so it never resolves and its connection is dropped.
-            if (name is not null && _names.Verdict(name) == RouteVerdict.Block)
+            var localMatch = name is null ? null : _names.Match(name);
+            var competing = name is null ? null : _competingOwner?.Invoke(name, localMatch);
+            if (competing is null && localMatch is { Verdict: RouteVerdict.Block })
             {
                 var blocked = DnsMessage.BuildNxDomain(query);
                 respond(blocked);
@@ -1047,6 +1051,10 @@ internal sealed class DnsProxy
             // Local/LAN names resolve via the LAN resolver and stay off the tunnel, and so does a Direct name
             // whatever proxy rule names it too.
             var path = name is null ? NamePath.Open : PathOf(name);
+            if (path == NamePath.Direct && competing is not null)
+            {
+                path = NamePath.Open;
+            }
             var isLocal = path == NamePath.Lan;
             var direct = path == NamePath.Direct;
             var kept = path != NamePath.Open;
@@ -1058,17 +1066,18 @@ internal sealed class DnsProxy
             // answer, even with no geo rule. Its decision comes from DNS-Client ETW, not the geo matcher, so it
             // overrides the bypass negative-cache; the ask behind this very query is waited for, so the first
             // answer the app gets already takes the tunnel.
-            var appDns = name is not null && !kept && _appDns is not null && await AskedByAsync(_appDns, name, started).ConfigureAwait(false);
+            var appDns = name is not null && competing is null && !kept && _appDns is not null && await AskedByAsync(_appDns, name, started).ConfigureAwait(false);
 
             // Matched names resolve via the clean tunnel resolver; others use the local resolver.
-            var geoMatch = !kept && !bypassed && name is not null && _names.Match(name) is { Verdict: RouteVerdict.Proxy } rule
+            var geoMatch = competing is null && !kept && !bypassed && localMatch is { Verdict: RouteVerdict.Proxy } rule
                 ? new DomainMatcher.GeoMatch(rule.Kind, rule.Value)
                 : (DomainMatcher.GeoMatch?)null;
             var matched = geoMatch is not null || appDns;
 
             // A name no rule here matches may still be named by a rule riding another tunnel of the set. This
             // machine looks addresses up in one place, so that tunnel never sees the name: it is handed over.
-            var lentTo = !kept && !bypassed && !matched && name is not null ? _lentOwner?.Invoke(name) : null;
+            var lentTo = !kept && !matched && name is not null
+                ? (_competingOwner is not null ? competing : !bypassed ? _lentOwner?.Invoke(name) : null) : null;
 
             // Remember a non-local miss so the matcher isn't re-run for it until the lists change. An app-tunnel
             // name is matched, so it is never bypassed.
@@ -1260,7 +1269,7 @@ internal sealed class DnsProxy
 
             // Install Direct host routes before the answer leaves, so the client's first packet already egresses the
             // physical path. Runs for cached answers too: a route reclaimed while idle is restored on the next query.
-            if (_routing is not null)
+            if (_routing is not null && (lentTo is null || _competingOwner is null))
             {
                 try
                 {
@@ -1273,7 +1282,7 @@ internal sealed class DnsProxy
                     var passed = byName == RouteVerdict.None && name is not null && addresses.Count > 0 && _passDns is not null && await AskedByAsync(_passDns, name, started).ConfigureAwait(false);
                     foreach (var address in addresses)
                     {
-                        if (byName is RouteVerdict.Direct or RouteVerdict.Block)
+                        if (byName is RouteVerdict.Direct or RouteVerdict.Block || (_routing.DomainRulesFirst && byName == RouteVerdict.Proxy))
                         {
                             _routing.Note(address, byName);
                         }

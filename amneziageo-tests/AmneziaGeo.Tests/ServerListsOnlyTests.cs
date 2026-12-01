@@ -2,6 +2,9 @@ using AmneziaGeo.Dal;
 using AmneziaGeo.Decl;
 using AmneziaGeo.Geo;
 using AmneziaGeo.Ipc;
+using AmneziaGeo.Ipc.Fleet;
+using AmneziaGeo.Windows.App;
+using AmneziaGeo.Windows.App.Fleet;
 using AmneziaGeo.Localization;
 using AmneziaGeo.Ui.Services;
 using AmneziaGeo.Ui.ViewModels;
@@ -89,6 +92,69 @@ public sealed class ServerListsOnlyTests : IAsyncLifetime
         var limit = await ServerListsOnly.OfAsync(_store, "office", CancellationToken.None);
 
         Assert.Equal(ids["Unblock"], limit!.Pick);
+    }
+
+    [Fact]
+    public async Task RestrictedServerUsesItsOwnSetAndIsUnavailableToAnUnrelatedRule()
+    {
+        await _store.InitializeRoutingSelectionAsync();
+        await AskAsync(true, Item(First, "Base", Morning, marked: true), Item(Second, "Media", Morning));
+        var ids = await IdsAsync();
+        var scoped = new ScopedStateStore(_store, _store);
+        var geo = new GeoConfigurator(scoped, new WindowsGeoFileStore());
+        var own = await geo.ApplyToRoutingListAsync(0, "Work", ["proxy|domain:github.com"]);
+        await _store.SetRoutingMembershipAsync([ids["Media"], own], true);
+        await _store.SetRoutingEnabledAsync(true);
+        var fleet = new FleetControl(new FleetLive());
+        fleet.Add("office");
+        fleet.Add("home");
+        fleet.SetTarget(FleetTargets.Key(own, "domain:github.com"), RuleRoute.Parse("office,block"));
+        async Task<AppliedRoutingSet> Project(string config)
+        {
+            await RoutingProjection.ProjectAsync(scoped, geo, fleet, config,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, CancellationToken.None);
+            return (await scoped.GetActiveTunnelGeoAsync(config))!.AppliedSet!;
+        }
+
+        var office = await Project("office");
+        Assert.Equal(2, office.Sources.Count(s => s.AppliesToTunnel));
+        var foreign = office.Sources.Single(s => s.Id == own);
+        Assert.False(foreign.AppliesToTunnel);
+        Assert.Equal(RouteRole.Block, Assert.Single(foreign.Matches!).Effective.Role);
+        var home = await Project("home");
+        Assert.Equal(RouteRole.Block, Assert.Single(home.Sources.Single(s => s.Id == own).Matches!).Effective.Role);
+        await _store.SetRoutingEnabledAsync(false);
+        Assert.Equal(ids["Base"], Assert.Single((await Project("office")).Sources).Id);
+        Assert.Contains(own, (await _store.GetRoutingSelectionAsync()).ListIds);
+    }
+
+    [Fact]
+    public async Task AutomaticServerListKeepsItsDomainOnThatTunnelWhenAnotherIsPrimary()
+    {
+        await _store.InitializeRoutingSelectionAsync();
+        await AskAsync(true, Item(First, "Base", Morning, marked: true)
+            .Replace("geosite:youtube", "domain:www.example.com", StringComparison.Ordinal));
+        var scoped = new ScopedStateStore(_store, _store);
+        var geo = new GeoConfigurator(scoped, new NoFiles());
+        var fleet = new FleetControl(new FleetLive());
+        fleet.Add("office");
+        fleet.Add("home");
+        fleet.SetRole("home", TunnelRoles.Primary);
+        Assert.Equal("home", fleet.Carrier);
+        var logger = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
+        await RoutingProjection.ProjectAsync(scoped, geo, fleet, "office", logger, CancellationToken.None);
+        await RoutingProjection.ProjectAsync(scoped, geo, fleet, "home", logger, CancellationToken.None);
+        var office = (await scoped.GetActiveTunnelGeoAsync("office"))!.AppliedSet!;
+        var rule = Assert.Single(Assert.Single(office.Sources).Matches!);
+        Assert.Equal("domain:www.example.com", GeoConfigurator.Format(rule.Effective));
+        Assert.Equal(RouteRole.Proxy, rule.Effective.Role);
+        Assert.Null((await scoped.GetActiveTunnelGeoAsync("home"))?.AppliedSet);
+
+        await RoutingProjection.ProjectAsync(scoped, geo, fleet, "office", logger, CancellationToken.None,
+            office.Sources.Select(source => source.Id).ToArray());
+        var readdressed = (await scoped.GetActiveTunnelGeoAsync("office"))!.AppliedSet!;
+        Assert.Equal(rule, Assert.Single(Assert.Single(readdressed.Sources).Matches!));
     }
 
     [Fact]

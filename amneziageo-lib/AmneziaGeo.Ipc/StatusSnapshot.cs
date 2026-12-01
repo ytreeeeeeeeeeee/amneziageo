@@ -242,4 +242,10 @@ public sealed record StatusSnapshot(
     /// <summary>
     /// The SHA-256 of the certificate the server of the setup answers under, empty where the machine proves it.
     /// </summary>
-    string UpdateSetupPin = "");
+    string UpdateSetupPin = "",
+
+    /// <summary>The saved set and its independent switch, when the agent supports multiple lists.</summary>
+    AmneziaGeo.Decl.RoutingSelection? RoutingSelection = null,
+    IReadOnlyDictionary<string, long>? AutomaticRoutingLists = null,
+    IReadOnlyDictionary<long, string>? RequiredRoutingLists = null,
+    IReadOnlyDictionary<string, string>? RoutingApplyErrors = null);
