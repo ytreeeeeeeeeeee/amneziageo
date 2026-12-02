@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AmneziaGeo.Decl;
 using AmneziaGeo.Ipc;
 
 namespace AmneziaGeo.Android.Engine;
@@ -105,7 +106,28 @@ internal sealed class VpnSessionFiles(string directory)
 
         using var stream = File.OpenRead(path);
         var request = JsonSerializer.Deserialize<VpnRequest>(stream);
-        return request is { Config.Length: > 0 } ? request : null;
+        if (request is not { Config.Length: > 0 })
+        {
+            return null;
+        }
+
+        // Always-on can resume a plan saved before full mode stopped applying app proxy rules.
+        if (request.Plan is { FullTunnel: true, TunnelApps.Count: > 0 } plan)
+        {
+            return request with
+            {
+                AppMode = null,
+                AppList = null,
+                Plan = plan with
+                {
+                    TunnelApps = [],
+                    ExpandedRules = [.. plan.ExpandedRules.Where(entry =>
+                        entry.Rule is not { Kind: GeoRuleKind.App, Role: RouteRole.Proxy })]
+                }
+            };
+        }
+
+        return request;
     }
 
     private static void WriteAtomic(string path, VpnRequest request)

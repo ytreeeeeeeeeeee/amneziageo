@@ -48,6 +48,19 @@ public sealed class NameRulesTests : IAsyncLifetime
     }
 
     [Fact]
+    public void ExcludedDomains_AreDirectUnlessABlockRuleMatches()
+    {
+        var rules = new NameRules([Named("work.example"), Named("blocked.example")], [], [Category("example")],
+            [Named("example")]);
+
+        Assert.Equal(RouteVerdict.Block, rules.Verdict("work.example"));
+        Assert.Equal(RouteVerdict.Block, rules.Verdict("blocked.example"));
+
+        rules = new NameRules([Named("work.example")], [], [], [Named("example")]);
+        Assert.Equal(RouteVerdict.Direct, rules.Verdict("work.example"));
+    }
+
+    [Fact]
     public void AHostTheListNames_OutranksItsCategory()
     {
         var rules = new NameRules(

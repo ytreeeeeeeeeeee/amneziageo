@@ -1,4 +1,5 @@
 using AmneziaGeo.Android.Engine;
+using AmneziaGeo.Decl;
 using Xunit;
 
 namespace AmneziaGeo.Tests;
@@ -51,6 +52,45 @@ public sealed class VpnSessionFilesTests
             Assert.Null(files.ReadStaged(second));
             Assert.Equal("second", restored.Name);
             Assert.Equal("198.51.100.0/24", Assert.Single(restored.Plan!.DirectRoutes));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void ResumeDropsAppProxyRulesFromLegacyFullPlans(bool full, bool attributed, bool dropAppRule)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var files = new VpnSessionFiles(directory.FullName);
+            var request = Request("saved", "192.0.2.0/24");
+            files.Write(request with
+            {
+                AppMode = "include",
+                AppList = ["com.example.tunnel"],
+                BypassApps = ["com.example.bypass"],
+                Plan = request.Plan! with
+                {
+                    FullTunnel = full,
+                    TunnelApps = attributed ? ["com.example.tunnel"] : [],
+                    ExpandedRules = [new(new GeoRule(GeoRuleKind.App, "com.example.tunnel"), [], [])]
+                }
+            });
+
+            var restored = Assert.IsType<VpnRequest>(files.Read());
+            Assert.Equal(full, restored.Plan!.FullTunnel);
+            Assert.Equal(dropAppRule ? null : "include", restored.AppMode);
+            Assert.Equal(dropAppRule ? null : new[] { "com.example.tunnel" }, restored.AppList);
+            Assert.Equal(attributed && !dropAppRule ? 1 : 0, restored.Plan.TunnelApps.Count);
+            Assert.Equal(dropAppRule ? 0 : 1, restored.Plan.ExpandedRules.Count);
+            Assert.Equal("com.example.bypass", Assert.Single(restored.BypassApps!));
+            Assert.Equal("192.0.2.0/24", Assert.Single(restored.Plan.DirectRoutes));
         }
         finally
         {

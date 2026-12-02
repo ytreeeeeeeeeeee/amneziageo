@@ -22,7 +22,7 @@ namespace AmneziaGeo.Android.Ui.Services;
 /// In-process agent for the Android head: persists configs, projects status snapshots, and drives
 /// the tunnel through <see cref="GeoVpnService"/>.
 /// </summary>
-internal sealed class AndroidAgentConnection : IAgentConnection
+internal sealed partial class AndroidAgentConnection : IAgentConnection
 {
     private readonly Dictionary<string, string> _configs = new(StringComparer.Ordinal);
 
@@ -130,7 +130,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     private PendingLaunch? _pendingLaunch;
 
     private sealed record PendingLaunch(string Id, string Config, bool PlanAttributed, string DownNotice,
-        WsEndpoint? Front, bool RestartRequired);
+        WsEndpoint? Front, bool RestartRequired, IReadOnlyList<RoutingRuleSource> RoutingSources);
     private readonly Handler _ticks = new(Looper.MainLooper!);
 
     // Когда голова собирала снимок по показанию связи.
@@ -140,7 +140,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     private volatile bool _linkUntold;
 
     private string? _selectedTarget;
-    private long? _selectedRoutingList;
+    private long? _legacyRoutingList;
 
     // What the notification of a tunnel taken down was last told, so the same is not posted again.
     private string _downNotice = string.Empty;
@@ -495,6 +495,9 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             case IpcContract.OpAssignRouting:
                 return await AssignRoutingAsync(args).ConfigureAwait(false);
 
+            case IpcContract.OpEditRoutingSelection:
+                return await EditRoutingSelectionAsync(args).ConfigureAwait(false);
+
             case IpcContract.OpAddSource:
                 return await AddSourceAsync(args);
 
@@ -754,6 +757,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             return Refuse(ConnectFailureReason.PermissionDenied, string.Empty, "vpn permission denied");
         }
 
+        await EnsureInitAsync().ConfigureAwait(false);
         var (standing, restart) = _connectPreparation.Apply(() =>
         {
             // A tunnel connected on another configuration stays until the server of this one answers.
@@ -761,6 +765,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             var previous = SwitchGuard.Standing(live, _boundStatus, _boundTarget, configName);
             var restartRequired = _restartRequired;
             _raiseOwed = false;
+            _routingApplyErrors = null;
             ClearConnectFailure();
             _retryAttempt = 0;
             _restartRequired = false;
@@ -779,15 +784,9 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         ct.ThrowIfCancellationRequested();
         await RefreshOffersAsync().ConfigureAwait(false);
 
-        // A list the server put in use joins the plan of this connect, and the lists it handed out show at once.
-        ct.ThrowIfCancellationRequested();
-        if (await TakeStorePickAsync().ConfigureAwait(false))
-        {
-            _connectPreparation.Apply(() => _restartRequired = false, ct);
-        }
-
-        await KeepServerListsAsync(configName).ConfigureAwait(false);
+        var restriction = await WaitForServerListsAsync(configName, configText, offer, ct).ConfigureAwait(false);
         await RefreshRoutingSummariesAsync().ConfigureAwait(false);
+        offer = await _offers.OfferAsync(configName, configText, ct).ConfigureAwait(false);
         await RefreshGeoSourcesAsync().ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         if (standing is not null && SwitchGuard.Keeps(await AskedAsync(configName, configText, ct).ConfigureAwait(false)))
@@ -796,14 +795,27 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         }
 
         var transport = _transports.GetValueOrDefault(configName);
-        var listId = ConfigRouting.Allowed(transport) ? _selectedRoutingList : null;
+        var ids = RoutingIds(configName, restriction, out var automatic);
         var useRouter = transport?.UseRouter != false;
 
         // Правила разворачиваются в пуле: агент живёт в процессе UI, и план большого списка держит поток.
         var planStarted = System.Environment.TickCount64;
-        var session = await Task.Run(() => PrepareSessionPlanAsync(useRouter, listId), ct).ConfigureAwait(false);
+        (string Mode, string[] Packages, string[] Bypass, GeoRoutingPlan Plan, string Stamp, bool Rebuilt) session;
+        try
+        {
+            session = await Task.Run(() => PrepareSessionPlanAsync(useRouter, ids, automatic, ct), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not System.OperationCanceledException)
+        {
+            _connectPreparation.Apply(() =>
+            {
+                ReportRoutingApplyError(configName, (_routingSummaries ?? []).Where(row => ids.Contains(row.Id)).Select(row => row.Name));
+                return true;
+            }, ct);
+            throw;
+        }
         ct.ThrowIfCancellationRequested();
-        var words = await NoticeWordsAsync().ConfigureAwait(false);
+        var words = await NoticeWordsAsync(session.Plan.Sources).ConfigureAwait(false);
         var dns = await _store.GetConfigDnsAsync(configName, ct).ConfigureAwait(false);
         var vpnDns = VpnDns.Pick(dns, offer.Dns(), WgConfigEditor.GetDns(configText), Beside(true));
         var front = Front(configName, configText);
@@ -822,7 +834,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         ct.ThrowIfCancellationRequested();
         var id = VpnBridge.StageRequest(request);
         var delivery = new PendingLaunch(id, configName, session.Plan.TunnelApps.Count > 0,
-            DownKey(configName, words), front, restart);
+            DownKey(configName, words), front, restart, session.Plan.Sources);
         var started = false;
         try
         {
@@ -900,7 +912,9 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         _active = true;
         _boundTarget = live.Detail;
         _boundStatus = live.Stage == VpnStage.Connected ? ConnectionStatus.Connected : ConnectionStatus.Connecting;
-        _planAttributed = VpnBridge.ReadRequest()?.Plan?.TunnelApps.Count > 0;
+        var plan = VpnBridge.ReadRequest()?.Plan;
+        _planAttributed = plan?.TunnelApps.Count > 0;
+        _appliedRoutingSources = plan?.Sources ?? [];
         _watch.Heard();
         return true;
     }
@@ -993,12 +1007,15 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     }
 
     // The words of the tunnel notification in the language the window is set to, with the routing list in use.
-    private async Task<NoticeWords> NoticeWordsAsync()
+    private async Task<NoticeWords> NoticeWordsAsync(IReadOnlyList<RoutingRuleSource>? sources = null)
     {
         var language = UiPreferences.Load().Language;
         var takes = _selectedTarget is not { Length: > 0 } name
             || ConfigRouting.Allowed(_transports.GetValueOrDefault(name));
-        var list = takes ? await ListNameAsync(_selectedRoutingList).ConfigureAwait(false) ?? string.Empty : string.Empty;
+        var ids = _routingSelection.Enabled ? _routingSelection.ListIds : [];
+        var list = sources is not null ? string.Join(", ", sources.Select(source => source.Name))
+            : takes ? string.Join(", ", (_routingSummaries ?? []).Where(row => ids.Contains(row.Id)).Select(row => row.Name))
+            : string.Empty;
         var lists = takes && (list.Length > 0 || await AnyListAsync().ConfigureAwait(false));
         return new NoticeWords(
             Loc.GetIn(language, "Status_Connected"),
@@ -1100,6 +1117,9 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         _watch.Heard();
         _boundStatus = told.Stage == VpnStage.Connected ? ConnectionStatus.Connected : ConnectionStatus.Connecting;
         _boundTarget = told.Detail.Length > 0 ? told.Detail : _selectedTarget;
+        var plan = VpnBridge.ReadRequest()?.Plan;
+        _planAttributed = plan?.TunnelApps.Count > 0;
+        _appliedRoutingSources = plan?.Sources ?? [];
         global::Android.Util.Log.Info("AndroidAgent", $"the head comes up on the stage the tunnel wrote: {told.Stage} {_boundTarget}");
     }
 
@@ -1341,6 +1361,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             }
 
             _planAttributed = launch.PlanAttributed;
+            _appliedRoutingSources = launch.RoutingSources;
             _downNotice = launch.DownNotice;
             _handedFront = launch.Front;
             _frontHanded = true;
@@ -1379,7 +1400,6 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         {
             case VpnStage.Connecting:
                 _active = true;
-                _restartRequired = false;
                 _boundStatus = ConnectionStatus.Connecting;
                 _boundTarget = session;
                 break;
@@ -1396,6 +1416,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
                 break;
             case VpnStage.Disconnected:
                 _active = false;
+                _appliedRoutingSources = [];
                 _restartRequired = false;
                 _boundStatus = ConnectionStatus.Disconnected;
                 _boundTarget = null;
@@ -1405,6 +1426,12 @@ internal sealed class AndroidAgentConnection : IAgentConnection
                 ForgetKeptSwitch();
                 break;
             case VpnStage.Failed:
+                if (reason == nameof(ConnectFailureReason.TooManyRoutes) && _boundTarget is { } failedConfig)
+                {
+                    ReportRoutingApplyError(failedConfig, _appliedRoutingSources.Select(source => source.Name));
+                }
+
+                _appliedRoutingSources = [];
                 _active = false;
                 _restartRequired = false;
                 _boundStatus = ConnectionStatus.Disconnected;
@@ -1570,7 +1597,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     // A live tun keeps the routes establish() was given, so an edited list only reaches the tunnel on a reconnect.
     private void MarkRoutingChanged(long listId)
     {
-        if (_active && RoutedList == listId)
+        if (_active && _appliedRoutingSources.Any(source => source.Id == listId))
         {
             _restartRequired = true;
             _log.Info("agent", "the edited routing list applies on the next connect");
@@ -1601,7 +1628,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             BoundStatus: _boundStatus,
             RestartRequired: _restartRequired,
             SelectedTarget: _selectedTarget ?? string.Empty,
-            SelectedRoutingList: _selectedRoutingList,
+            SelectedRoutingList: FirstEnabledRoutingList,
             Sources: BuildSources(),
             ConnectFailed: _connectFailed,
             ConnectFailReason: _connectFailReason,
@@ -1655,7 +1682,14 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             ProxyClients: proxy.Clients,
             ServerListsOf: ShownServerLists?.Config ?? string.Empty,
             ServerLists: ShownServerLists?.Lists,
-            FoundApps: _appFinds);
+            FoundApps: _appFinds,
+            RoutingSelection: _routingSelection,
+            AutomaticRoutingLists: AutomaticRoutingLists(),
+            RequiredRoutingLists: RequiredRoutingLists(),
+            RoutingApplyErrors: _routingApplyErrors,
+            RoutingSetRouteCount: _routingBudget?.Count,
+            RoutingSetRouteLimit: _routingBudget?.Limit,
+            WaitingForRoutingLists: _waitingForLists is not null);
 
         SnapshotReceived?.Invoke(Latest);
         if (activeChanged)
@@ -1885,9 +1919,10 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         _log.Info("agent", "android agent started");
         _ = Task.Run(() => CrashLog.ReportPastExits(_log));
         await _store.InitializeAsync().ConfigureAwait(false);
+        await _store.InitializeRoutingSelectionAsync(_legacyRoutingList).ConfigureAwait(false);
+        await RefreshRoutingSelectionAsync().ConfigureAwait(false);
         await GeoDefaults.SeedAsync(_store, _geoFiles, null, CancellationToken.None).ConfigureAwait(false);
         await RematerializeIfStaleAsync().ConfigureAwait(false);
-        await TakeStorePickAsync().ConfigureAwait(false);
         await RefreshTransportsAsync().ConfigureAwait(false);
         await RefreshRoutingSummariesAsync().ConfigureAwait(false);
         await RefreshGeoSourcesAsync().ConfigureAwait(false);
@@ -2128,8 +2163,14 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     // Re-materializes routing lists against the changed bases, refreshes caches, and pushes a fresh snapshot.
     private async Task AfterSourcesChangedAsync()
     {
-        var routed = _active ? RoutedList : null;
-        var before = routed is { } held ? await _store.GetRoutingListAsync(held).ConfigureAwait(false) : null;
+        var before = new List<RoutingList>();
+        foreach (var source in _active ? _appliedRoutingSources : [])
+        {
+            if (await _store.GetRoutingListAsync(source.Id).ConfigureAwait(false) is { } list)
+            {
+                before.Add(list);
+            }
+        }
         try
         {
             await _geo.RematerializeAllRoutingListsAsync().ConfigureAwait(false);
@@ -2141,11 +2182,12 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         // The tunnel routes by the plan it was raised with. A base that changed what the routed list carries reaches
         // it only with a fresh tunnel, and the owner is told so rather than having the tunnel raised behind their
         // back: what the list sends through it goes past it while the tunnel is down.
-        if (before is not null && routed is { } listId && !_restartRequired
-            && !SameCarry(before, await _store.GetRoutingListAsync(listId).ConfigureAwait(false)))
+        foreach (var list in before)
         {
-            _restartRequired = true;
-            _log.Info("agent", "the refreshed rule databases change what the routing list carries; they apply on the next connect");
+            if (!SameCarry(list, await _store.GetRoutingListAsync(list.Id).ConfigureAwait(false)))
+            {
+                MarkRoutingChanged(list.Id);
+            }
         }
 
         await RefreshRoutingSummariesAsync().ConfigureAwait(false);
@@ -2264,6 +2306,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             .ToList();
         _serverLists = await ServerListsLimitAsync().ConfigureAwait(false);
         _appFinds = await AppFinds.ReadAsync(_store).ConfigureAwait(false);
+        await RefreshRoutingSelectionAsync().ConfigureAwait(false);
     }
 
     // Has the programs of the device searched again behind a command that changed a routing list.
@@ -2295,12 +2338,15 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             }
 
             _log.Info("agent", $"programs found again for {string.Join(", ", search.Changed.Select(name => "app:" + name))}");
-            if (_active && RoutedList is { } listId
-                && await _store.GetRoutingListStampAsync(listId).ConfigureAwait(false) is { } stamp
-                && AppFinds.NamesOf(stamp.Rules).Intersect(search.Changed, StringComparer.OrdinalIgnoreCase).Any())
+            foreach (var source in _active ? _appliedRoutingSources : [])
             {
-                _log.Info("agent", "the routed list names other programs now; the session is built again with them");
-                _ = SetConnectionAsync("connect");
+                if (await _store.GetRoutingListStampAsync(source.Id).ConfigureAwait(false) is { } stamp
+                    && AppFinds.NamesOf(stamp.Rules).Intersect(search.Changed, StringComparer.OrdinalIgnoreCase).Any())
+                {
+                    _log.Info("agent", "an applied routing list names other programs now; the session is built again with them");
+                    _ = SetConnectionAsync("connect");
+                    break;
+                }
             }
 
             PushSnapshot();
@@ -2328,32 +2374,6 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     // The limit as the snapshot shows it: the one of the configuration standing up.
     private ListsLimit? ShownServerLists =>
         _active && _serverLists is { } limit && string.Equals(limit.Config, _boundTarget, StringComparison.Ordinal) ? limit : null;
-
-    // Puts on the routing list a configuration whose server allows none but its own lists, and puts one of them in
-    // use in place of the list in use; returns whether either changed.
-    private async Task<bool> KeepServerListsAsync(string config)
-    {
-        var text = _configs.GetValueOrDefault(config);
-        var routed = await ServerListsOnly.RoutingOnAsync(_store, config, text, CancellationToken.None).ConfigureAwait(false);
-        if (routed)
-        {
-            await RefreshTransportsAsync().ConfigureAwait(false);
-            _log.Info("agent", $"{config}: its server allows none but its own routing lists; the configuration takes the routing list");
-        }
-
-        var limit = await ServerListsOnly.OfAsync(_store, config, text, CancellationToken.None).ConfigureAwait(false);
-        if (ServerListsOnly.Switch(limit, _selectedRoutingList) is not { } pick)
-        {
-            return routed;
-        }
-
-        Journal(SwitchLog.RoutingList(await ListNameAsync(_selectedRoutingList).ConfigureAwait(false), await ListNameAsync(pick).ConfigureAwait(false)));
-        _selectedRoutingList = pick;
-        Save();
-        _log.Info("agent", $"{config}: its server allows none but its own routing lists; routing list {pick} is put in use");
-
-        return true;
-    }
 
     // Downloads the geoip databases on first use; retries after a failed attempt.
     private Task EnsureGeoFilesAsync()
@@ -2473,16 +2493,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             return Fail();
         }
 
-        var lists = await _store.ListRoutingListsAsync().ConfigureAwait(false);
-
         var savedId = await _geo.ApplyToRoutingListAsync(id, name, [.. args.Skip(2)]).ConfigureAwait(false);
-
-        // The first list applies at once.
-        if (id == 0 && lists.Count == 0)
-        {
-            _selectedRoutingList = savedId;
-            Save();
-        }
 
         MarkRoutingChanged(savedId);
         await RefreshRoutingSummariesAsync().ConfigureAwait(false);
@@ -2600,18 +2611,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         }
 
         await EnsureInitAsync().ConfigureAwait(false);
-        await _store.RemoveRoutingListAsync(id).ConfigureAwait(false);
-        MarkRoutingChanged(id);
-
-        // Turns routing off when the removed list was the selected one.
-        if (_selectedRoutingList == id)
-        {
-            _selectedRoutingList = null;
-            Save();
-        }
-
-        await RefreshRoutingSummariesAsync().ConfigureAwait(false);
-        PushSnapshot();
+        await RemoveFromCatalogueAsync(id).ConfigureAwait(false);
         return Ok();
     }
 
@@ -2785,17 +2785,11 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         }
 
         var routingBlocks = new List<PortableBundle.RoutingBlock>();
-        var activeList = default(RoutingList);
         if (routingNames.Count > 0)
         {
             var (picked, _) = BundleLists.Pick(await _store.ListRoutingListsAsync().ConfigureAwait(false), routingNames);
             foreach (var (key, list) in picked)
             {
-                if (_selectedRoutingList == list.Id)
-                {
-                    activeList = list;
-                }
-
                 // Role-tagged tokens: bare ones would re-import every rule as Proxy.
                 var rules = list.Rules.Select(GeoConfigurator.FormatWithRole).ToList();
                 if (selection.RoutingRules is not null && selection.RoutingRules.TryGetValue(key, out var kept))
@@ -2808,7 +2802,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
                 routingBlocks.Add(new PortableBundle.RoutingBlock(
                     list.Name,
                     rules,
-                    settings is null ? null : new PortableBundle.RoutingSettingsBlock(settings.Exclusions, settings.AllUdp),
+                    settings is null ? null : new PortableBundle.RoutingSettingsBlock(settings.Exclusions, settings.AllUdp, settings.Mode, settings.UseGlobalProxy),
                     list.Uid));
             }
         }
@@ -2823,9 +2817,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             PortableBundle.CurrentVersion,
             configBlocks,
             routingBlocks,
-            ActiveConfig: activeConfig,
-            ActiveRoutingList: activeList?.Name,
-            ActiveRoutingListId: activeList?.Uid);
+            ActiveConfig: activeConfig);
         _log.Info("agent", $"exported bundle: {configBlocks.Count} configs, {routingBlocks.Count} routing lists");
         return new IpcAck(true, PortableBundle.Serialize(bundle));
     }
@@ -2873,7 +2865,6 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         var configNames = new HashSet<string>(_configs.Keys, StringComparer.Ordinal);
         var renames = new List<string>();
         var importedConfigs = new Dictionary<string, string>(StringComparer.Ordinal);
-        var importedLists = new List<(PortableBundle.RoutingBlock Block, long Id)>();
 
         foreach (var block in bundle.Configs)
         {
@@ -2917,15 +2908,14 @@ internal sealed class AndroidAgentConnection : IAgentConnection
                         : block.Rules.ToList();
                     await _geo.ApplyToRoutingListAsync(existing.Id, merge ? existing.Name : BundleLists.NameOf(block), merged).ConfigureAwait(false);
                     await ApplyRoutingSettingsAsync(existing.Id, block.Settings).ConfigureAwait(false);
+                    MarkRoutingChanged(existing.Id);
                 }
 
-                importedLists.Add((block, existing.Id));
                 continue;
             }
 
             // A list no row holds lands under its own name and id; a bundle of an earlier build gives no id.
             var newId = await _geo.ApplyToRoutingListAsync(0, BundleLists.NameOf(block), block.Rules, block.Id ?? string.Empty).ConfigureAwait(false);
-            importedLists.Add((block, newId));
             await ApplyRoutingSettingsAsync(newId, block.Settings).ConfigureAwait(false);
         }
 
@@ -2934,7 +2924,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             _log.Info("agent", $"the bundle carries {legacy.Count} profile(s) from an older build; their pairings are dropped");
         }
 
-        RestoreBundleSelection(bundle, importedConfigs, importedLists);
+        RestoreBundleConfig(bundle, importedConfigs);
         Save();
         await RefreshRoutingSummariesAsync().ConfigureAwait(false);
         PushSnapshot();
@@ -2964,10 +2954,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     }
 
     // Ставит выбор из бандла, пока своего нет: чужой выбор при восстановлении не трогается.
-    private void RestoreBundleSelection(
-        PortableBundle.Bundle bundle,
-        IReadOnlyDictionary<string, string> configs,
-        IReadOnlyList<(PortableBundle.RoutingBlock Block, long Id)> lists)
+    private void RestoreBundleConfig(PortableBundle.Bundle bundle, IReadOnlyDictionary<string, string> configs)
     {
         if (string.IsNullOrEmpty(_selectedTarget)
             && bundle.ActiveConfig is { Length: > 0 } config
@@ -2975,16 +2962,6 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         {
             _selectedTarget = name;
             _log.Info("agent", $"the bundle's server is selected again: {name}");
-        }
-
-        // The list in use is found by its id; a bundle of an earlier build names it only.
-        var active = bundle.ActiveRoutingListId is { Length: > 0 } uid
-            ? lists.FirstOrDefault(one => string.Equals(one.Block.Id, uid, StringComparison.Ordinal))
-            : lists.FirstOrDefault(one => bundle.ActiveRoutingList is { Length: > 0 } named && string.Equals(one.Block.Name, named, StringComparison.Ordinal));
-        if (_selectedRoutingList is null && active.Block is not null)
-        {
-            _selectedRoutingList = active.Id;
-            _log.Info("agent", $"the bundle's routing list is applied again: {active.Block.Name}");
         }
     }
 
@@ -3026,7 +3003,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         }
 
         await _store.SetRoutingSettingsAsync(
-            new RoutingSettings(listId, settings.Exclusions, settings.AllUdp, "split")).ConfigureAwait(false);
+            new RoutingSettings(listId, settings.Exclusions, settings.AllUdp, settings.Mode, settings.UseGlobalProxy)).ConfigureAwait(false);
     }
 
     // Stores a config's websocket switch and front, tunnel MTU and IPv6 opt-in; all reach the tunnel builder on the
@@ -3251,15 +3228,22 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     {
         await RefreshOffersAsync().ConfigureAwait(false);
         await RefreshSubscriptionMembersAsync().ConfigureAwait(false);
-        await TakeStorePickAsync().ConfigureAwait(false);
-        FindAppsLater();
-        if (_active && string.Equals(_boundTarget, config, StringComparison.Ordinal) && await KeepServerListsAsync(config).ConfigureAwait(false))
+        await RefreshRoutingSummariesAsync().ConfigureAwait(false);
+        if (Carries(config))
         {
-            _restartRequired = true;
-            _log.Info("agent", "the routing list the server allows applies on the next connect");
+            var offer = await _offers.OfferAsync(config, _configs.GetValueOrDefault(config), CancellationToken.None).ConfigureAwait(false);
+            var limit = ShownServerLists;
+            var applied = _appliedRoutingSources.Select(source => source.Id);
+            var differs = offer.PresetsOnly && limit is null
+                || !RoutingIds(config, limit, out _).ToHashSet().SetEquals(applied);
+            if (differs)
+            {
+                _restartRequired = true;
+                _log.Info("agent", "the routing lists the server allows apply on the next connect");
+            }
         }
 
-        await RefreshRoutingSummariesAsync().ConfigureAwait(false);
+        FindAppsLater();
         await RefreshGeoSourcesAsync().ConfigureAwait(false);
         PushSnapshot();
         RedialForFront(config);
@@ -3278,29 +3262,6 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         _frontHanded = false;
         _log.Info("agent", $"{config}: its server names another websocket front than the one the tunnel dials; the tunnel is dialed again");
         _ = RestartTunnelAsync();
-    }
-
-    // A list the store side puts in picks itself in the store, where this agent keeps no pick: it takes the pick over
-    // while it has none of its own, and clears it there either way, so a pick the owner drops does not come back.
-    // Returns whether it took the pick over.
-    private async Task<bool> TakeStorePickAsync()
-    {
-        if (await _store.GetSelectedRoutingListAsync().ConfigureAwait(false) is not { } picked)
-        {
-            return false;
-        }
-
-        await _store.SetSelectedRoutingListAsync(null).ConfigureAwait(false);
-        if (_selectedRoutingList is not null || !(await _store.ListRoutingListsAsync().ConfigureAwait(false)).Any(list => list.Id == picked))
-        {
-            return false;
-        }
-
-        _selectedRoutingList = picked;
-        Save();
-        MarkRoutingChanged(picked);
-
-        return true;
     }
 
     // The files of the geo sources a server handed out are fetched in the background, then the lists take them.
@@ -3392,84 +3353,70 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         _stale = await SubscriptionBinding.StaleAsync(_store, CancellationToken.None).ConfigureAwait(false);
     }
 
-    // Picks the routing list every config uses. Args: list id, or "none" to turn routing off.
-    private async Task<IpcAck> AssignRoutingAsync(IReadOnlyList<string> args)
-    {
-        var listArg = args.Count > 0 ? args[0] : "none";
-        var picked = string.Equals(listArg, "none", StringComparison.OrdinalIgnoreCase)
-            || !long.TryParse(listArg, NumberStyles.Integer, CultureInfo.InvariantCulture, out var listId)
-                ? null
-                : (long?)listId;
-        if (ServerListsOnly.Refusal(await ServerListsLimitAsync().ConfigureAwait(false), picked) is { } refusal)
-        {
-            return refusal;
-        }
-
-        var names = await Task.Run(async () => (
-            From: await ListNameAsync(_selectedRoutingList).ConfigureAwait(false),
-            To: await ListNameAsync(picked).ConfigureAwait(false))).ConfigureAwait(false);
-
-        // The list in force picked again changes nothing the tunnel carries, and raising it again would only open a
-        // gap where its traffic goes past it; a pending edit still asks for the fresh tunnel it needs.
-        var same = picked == _selectedRoutingList && !_restartRequired;
-        Journal(SwitchLog.RoutingList(names.From, names.To));
-        _selectedRoutingList = picked;
-        Save();
-        PushSnapshot();
-        if (_active && !same)
-        {
-            _ = SetConnectionAsync("connect");
-        }
-
-        return Ok();
-    }
-
-    // Reuse only the plan committed together with the request that owns it.
+    // A cached plan fits only when every participating list and its surroundings still match.
     private async Task<(string Mode, string[] Packages, string[] Bypass, GeoRoutingPlan Plan, string Stamp, bool Rebuilt)>
-        PrepareSessionPlanAsync(bool useRouter, long? listId)
+        PrepareSessionPlanAsync(bool useRouter, IReadOnlyList<long> ids, long? automatic, CancellationToken ct)
     {
-        await EnsureInitAsync().ConfigureAwait(false);
-        var stamp = AppFinds.ExpandStamp(listId is { } id
-            ? await _store.GetRoutingListStampAsync(id).ConfigureAwait(false) : null, _appFinds);
-        var settings = listId is { } settingsId
-            ? await _store.GetRoutingSettingsAsync(settingsId).ConfigureAwait(false) : null;
-        var split = AppSplit(stamp, settings, useRouter);
-        var mark = RoutingPlanStamp.Of(stamp, settings, InboundRanges(), useRouter, PerAppSupported, _routeTtl, _splitLimit);
-        if (VpnBridge.ReadRequest() is { Plan: { } held, PlanStamp: { } heldStamp }
+        if (ids.Count == 0)
+        {
+            return ("off", [], [], GeoRoutingPlan.Full with { UseRouter = useRouter, UseAllowedIps = true }, string.Empty, false);
+        }
+
+        var sources = await ReadRoutingSourcesAsync(ids, automatic, ct).ConfigureAwait(false);
+        var inbound = InboundRanges();
+        var mark = string.Join(':', sources.Select(source =>
+            RoutingPlanStamp.Of(source.Stamp with { Id = source.Automatic ? -source.Stamp.Id : source.Stamp.Id },
+                source.Settings, inbound, useRouter, PerAppSupported, _routeTtl, _splitLimit)));
+        if (VpnBridge.ReadRequest() is { Plan: { Sources.Count: > 0 } held, PlanStamp: { } heldStamp } request
             && string.Equals(heldStamp, mark, StringComparison.Ordinal))
         {
-            return (split.Mode, split.Packages, split.Bypass, held, mark, false);
+            return (request.AppMode ?? "off", request.AppList ?? [], request.BypassApps ?? [], held, mark, false);
         }
 
-        var plan = await BuildPlanAsync(useRouter, listId).ConfigureAwait(false);
+        var (list, settings) = await MergeRoutingAsync(sources, ct).ConfigureAwait(false);
+        var plan = await BuildPlanAsync(list, settings, useRouter, ct).ConfigureAwait(false);
+        var split = AppSplit(list.Rules, settings.UseGlobalProxy, useRouter);
+        var captured = new List<RoutingRuleSource>(sources.Count);
+        var exclusions = new List<RuleUnfold>();
+        foreach (var source in sources)
+        {
+            var networks = new List<string>();
+            var names = new List<GeoDomain>();
+            SplitExclusions(source.Settings?.Exclusions, networks, names);
+            var added = networks.Select(value => new RuleUnfold(new GeoRule(GeoRuleKind.Cidr, value, RouteRole.Direct), [value], []))
+                .Concat(names.Select(name => new RuleUnfold(new GeoRule(GeoRuleKind.Domain, name.Value, RouteRole.Direct), [], [name])))
+                .ToArray();
+            captured.Add(new RoutingRuleSource(source.Stamp.Id, source.Stamp.Name,
+                [.. source.Stamp.Rules, .. added.Select(rule => rule.Rule)]) { Automatic = source.Automatic });
+            exclusions.AddRange(added);
+        }
+
+        plan = plan with
+        {
+            Sources = captured,
+            ExpandedRules = [.. plan.ExpandedRules, .. exclusions],
+        };
         return (split.Mode, split.Packages, split.Bypass, plan, mark, true);
     }
-
-    // Выбранный список, если выбранная конфигурация его берёт.
-    private long? RoutedList =>
-        _selectedTarget is { Length: > 0 } name
-        && !ConfigRouting.Allowed(_transports.GetValueOrDefault(name))
-            ? null
-            : _selectedRoutingList;
 
     // Соединение приписывается своему владельцу начиная с Android 10.
     private static bool PerAppSupported => Build.VERSION.SdkInt >= BuildVersionCodes.Q;
 
     // Приложения, которым отдан туннель, и те, что идут мимо него.
-    private static (string Mode, string[] Packages, string[] Bypass) AppSplit(RoutingListStamp? list, RoutingSettings? settings, bool useRouter)
+    private static (string Mode, string[] Packages, string[] Bypass) AppSplit(IReadOnlyList<GeoRule> rules, bool full, bool useRouter)
     {
-        if (list is null || !useRouter)
+        if (!useRouter)
         {
             return ("off", [], []);
         }
 
-        var bypass = AppPackages(RuleApps(list.Rules, RouteRole.Direct));
-        if (settings is { UseGlobalProxy: true })
+        var bypass = AppPackages(RuleApps(rules, RouteRole.Direct));
+        if (full)
         {
             return ("off", [], bypass);
         }
 
-        var packages = AppPackages(RuleApps(list.Rules, RouteRole.Proxy));
+        var packages = AppPackages(RuleApps(rules, RouteRole.Proxy));
         return packages.Length > 0 ? ("include", packages, bypass) : ("off", [], bypass);
     }
 
@@ -3479,23 +3426,8 @@ internal sealed class AndroidAgentConnection : IAgentConnection
 
     // The rules the session routes by. Addresses stay ranges and names stay names: a name resolved to a fresh
     // address keeps its verdict, which a set of host routes fixed at connect never could.
-    private async Task<GeoRoutingPlan> BuildPlanAsync(bool useRouter, long? routedList)
+    private async Task<GeoRoutingPlan> BuildPlanAsync(RoutingList list, RoutingSettings settings, bool useRouter, CancellationToken ct)
     {
-        if (routedList is not { } listId)
-        {
-            return GeoRoutingPlan.Full with { UseRouter = useRouter };
-        }
-
-        await EnsureInitAsync().ConfigureAwait(false);
-        var stored = await _store.GetRoutingListAsync(listId).ConfigureAwait(false);
-        if (stored is null)
-        {
-            return GeoRoutingPlan.Full;
-        }
-
-        var list = AppFinds.Expand(stored, _appFinds);
-
-        var settings = await _store.GetRoutingSettingsAsync(listId).ConfigureAwait(false);
         // Inbound access rides the tunnel bucket: the tun then carries those ranges and the router sends the answers back.
         var proxyRoutes = new List<string>(list.Routes);
         foreach (var inbound in InboundRanges())
@@ -3516,7 +3448,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
 
         // The share of the route table: every rule weighed apart, in the order of the list, the exclusions of the
         // settings last. A rule heavier than half the threshold and the ones past it are decided on the fly.
-        var unfolded = await _geo.UnfoldEachAsync(list.Rules).ConfigureAwait(false);
+        var unfolded = await _geo.UnfoldEachAsync(list.Rules, ct).ConfigureAwait(false);
         var weights = unfolded.Select(rule => rule.Weight).ToList();
         weights.Add(SplitBudget.Weight(excludedRoutes.Count, excludedDomains.Count));
         var share = SplitBudget.Share(weights, _splitLimit);
@@ -3544,9 +3476,9 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         // tunnel itself to them, which is what the whole tunnel below stands for, and no other application is shown
         // a vpn.
         var apps = AppPackages(list.Apps);
-        var perApp = settings is not { UseGlobalProxy: true } && useRouter && apps.Length > 0;
+        var perApp = !settings.UseGlobalProxy && useRouter && apps.Length > 0;
         var own = proxyRoutes.Count + list.Domains.Count + list.BlockRoutes.Count + list.BlockDomains.Count > 0;
-        var attributed = PerAppSupported && (own || share.AnyLive || settings is { AllUdp: true, UseGlobalProxy: false });
+        var attributed = PerAppSupported && (own || share.AnyLive || settings.AllUdp);
         if (perApp && own && !PerAppSupported)
         {
             _log.Warn("geo", $"routing '{list.Name}': this Android names no owner of a connection, so the rules of the "
@@ -3560,7 +3492,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             directDomains,
             list.BlockDomains,
             settings is { UseGlobalProxy: true } || (perApp && !attributed),
-            settings is { AllUdp: true, UseGlobalProxy: false },
+            settings.AllUdp,
             _routeTtl)
         {
             TunnelApps = perApp && attributed ? apps : [],
@@ -3571,14 +3503,9 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             HeldDomains = share.AnyLive ? heldDomains : [],
             HeldWeight = share.HeldWeight,
             LiveWeight = share.LiveWeight,
+            ExpandedRules = unfolded,
+            ExcludedDomains = excludedDomains,
         };
-
-        // A list that decides nothing would leave every destination off the tunnel; the whole tunnel is the safer read.
-        if (!plan.HasRules && !perApp)
-        {
-            _log.Warn("geo", $"routing '{list.Name}': the list decides nothing, running the full tunnel instead");
-            return GeoRoutingPlan.Full;
-        }
 
         _log.Info("geo", $"routing '{list.Name}': {plan.ProxyRoutes.Count}/{plan.DirectRoutes.Count}/{plan.BlockRoutes.Count} ranges, "
             + $"{plan.ProxyDomains.Count}/{plan.DirectDomains.Count}/{plan.BlockDomains.Count} names, "
@@ -3682,7 +3609,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
                 && selectedList.ValueKind == JsonValueKind.Number
                 && selectedList.TryGetInt64(out var listId))
             {
-                _selectedRoutingList = listId;
+                _legacyRoutingList = listId;
             }
 
             if (document.RootElement.TryGetProperty("LogLevel", out var level) && level.ValueKind == JsonValueKind.String)
@@ -3844,7 +3771,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             var (listId, useRouting) = ParseRouting(raw.GetString() ?? string.Empty);
             if (useRouting && listId is not null)
             {
-                _selectedRoutingList = listId;
+                _legacyRoutingList = listId;
             }
         }
 
@@ -3895,7 +3822,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             builder.Append(",\"Proxy\":").Append(JsonSerializer.Serialize(_proxyOptions));
             builder.Append(",\"DialWanted\":").Append(_dialWanted ? "true" : "false");
             builder.Append(",\"Selected\":").Append(JsonSerializer.Serialize(_selectedTarget));
-            builder.Append(",\"SelectedRouting\":").Append(_selectedRoutingList?.ToString(CultureInfo.InvariantCulture) ?? "null");
+            builder.Append(",\"SelectedRouting\":").Append(_legacyRoutingList?.ToString(CultureInfo.InvariantCulture) ?? "null");
             builder.Append('}');
             System.IO.File.WriteAllText(_storePath, builder.ToString());
         }
@@ -4193,10 +4120,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
         }
 
         await EnsureInitAsync().ConfigureAwait(false);
-        var list = RoutedList is { } listId
-            && await _store.GetRoutingListStampAsync(listId).ConfigureAwait(false) is { } assigned
-                ? assigned.Name
-                : string.Empty;
+        var list = string.Join(", ", _appliedRoutingSources.Select(source => source.Name));
         return new IpcAck(true, (report with { List = list }).ToPayload());
     }
 
@@ -4282,7 +4206,8 @@ internal sealed class AndroidAgentConnection : IAgentConnection
 
         var (inspector, _) = await RulesAsync(ct).ConfigureAwait(false);
         var report = await inspector
-            .InspectAsync(await AppFinds.TargetAsync(_store, args[0], ct).ConfigureAwait(false), _selectedTarget ?? string.Empty, new TargetProbes(), ct)
+            .InspectAsync(await AppFinds.TargetAsync(_store, args[0], ct).ConfigureAwait(false), _boundTarget ?? _selectedTarget ?? string.Empty,
+                new TargetProbes(), ct)
             .ConfigureAwait(false);
 
         Record(report.Render(), report.VerdictKey != TargetVerdicts.Proxy);
@@ -4294,16 +4219,44 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     // that the tunnel is built as an allow list of them instead - the answer follows the mode in force.
     private async Task<(TargetInspector Inspector, bool Whole)> RulesAsync(CancellationToken ct)
     {
-        var routed = RoutedList;
-        var list = routed is { } listId && await _store.GetRoutingListAsync(listId, ct).ConfigureAwait(false) is { } stored
-            ? AppFinds.Expand(stored, _appFinds)
-            : null;
-        var settings = routed is { } id
-            ? await _store.GetRoutingSettingsAsync(id, ct).ConfigureAwait(false)
-            : null;
-        var full = settings?.UseGlobalProxy ?? false;
-        // Without a list the tun carries everything, so nothing is left outside it to be put back in.
-        return (new TargetInspector(list, !full, AppMode(list, settings, RouterEnabled())), routed is null || full);
+        await EnsureInitAsync().ConfigureAwait(false);
+        var running = VpnBridge.IsRunning(Application.Context) ? VpnBridge.ReadRequest() : null;
+        var plan = running?.Plan;
+        var packages = running?.AppList ?? [];
+        var bypass = running?.BypassApps ?? [];
+        if (plan is null && running is null)
+        {
+            var config = _selectedTarget;
+            var restriction = config is not null
+                ? await ServerListsOnly.OfAsync(_store, config, _configs.GetValueOrDefault(config), ct).ConfigureAwait(false)
+                : null;
+            var ids = RoutingIds(config, restriction, out var automatic);
+            var preview = await PrepareSessionPlanAsync(RouterEnabled(), ids, automatic, ct).ConfigureAwait(false);
+            (plan, packages, bypass) = (preview.Plan, preview.Packages, preview.Bypass);
+        }
+
+        if (plan is null || plan.Sources.Count == 0)
+        {
+            if (plan is { UseAllowedIps: true } && running is not null)
+            {
+                var allowed = WgConfigEditor.GetEveryAllowedIp(running.Config);
+                var all = allowed.Contains("0.0.0.0/0");
+                var profile = new RoutingList(0, running.Name, [], allowed, [], [], [], [], [], [], []);
+                return (new TargetInspector(profile, !all), all);
+            }
+
+            return (new TargetInspector(null, false), true);
+        }
+
+        var rules = plan.ExpandedRules.Select(rule => rule.Rule).ToArray();
+        var list = new RoutingList(0, string.Join(", ", plan.Sources.Select(source => source.Name)), rules,
+            plan.ProxyRoutes, plan.ProxyDomains, packages.Select(pkg => "pkg=" + pkg).ToArray(),
+            plan.DirectRoutes, plan.DirectDomains, bypass.Select(pkg => "pkg=" + pkg).ToArray(), plan.BlockRoutes, plan.BlockDomains);
+        var appMode = packages.Length == 0 ? AppScope.None : plan.TunnelApps.Count > 0 ? AppScope.Additive
+            : plan.UseRouter && plan.FullTunnel ? AppScope.Exclusive : AppScope.None;
+        return (new TargetInspector(list, !plan.FullTunnel, appMode, directApps: plan.UseRouter,
+            sources: plan.Sources, expanded: plan.ExpandedRules, exclusions: plan.ExcludedDomains),
+            plan.FullTunnel && appMode != AppScope.Exclusive);
     }
 
     // Measures one destination over the path asked for. The tun fixes its routes at establish, so the tunnel
@@ -4326,36 +4279,36 @@ internal sealed class AndroidAgentConnection : IAgentConnection
 
         var (inspector, whole) = await RulesAsync(ct).ConfigureAwait(false);
         var forced = running && path == ProbePaths.Tunnel && !whole;
-        var routed = path == ProbePaths.Auto || forced
+        var routed = running
             ? await RoutedPathAsync(inspector, target, ct).ConfigureAwait(false)
-            : (Taken: string.Empty, ViaTunnel: false);
+            : (Taken: string.Empty, ViaTunnel: false, Rules: (IReadOnlyList<CheckFact>)[]);
 
         // The target the rules keep outside the tun cannot be put back into it: the run says so itself, so the
         // path stays on offer and the refusal lands in the journal beside the runs that measured.
         if (forced && !routed.ViaTunnel)
         {
-            return ProbeAck(TargetProbe.Refused(target, path, ProbeVerdicts.PathUnavailable));
+            return ProbeAck(TargetProbe.Refused(target, path, ProbeVerdicts.PathUnavailable) with { RoutingRules = routed.Rules });
         }
 
         var taken = path == ProbePaths.Auto ? routed.Taken : path;
         var (upload, own) = await UploadAsync(path, args.Count > 2 ? args[2] : string.Empty, ct).ConfigureAwait(false);
         if (running && path == ProbePaths.Bypass)
         {
-            return ProbeAck(await HandOverAsync(target, path, taken, upload, own, ct).ConfigureAwait(false));
+            return ProbeAck(await HandOverAsync(target, path, taken, upload, own, ct).ConfigureAwait(false) with { RoutingRules = routed.Rules });
         }
 
         var options = new TargetProbeOptions(target, path, taken, upload, OwnUpload: own);
-        return ProbeAck(await TargetProbe.RunAsync(options, ct).ConfigureAwait(false));
+        return ProbeAck(await TargetProbe.RunAsync(options, ct).ConfigureAwait(false) with { RoutingRules = routed.Rules });
     }
 
     // Where the rules in force send a destination, said the way the desktops say it, and whether that is the
     // tunnel.
-    private async Task<(string Taken, bool ViaTunnel)> RoutedPathAsync(TargetInspector inspector, string target, CancellationToken ct)
+    private async Task<(string Taken, bool ViaTunnel, IReadOnlyList<CheckFact> Rules)> RoutedPathAsync(TargetInspector inspector, string target, CancellationToken ct)
     {
         var report = await inspector
-            .InspectAsync(target, _selectedTarget ?? string.Empty, new TargetProbes(), ct)
+            .InspectAsync(target, _boundTarget ?? _selectedTarget ?? string.Empty, new TargetProbes(), ct)
             .ConfigureAwait(false);
-        return report.VerdictKey switch
+        var (taken, viaTunnel) = report.VerdictKey switch
         {
             TargetVerdicts.Proxy or TargetVerdicts.ProxyAppsOnly => ("tunnel by rule", true),
             TargetVerdicts.UnlistedFull => ("tunnel by default", true),
@@ -4364,6 +4317,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             TargetVerdicts.Blocked => ("blocked by rule", false),
             _ => (string.Empty, false),
         };
+        return (taken, viaTunnel, [.. report.Facts.Where(fact => fact.Kind == "source")]);
     }
 
     // Hands the run to the tunnel and waits for what it measured; a tunnel that never answers leaves the path
@@ -4466,7 +4420,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
                 new BundleSources(
                     Cache: _ => Task.FromResult(held.Sessions.Count == 0 ? "the tunnel holds nothing right now" : held.Render()),
                     Recent: _ => Task.FromResult(RecentLog.Merge(_log.Recent.Snapshot(), RecentLog.Parse(VpnBridge.ReadRecent()))),
-                    Library: new BundleLibrary([.. _order.Where(texts.ContainsKey)], name => texts.GetValueOrDefault(name), _selectedRoutingList))).ConfigureAwait(false);
+                    Library: new BundleLibrary([.. _order.Where(texts.ContainsKey)], name => texts.GetValueOrDefault(name), FirstEnabledRoutingList))).ConfigureAwait(false);
             _log.Info("agent", $"diagnostics archive written to {path}; keys and credentials in it are masked");
             return new IpcAck(true, path);
         }
@@ -4650,16 +4604,6 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     }
 
     // The name a routing list id stands for; null id is routing off.
-    private async Task<string?> ListNameAsync(long? listId)
-    {
-        if (listId is not long id)
-        {
-            return null;
-        }
-
-        await EnsureInitAsync().ConfigureAwait(false);
-        return (await _store.GetRoutingListStampAsync(id).ConfigureAwait(false))?.Name;
-    }
 
     // Refuses while the config is the running target; otherwise drops it with its stored settings and clears a selection pointing at it.
     private async Task<IpcAck> AddSubscriptionAsync(IReadOnlyList<string> args)
@@ -4938,35 +4882,19 @@ internal sealed class AndroidAgentConnection : IAgentConnection
 
     // Whether the applications the selected list names ride the tunnel by connection, under the relay: the plan in
     // force says so.
-    private bool AttributedNow() => RoutedList is not null && _planAttributed == true;
+    private bool AttributedNow() => _appliedRoutingSources.Count > 0 && _planAttributed == true;
 
     // The app set from the selected routing list's app:pkg rules, as the allow list the tunnel falls back to where
     // a connection cannot be traced to its owner, and the set its Direct bucket names, which the tunnel leaves
     // alone whatever the mode; ("off", [], []) when none.
-    private async Task<(string Mode, string[] Packages, string[] Bypass)> ResolveAppSplitFromRoutingAsync(bool useRouter)
+    private (string Mode, string[] Packages, string[] Bypass) RunningAppSplit()
     {
-        if (RoutedList is not { } listId || !useRouter)
-        {
-            return ("off", [], []);
-        }
-
-        await EnsureInitAsync().ConfigureAwait(false);
-        var settings = await _store.GetRoutingSettingsAsync(listId).ConfigureAwait(false);
-        return AppSplit(AppFinds.ExpandStamp(await _store.GetRoutingListStampAsync(listId).ConfigureAwait(false), _appFinds), settings, useRouter);
+        var request = _active ? VpnBridge.ReadRequest() : null;
+        return (request?.AppMode ?? "off", request?.AppList ?? [], request?.BypassApps ?? []);
     }
 
     // What the app rules of a list do here: they add to the rules where the relay stands, and hold the tunnel to
     // themselves where it does not.
-    private AppScope AppMode(RoutingList? list, RoutingSettings? settings, bool useRouter)
-    {
-        if (!useRouter || settings is { UseGlobalProxy: true } || AppPackages(list?.Apps).Length == 0)
-        {
-            return AppScope.None;
-        }
-
-        return list is not null && _planAttributed == true ? AppScope.Additive : AppScope.Exclusive;
-    }
-
     // Whether the selected configuration decides connections on its own: the flag rides with the tunnel, not
     // with the rules, and a configuration that never said otherwise does.
     private bool RouterEnabled() =>
@@ -5270,7 +5198,7 @@ internal sealed class AndroidAgentConnection : IAgentConnection
             report.Append("endpoint     : ").Append(WgConfigEditor.GetEndpoint(configText) ?? "(none)").Append('\n');
         }
 
-        var (appMode, appPkgs, bypassPkgs) = await ResolveAppSplitFromRoutingAsync(RouterEnabled());
+        var (appMode, appPkgs, bypassPkgs) = RunningAppSplit();
         report.Append("app rules    : ").Append(AppRulesLine(appMode, appPkgs.Length, AttributedNow())).Append('\n');
         report.Append("apps off tun : ").Append(bypassPkgs.Length == 0 ? "none" : string.Join(", ", bypassPkgs)).Append('\n');
         AppendRoutingReport(report);
@@ -5302,16 +5230,11 @@ internal sealed class AndroidAgentConnection : IAgentConnection
     // Appends the selected routing list and its rule counts to the runtime report.
     private void AppendRoutingReport(System.Text.StringBuilder report)
     {
-        if (RoutedList is not { } listId)
-        {
-            report.Append("routing list : (off)\n");
-            return;
-        }
-
-        var summary = _routingSummaries?.FirstOrDefault(r => r.Id == listId);
-        report.Append("routing list : ").Append(summary?.Name ?? listId.ToString(CultureInfo.InvariantCulture)).Append('\n');
-        report.Append("  routes         : ").Append(summary?.RouteCount ?? 0).Append('\n');
-        report.Append("  domains        : ").Append(summary?.DomainCount ?? 0).Append('\n');
+        var names = string.Join(", ", _appliedRoutingSources.Select(source => source.Name));
+        var summaries = (_routingSummaries ?? []).Where(row => _appliedRoutingSources.Any(source => source.Id == row.Id)).ToArray();
+        report.Append("routing lists: ").Append(names.Length > 0 ? names : "(off)").Append('\n');
+        report.Append("  routes         : ").Append(summaries.Sum(row => row.RouteCount)).Append('\n');
+        report.Append("  domains        : ").Append(summaries.Sum(row => row.DomainCount)).Append('\n');
     }
 
     private static bool IsKnownLogTable(string name) => name is SqliteLogStore.AgentTable or SqliteLogStore.DnsTable

@@ -212,6 +212,7 @@ public sealed class GeoVpnService : VpnService
     private const int OwnerOther = 0;
     private const int OwnerSelf = 1;
     private const int OwnerNamed = 2;
+    private const int OwnerApprovedRelay = 3;
     private const int OwnerHoldMs = 3_000;
     private const int OwnersHeld = 4096;
     // How long an address refused by name waits before the engine takes it, so a burst of them costs one rebuild.
@@ -804,7 +805,7 @@ public sealed class GeoVpnService : VpnService
             return true;
         }
 
-        var routes = SystemRoutes.Without(shape.Routes, around);
+        IReadOnlyList<string> routes = [.. SystemRoutes.Without(shape.Routes, around), .. shape.Routes.Where(IsIpv6)];
         var next = shape with { Routes = routes };
         if (routes.Count == 0
             || (shape.ProxyPort == 0 && routes.Count > RouteBudget.Max)
@@ -1082,6 +1083,10 @@ public sealed class GeoVpnService : VpnService
             var relay = NeedsRelay(plan) ? new ProxyRelay(Carried(plan, resolved, pinned), Protect, Report, RelayCaller, ResolveOwner, Refuse) : null;
             _proxyPort = relay?.Start() ?? 0;
             _relay = relay;
+            if (plan.TunnelApps.Count > 0 && _proxyPort <= 0)
+            {
+                return DialOutcome.Failed(ConnectFailureReason.TunnelSetupFailed, "could not start routing for named applications");
+            }
             // Live tun replacement from Android 13.
             _liveTun = excludeRoutes && Build.VERSION.SdkInt >= BuildVersionCodes.Tiramisu;
             _signal = signal;
@@ -1095,6 +1100,10 @@ public sealed class GeoVpnService : VpnService
             var late = HeldNames(plan) > 0 && !vpnDnsNetwork;
             var rules = await MaterializeAsync(plan, resolved, servers, _proxyPort > 0, hot, !_liveTun, carveLocal, pinned, !late, networkDns,
                 late ? KnownNames(plan) : null).ConfigureAwait(false);
+            if (ipv6 && !plan.UseAllowedIps)
+            {
+                rules = rules with { Tunneled = [.. rules.Tunneled, "::/0"] };
+            }
             if (!late && rules.Answers is { } answers)
             {
                 KeepNames(plan, answers);
@@ -1146,6 +1155,10 @@ public sealed class GeoVpnService : VpnService
             _handle = handle;
             _verdicts = rules.Verdicts;
             var decided = rules.Verdicts.Length > 0 && AwgEngine.SetVerdicts(handle, rules.Verdicts);
+            if (plan.TunnelApps.Count > 0 && rules.Blocked.Count > 0 && !decided)
+            {
+                return DialOutcome.Failed(ConnectFailureReason.TunnelSetupFailed, "could not apply blocked routes");
+            }
             if (decided)
             {
                 Report($"{plan.BlockRoutes.Count} blocked and {plan.DirectRoutes.Count} direct range(s) handed to "
@@ -1179,7 +1192,13 @@ public sealed class GeoVpnService : VpnService
             }
 
             // All UDP on the tunnel leaves no datagram to the owner check.
-            if (_proxyPort > 0 && AwgEngine.SetRelay(handle, _proxyPort, !plan.FullTunnel && !plan.AllUdp, Owner))
+            var relayReady = _proxyPort > 0 && AwgEngine.SetRelay(handle, _proxyPort, !plan.FullTunnel && !plan.AllUdp, Owner);
+            if (plan.TunnelApps.Count > 0 && !relayReady)
+            {
+                return DialOutcome.Failed(ConnectFailureReason.TunnelSetupFailed, "could not apply application routing");
+            }
+
+            if (relayReady)
             {
                 Report("streams are taken off the tun and decided in the relay, so the applications are offered no "
                     + "proxy and see none");
@@ -1312,6 +1331,11 @@ public sealed class GeoVpnService : VpnService
             if (_shape is not { } shape)
             {
                 return DialOutcome.Raised;
+            }
+
+            if (shape.Ipv6)
+            {
+                rules = rules with { Tunneled = [.. rules.Tunneled, "::/0"] };
             }
 
             if (!shape.Routes.SequenceEqual(rules.Tunneled, StringComparer.Ordinal))
@@ -1805,7 +1829,7 @@ public sealed class GeoVpnService : VpnService
     // decides alone.
     private static bool NeedsRelay(GeoRoutingPlan plan)
     {
-        if (!RouteBudget.Relayable)
+        if (plan.UseAllowedIps || !RouteBudget.Relayable)
         {
             return false;
         }
@@ -1822,7 +1846,7 @@ public sealed class GeoVpnService : VpnService
             return true;
         }
 
-        if (plan.AllUdp)
+        if (plan.AllUdp && !plan.FullTunnel)
         {
             Report("every datagram rides the tunnel, so the relay stands to take the streams off it");
             return true;
@@ -1878,6 +1902,11 @@ public sealed class GeoVpnService : VpnService
     // table where the tun cannot leave them out by itself.
     private static async Task<Materialized> MaterializeAsync(GeoRoutingPlan plan, string config, IReadOnlyList<string> servers, bool relayed, IReadOnlyList<string> hot, bool routed, bool carveLocal, IReadOnlyList<string> pinned, bool resolveNames = true, IReadOnlyList<string>? networkDns = null, NameAnswers? known = null)
     {
+        if (plan.UseAllowedIps)
+        {
+            return new Materialized(WgConfigEditor.GetEveryAllowedIp(config), [], [], string.Empty, [], [], [], null);
+        }
+
         var proxy = new List<string>(plan.ProxyRoutes);
 
         // The direct ranges of the list, less the addresses that ride the tunnel whatever it says; the ones the route
@@ -2004,9 +2033,14 @@ public sealed class GeoVpnService : VpnService
             // The names become addresses under a deadline, so a catalogue of them cannot hold up the connect.
             using var budget = new CancellationTokenSource(NameBudgetMs);
             var resolver = new GeoDomainRouteResolver();
-            var named = await resolver.ResolveAsync(heldDirect, budget.Token).ConfigureAwait(false);
-            var tunneled = await resolver.ResolveAsync(heldProxy, budget.Token).ConfigureAwait(false);
-            var refused = await resolver.ResolveAsync(heldBlock, budget.Token).ConfigureAwait(false);
+            var rules = new NameRules(plan.ProxyDomains, plan.DirectDomains, plan.BlockDomains, plan.ExcludedDomains);
+            var byVerdict = heldProxy.Concat(heldDirect).Concat(heldBlock)
+                .Where(rule => rule.Kind is GeoDomainKind.Domain or GeoDomainKind.Full)
+                .DistinctBy(rule => rule.Value, StringComparer.OrdinalIgnoreCase)
+                .ToLookup(rule => rules.Verdict(rule.Value));
+            var named = await resolver.ResolveAsync(byVerdict[RouteVerdict.Direct].ToArray(), budget.Token).ConfigureAwait(false);
+            var tunneled = await resolver.ResolveAsync(byVerdict[RouteVerdict.Proxy].ToArray(), budget.Token).ConfigureAwait(false);
+            var refused = await resolver.ResolveAsync(byVerdict[RouteVerdict.Block].ToArray(), budget.Token).ConfigureAwait(false);
             answers = new NameAnswers(tunneled, named, refused);
             Report($"{heldNames} name rule(s) resolved to addresses in {clock.ElapsedMilliseconds} ms"
                 + (budget.IsCancellationRequested ? ", the rest ran out of their time" : string.Empty)
@@ -2079,7 +2113,7 @@ public sealed class GeoVpnService : VpnService
                 + "establish() takes, so they are decided on the packet");
         }
 
-        if (routes.Count == 0)
+        if (routes.Count == 0 && plan.Sources.Count == 0)
         {
             Report("the rules capture nothing, running the whole tunnel instead");
             routes = ["0.0.0.0/0"];
@@ -2087,7 +2121,9 @@ public sealed class GeoVpnService : VpnService
 
         // A tun that carries everything needs a peer that carries everything, or a destination the rules never
         // named is dropped by the engine instead of leaving on a protected socket.
-        var allowed = plan.FullTunnel || relayed || block.Count > 0 ? SystemRoutes.Allowed(block) : [];
+        // When applications can override a block, only the packet filter has the application's identity.
+        var allowed = plan.FullTunnel || relayed || block.Count > 0
+            ? SystemRoutes.Allowed(appsFirst ? [] : block) : [];
         Report($"{Mode(plan)}: {routes.Count} route(s) into the tunnel, {block.Count} range(s) blocked, "
             + $"peer carries {(allowed.Count == 0 ? "what the config says" : allowed.Count + " range(s)")}");
         return new Materialized(routes, allowed, local, Verdicts(listed, decided, block), decided, block, carried, answers);
@@ -2266,13 +2302,13 @@ public sealed class GeoVpnService : VpnService
 
             foreach (var route in routes)
             {
+                if (!ipv6 && IsIpv6(route))
+                {
+                    continue;
+                }
+
                 var (ip, prefix) = SplitCidr(route);
                 builder.AddRoute(ip, prefix);
-            }
-
-            if (ipv6)
-            {
-                builder.AddRoute("::", 0);
             }
 
             if (excluded.Count > 0)
@@ -2835,7 +2871,8 @@ public sealed class GeoVpnService : VpnService
 
             if (uid == global::Android.OS.Process.MyUid())
             {
-                return OwnerSelf;
+                return protocol == TcpProtocol && _relay?.Approved(sourcePort, destination, destinationPort) == true
+                    ? OwnerApprovedRelay : OwnerSelf;
             }
 
             var named = _packages.GetOrAdd(uid, static (id, service) => service.Named(id), this);

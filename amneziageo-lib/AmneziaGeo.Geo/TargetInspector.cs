@@ -30,7 +30,8 @@ public sealed record TargetProbes(
 /// Where the platform passes the applications of the direct bucket over in this mode, their rules name nothing.
 /// </summary>
 public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps = AppScope.None, bool directApps = true,
-    IReadOnlyList<RoutingRuleSource>? sources = null, IReadOnlyList<RuleUnfold>? expanded = null)
+    IReadOnlyList<RoutingRuleSource>? sources = null, IReadOnlyList<RuleUnfold>? expanded = null,
+    IReadOnlyList<GeoDomain>? exclusions = null)
 {
     // Port a reachability probe knocks on when the target names none.
     private const int ProbePort = 443;
@@ -82,7 +83,7 @@ public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps
             return;
         }
 
-        var match = findings.Kind == CheckTargetKind.Domain ? NameRules.Of(list).Match(Host(target)) : null;
+        var match = findings.Kind == CheckTargetKind.Domain ? NameRules.Of(list, exclusions).Match(Host(target)) : null;
         var address = facts.FirstOrDefault(f => f.Kind == "address" && IPAddress.TryParse(f.Name, out var ip)
             && ForAddress(ip).Rule == findings.MatchedRule)?.Name;
         var ranks = new List<(GeoRule Rule, int Width)>();
@@ -156,7 +157,7 @@ public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps
             return new Claim(RoleToken.None, string.Empty);
         }
 
-        return NameRules.Of(list).Match(host) switch
+        return NameRules.Of(list, exclusions).Match(host) switch
         {
             { Verdict: RouteVerdict.Block } blocked => new Claim(RoleToken.Block, Entry(blocked)),
             { Verdict: RouteVerdict.Direct } direct => new Claim(RoleToken.Direct, Entry(direct)),

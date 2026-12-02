@@ -236,6 +236,19 @@ internal sealed record ProbeEntryItem(
     IReadOnlyList<ProbeLegItem> Legs,
     string Line)
 {
+    public IReadOnlyList<CheckFact> RoutingRules { get; init; } = [];
+
+    public string RoutingText => string.Join(Environment.NewLine, RoutingRules.Select(rule =>
+        Loc.Instance.Get("Probe_RoutingRuleSource", rule.Name, ProbeWords.Taken(rule.State switch
+        {
+            "proxy" => "tunnel by rule",
+            "direct" => "bypass by rule",
+            "block" => "blocked by rule",
+            _ => rule.State,
+        }), rule.Detail)));
+
+    public bool HasRoutingRules => RoutingRules.Count > 0;
+
     /// <summary>
     /// The path asked for and where the routing sent it, in the reader's language.
     /// </summary>
@@ -296,12 +309,19 @@ internal sealed record ProbeEntryItem(
 
         var (target, path, taken) = Head(head.Text[6..]);
         var legs = new List<ProbeLegItem>();
+        var routingRules = new List<CheckFact>();
         var verdict = string.Empty;
         foreach (var row in rows.Skip(1))
         {
             var text = row.Trim();
             if (text.Length == 0)
             {
+                continue;
+            }
+
+            if (CheckFact.TryParse(text) is { Kind: "source" } rule)
+            {
+                routingRules.Add(rule);
                 continue;
             }
 
@@ -316,7 +336,7 @@ internal sealed record ProbeEntryItem(
             legs.Add(new ProbeLegItem(name, state, detail));
         }
 
-        return new ProbeEntryItem(head.Time, target, path, taken, verdict, legs, line);
+        return new ProbeEntryItem(head.Time, target, path, taken, verdict, legs, line) { RoutingRules = routingRules };
     }
 
     // The destination, the path asked for and the one taken; the stamp at the end is the row's own.

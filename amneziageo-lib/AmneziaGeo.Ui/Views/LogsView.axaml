@@ -419,6 +419,8 @@
                         <TextBlock Text="{Binding PathText}" FontSize="{svc:Unscaled 11.5}" TextWrapping="Wrap"
                                    IsVisible="{Binding HasPath}"
                                    Foreground="{DynamicResource AgAccentBrush}" />
+                        <TextBlock Text="{Binding RoutingText}" FontSize="{svc:Unscaled 11.5}" TextWrapping="Wrap"
+                                   IsVisible="{Binding HasRoutingRules}" />
                         <ItemsControl ItemsSource="{Binding Legs}" Margin="0,2,0,0">
                           <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:ProbeLegItem">

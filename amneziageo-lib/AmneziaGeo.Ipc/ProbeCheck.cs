@@ -89,6 +89,9 @@ public sealed record ProbeReport(
     string VerdictKey,
     IReadOnlyList<string> VerdictArgs)
 {
+    /// <summary>Rules and source lists that determined the target's configured route.</summary>
+    public IReadOnlyList<CheckFact> RoutingRules { get; init; } = [];
+
     /// <summary>
     /// Renders the probe as the ack payload: the header row, one row per leg, then the verdict.
     /// </summary>
@@ -99,6 +102,7 @@ public sealed record ProbeReport(
         {
             rows.Add(leg.ToRow());
         }
+        rows.AddRange(RoutingRules.Select(rule => rule.ToRow()));
 
         var verdict = new StringBuilder("verdict\t").Append(Target).Append('\t').Append(VerdictKey);
         foreach (var arg in VerdictArgs)
@@ -116,6 +120,7 @@ public sealed record ProbeReport(
     public static ProbeReport Parse(string payload, long unixMs = 0)
     {
         var legs = new List<CheckLeg>();
+        var routingRules = new List<CheckFact>();
         var key = ProbeVerdicts.Unreachable;
         var args = new List<string>();
         var target = string.Empty;
@@ -123,6 +128,12 @@ public sealed record ProbeReport(
         var taken = string.Empty;
         foreach (var row in payload.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
         {
+            if (CheckFact.TryParse(row) is { Kind: "source" } rule)
+            {
+                routingRules.Add(rule);
+                continue;
+            }
+
             if (CheckLeg.TryParse(row) is { } leg)
             {
                 legs.Add(leg);
@@ -146,7 +157,7 @@ public sealed record ProbeReport(
             }
         }
 
-        return new ProbeReport(unixMs, target, path, taken, legs, key, args);
+        return new ProbeReport(unixMs, target, path, taken, legs, key, args) { RoutingRules = routingRules };
     }
 
     /// <summary>
@@ -168,6 +179,11 @@ public sealed record ProbeReport(
         foreach (var leg in Legs)
         {
             text.Append("  ").Append(leg.Name.PadRight(10)).Append(leg.State.PadRight(9)).Append(leg.Describe()).Append('\n');
+        }
+
+        foreach (var rule in RoutingRules)
+        {
+            text.Append("  ").Append(rule.ToRow()).Append('\n');
         }
 
         text.Append("  verdict   ").Append(ProbePhrase.English(VerdictKey, VerdictArgs)).Append('\n');

@@ -248,4 +248,7 @@ public sealed record StatusSnapshot(
     AmneziaGeo.Decl.RoutingSelection? RoutingSelection = null,
     IReadOnlyDictionary<string, long>? AutomaticRoutingLists = null,
     IReadOnlyDictionary<long, string>? RequiredRoutingLists = null,
-    IReadOnlyDictionary<string, string>? RoutingApplyErrors = null);
+    IReadOnlyDictionary<string, string>? RoutingApplyErrors = null,
+    int? RoutingSetRouteCount = null,
+    int? RoutingSetRouteLimit = null,
+    bool WaitingForRoutingLists = false);

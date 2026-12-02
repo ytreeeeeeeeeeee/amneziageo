@@ -6,9 +6,13 @@ namespace AmneziaGeo.Dal;
 public sealed partial class SqliteStateStore
 {
     /// <summary>
-    /// Initialises multi-list selection in a Windows user library. Import the old selection only once.
+    /// Initialises multi-list selection, importing the old selection only once.
     /// </summary>
-    public async Task InitializeRoutingSelectionAsync(CancellationToken ct = default)
+    public async Task InitializeRoutingSelectionAsync(CancellationToken ct = default) =>
+        await InitializeRoutingSelectionAsync(await GetSelectedRoutingListAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+
+    /// <summary>Initialises selection when the platform kept the old list outside the database.</summary>
+    public async Task InitializeRoutingSelectionAsync(long? legacyId, CancellationToken ct = default)
     {
         await using var lease = await LeaseAsync(ct).ConfigureAwait(false);
         using var transaction = lease.Connection.BeginTransaction();
@@ -18,7 +22,7 @@ public sealed partial class SqliteStateStore
             CREATE TABLE IF NOT EXISTS routing_selection (list_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS routing_switch (id INTEGER PRIMARY KEY CHECK(id = 1), enabled INTEGER NOT NULL);
             INSERT OR IGNORE INTO routing_selection
-                SELECT id FROM routing_lists WHERE id = (SELECT value FROM settings WHERE key = $old)
+                SELECT id FROM routing_lists WHERE id = $old
                 AND NOT EXISTS (SELECT 1 FROM routing_switch);
             INSERT OR IGNORE INTO routing_switch VALUES (1, EXISTS(SELECT 1 FROM routing_selection));
             CREATE TRIGGER IF NOT EXISTS routing_selection_first AFTER INSERT ON routing_lists
@@ -30,7 +34,7 @@ public sealed partial class SqliteStateStore
                 WHEN NOT EXISTS (SELECT 1 FROM routing_selection)
                 BEGIN UPDATE routing_switch SET enabled = 0 WHERE id = 1; END;
             """;
-        command.Parameters.AddWithValue("$old", StateKeys.SelectedRoutingList);
+        command.Parameters.AddWithValue("$old", (object?)legacyId ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         transaction.Commit();
     }

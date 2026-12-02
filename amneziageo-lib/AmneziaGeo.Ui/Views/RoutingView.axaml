@@ -68,6 +68,7 @@
       <!-- Каталог пуст: списков ещё нет, добавление - единственный шаг. -->
       <TextBlock IsVisible="{Binding ShowNoListsHint}" Classes="muted" FontSize="12" TextWrapping="Wrap"
                  Margin="0,4,0,0" Text="{l:Tr Main_NoRoutingListsHint}" />
+      <TextBlock Text="{Binding RoutingApplyError}" IsVisible="{Binding !!RoutingApplyError}" TextWrapping="Wrap" />
     </StackPanel>
 
     <!-- Открытый список ведёт через VPN все приложения или весь их UDP: кто идёт через сервер и что с этим сделать. -->

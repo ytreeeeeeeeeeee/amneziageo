@@ -11,6 +11,19 @@ namespace AmneziaGeo.Tests;
 public sealed class ProbePhraseTests
 {
     [Fact]
+    public void ProbePreservesTheRuleWithAllSourceLists()
+    {
+        var rule = new CheckFact("source", "domain:work.example", "proxy", "Work, Shared");
+        var report = new ProbeReport(0, "work.example", ProbePaths.Auto, "tunnel by rule", [], ProbeVerdicts.NoRate, ["work.example"])
+        {
+            RoutingRules = [rule],
+        };
+
+        Assert.Equal(rule, Assert.Single(ProbeReport.Parse(report.ToPayload()).RoutingRules));
+        Assert.Contains(rule.ToRow(), report.Render());
+    }
+
+    [Fact]
     public void EveryVerdictReadsBackIntoWhatItWasMadeFrom()
     {
         (string Key, string[] Args)[] cases =

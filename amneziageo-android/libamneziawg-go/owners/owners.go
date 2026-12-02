@@ -22,9 +22,10 @@ const Recheck = 30 * time.Second
 
 // Владелец, каким его называет хост.
 const (
-	Other = 0
-	Self  = 1
-	Named = 2
+	Other         = 0
+	Self          = 1
+	Named         = 2
+	ApprovedRelay = 3
 )
 
 // Поток: протокол, адреса и порты обеих сторон.

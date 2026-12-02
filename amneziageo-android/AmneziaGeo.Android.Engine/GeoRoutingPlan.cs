@@ -1,4 +1,5 @@
 using AmneziaGeo.Decl;
+using AmneziaGeo.Geo;
 using AmneziaGeo.Routing;
 
 namespace AmneziaGeo.Android.Engine;
@@ -18,6 +19,18 @@ public sealed record GeoRoutingPlan(
     bool AllUdp,
     int TtlSeconds = 300)
 {
+    /// <summary>The selected lists and rules captured when the session was prepared.</summary>
+    public IReadOnlyList<RoutingRuleSource> Sources { get; init; } = [];
+
+    /// <summary>The rule expansion of the applied plan, retained for diagnostics.</summary>
+    public IReadOnlyList<RuleUnfold> ExpandedRules { get; init; } = [];
+
+    /// <summary>Explicit direct domain exclusions supplied separately from rules.</summary>
+    public IReadOnlyList<GeoDomain> ExcludedDomains { get; init; } = [];
+
+    /// <summary>Uses the profile's own AllowedIPs while list routing is disabled.</summary>
+    public bool UseAllowedIps { get; init; }
+
     /// <summary>
     /// Applications the list names: what no other rule decides for them rides the tunnel.
     /// </summary>

@@ -3062,4 +3062,13 @@
   <data name="Main_RoutingApplyError" xml:space="preserve">
     <value>{0}: не удалось применить списки маршрутизации ({1}).</value>
   </data>
+  <data name="Main_WaitingForRoutingLists" xml:space="preserve">
+    <value>Ожидание обязательных списков маршрутизации сервера</value>
+  </data>
+  <data name="Main_RoutingSetTooManyRoutes" xml:space="preserve">
+    <value>Набор даёт {0} маршрутов. Лимит устройства — {1}.</value>
+  </data>
+  <data name="Probe_RoutingRuleSource" xml:space="preserve">
+    <value>{0} → {1} · Списки: {2}</value>
+  </data>
 </root>

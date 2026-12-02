@@ -591,7 +591,8 @@ func (d *verdictTun) stream(packet []byte) bool {
 
 // Наш ли процесс открыл поток.
 func (d *verdictTun) ours(packet []byte) bool {
-	return d.whose(packet, protoTcp) == owners.Self
+	owner := d.whose(packet, protoTcp)
+	return owner == owners.Self || owner == owners.ApprovedRelay
 }
 
 // Шлёт ли пакет приложение из правил: такое приложение сильнее правил по адресу.
@@ -739,6 +740,10 @@ func (d *verdictTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			case verdictBlock:
 				// Приложение из правил сильнее блока по адресу: его поток решает релей, датаграмма едет туннелем.
 				packet := bufs[i][offset : offset+sizes[i]]
+				// Исходящий TCP-сокет релея уже прошёл проверку правила с учётом приложения.
+				if d.relay.Load() > 0 && len(packet) >= 40 && packet[9] == protoTcp && d.whose(packet, protoTcp) == owners.ApprovedRelay {
+					break
+				}
 				if !d.named(packet) {
 					d.blocked.Add(1)
 					continue

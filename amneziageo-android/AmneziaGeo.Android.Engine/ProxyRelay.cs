@@ -44,7 +44,8 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _owners = new(StringComparer.Ordinal);
     private readonly HashSet<string> _apps;
-    private readonly ConcurrentDictionary<Socket, byte> _open = new();
+    private readonly ConcurrentDictionary<Socket, (int Source, uint Address, int Port)?> _open = new();
+    private readonly ConcurrentDictionary<(int Source, uint Address, int Port), byte> _approved = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly Func<int, bool> _protect;
     private readonly Action<string> _log;
@@ -71,7 +72,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     /// </summary>
     public ProxyRelay(GeoRoutingPlan plan, Func<int, bool> protect, Action<string> log, Func<IPEndPoint, IPEndPoint, int> caller, Func<IPEndPoint, IPEndPoint, string?>? owner, Action<IPAddress>? refuse = null)
     {
-        _names = new NameRules(plan.ProxyDomains, plan.DirectDomains, plan.BlockDomains);
+        _names = new NameRules(plan.ProxyDomains, plan.DirectDomains, plan.BlockDomains, plan.ExcludedDomains);
         _proxyRanges = GeoIpRanges.Build(plan.ProxyRoutes);
         _directRanges = GeoIpRanges.Build(plan.DirectRoutes);
         _blockRanges = GeoIpRanges.Build(plan.BlockRoutes);
@@ -90,6 +91,8 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
         _owner = owner;
         _refuse = refuse;
     }
+
+    internal bool Approved(int source, uint destination, int port) => _approved.ContainsKey((source, destination, port));
 
     /// <summary>
     /// Port the proxy listens on; 0 until it binds.
@@ -511,6 +514,19 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
             timeout.CancelAfter(ConnectTimeoutMs);
             try
             {
+                if (way == RouteVerdict.Proxy && _apps.Contains(app) && GeoIpRanges.TryToNumeric(address, out var destination))
+                {
+                    socket.Bind(new IPEndPoint(IPAddress.Any, 0));
+                    var key = (((IPEndPoint)socket.LocalEndPoint!).Port, destination, port);
+                    if (!_open.TryUpdate(socket, key, null))
+                    {
+                        Close(socket);
+                        return null;
+                    }
+
+                    _approved.TryAdd(key, 0);
+                }
+
                 await socket.ConnectAsync(new IPEndPoint(address, port), timeout.Token).ConfigureAwait(false);
                 entry.Verdict = verdict;
                 Volatile.Write(ref entry.Preferred, index);
@@ -693,7 +709,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
         var name = _owner(request.Source, request.Destination);
         if (name is null)
         {
-            return entry.App;
+            return _apps.Count == 0 ? entry.App : string.Empty;
         }
 
         if (entry.App.Length == 0)
@@ -712,7 +728,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     // Keeps the socket where teardown can reach it.
     private void Hold(Socket socket)
     {
-        _open.TryAdd(socket, 0);
+        _open.TryAdd(socket, null);
     }
 
     // Closes a socket the exchange is done with.
@@ -723,7 +739,11 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
             return;
         }
 
-        _open.TryRemove(socket, out _);
+        if (_open.TryRemove(socket, out var approved) && approved is { } key)
+        {
+            _approved.TryRemove(key, out _);
+        }
+
         socket.Dispose();
     }
 
@@ -731,6 +751,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     // and the socket then stays with the kernel for good.
     private void Drop()
     {
+        _approved.Clear();
         var count = 0;
         foreach (var pair in _open)
         {

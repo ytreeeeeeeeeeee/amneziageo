@@ -665,8 +665,19 @@ internal partial class RoutingViewModel : ViewModelBase
 
         _serverListsOf = snapshot.ServerListsOf;
         _selection = snapshot.RoutingSelection;
-        RoutingApplyError = string.Join(Environment.NewLine, (snapshot.RoutingApplyErrors ?? new Dictionary<string, string>())
-            .Select(p => Loc.Instance.Get("Main_RoutingApplyError", p.Key, p.Value)));
+        var routingMessages = (snapshot.RoutingApplyErrors ?? new Dictionary<string, string>())
+            .Select(p => Loc.Instance.Get("Main_RoutingApplyError", p.Key, p.Value)).ToList();
+        if (snapshot.RoutingSetRouteCount is { } count && snapshot.RoutingSetRouteLimit is { } limit)
+        {
+            routingMessages.Add(Loc.Instance.Get("Main_RoutingSetTooManyRoutes", count, limit));
+        }
+
+        if (snapshot.WaitingForRoutingLists)
+        {
+            routingMessages.Add(Loc.Instance.Get("Main_WaitingForRoutingLists"));
+        }
+
+        RoutingApplyError = string.Join(Environment.NewLine, routingMessages);
         _automaticLists = snapshot.AutomaticRoutingLists;
         _requiredLists = snapshot.RequiredRoutingLists;
         _serverLists = snapshot.ServerLists ?? [];

@@ -16,12 +16,21 @@ public sealed class NameRules
     private readonly Dictionary<string, RouteVerdict> _domain = new(StringComparer.Ordinal);
     private readonly List<(string Value, RouteVerdict Verdict)> _plain = [];
     private readonly List<(Regex Pattern, RouteVerdict Verdict)> _regex = [];
+    private readonly NameRules? _exclusions;
+    private readonly NameRules? _blocksForExclusions;
 
     /// <summary>
     /// ctor
     /// </summary>
-    public NameRules(IReadOnlyList<GeoDomain> proxy, IReadOnlyList<GeoDomain> direct, IReadOnlyList<GeoDomain> block)
+    public NameRules(IReadOnlyList<GeoDomain> proxy, IReadOnlyList<GeoDomain> direct, IReadOnlyList<GeoDomain> block,
+        IReadOnlyList<GeoDomain>? exclusions = null)
     {
+        if (exclusions is { Count: > 0 })
+        {
+            _exclusions = new NameRules([], exclusions, []);
+            _blocksForExclusions = new NameRules([], [], block);
+        }
+
         Add(proxy, RouteVerdict.Proxy);
         Add(direct, RouteVerdict.Direct);
         Add(block, RouteVerdict.Block);
@@ -32,7 +41,8 @@ public sealed class NameRules
     /// <summary>
     /// The rules of a list's names.
     /// </summary>
-    public static NameRules Of(RoutingList list) => new(list.Domains, list.DirectDomains, list.BlockDomains);
+    public static NameRules Of(RoutingList list, IReadOnlyList<GeoDomain>? exclusions = null) =>
+        new(list.Domains, list.DirectDomains, list.BlockDomains, exclusions);
 
     /// <summary>
     /// Whether no rule names any name.
@@ -78,6 +88,11 @@ public sealed class NameRules
         if (host.Length == 0)
         {
             return null;
+        }
+
+        if (_exclusions?.Match(host) is { } excluded)
+        {
+            return _blocksForExclusions?.Match(host) ?? excluded;
         }
 
         if (Suffix(_hosts, host) is { } named)

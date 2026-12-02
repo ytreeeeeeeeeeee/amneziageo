@@ -16,9 +16,10 @@ internal static class RoutingCommands
     /// </summary>
     public static async Task<int> RunAsync(IAgentLink agent, IReadOnlyList<string> args)
     {
+        var multiple = OperatingSystem.IsWindows() || agent.Snapshot.RoutingSelection is not null;
         if (args.Count == 0)
         {
-            var selection = OperatingSystem.IsWindows() ? "use|disuse|enable|disable" : "use";
+            var selection = multiple ? "use|disuse|enable|disable" : "use";
             return Reply.Usage($"usage: amneziageo routing <list|{selection}|show|create|set|{AddRuleCommand}|delete-rule|remove|update|order|settings|configure>");
         }
 
@@ -26,7 +27,7 @@ internal static class RoutingCommands
         return args[0] switch
         {
             "list" => List(agent),
-            "use" or "disuse" or "enable" or "disable" when OperatingSystem.IsWindows() =>
+            "use" or "disuse" or "enable" or "disable" when multiple =>
                 await EditSelectionAsync(agent, args[0], rest).ConfigureAwait(false),
             "use" => await UseAsync(agent, rest).ConfigureAwait(false),
             "show" => await ShowAsync(agent, rest).ConfigureAwait(false),

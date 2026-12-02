@@ -49,6 +49,26 @@ public sealed class RoutingListIdTests : IDisposable
     }
 
     [Fact]
+    public async Task AndroidSet_UsesTheLegacyAgentSelectionOnlyOnFirstStart()
+    {
+        var store = await OpenAsync();
+        var first = await store.SaveRoutingListAsync(List("a", "10.1.0.0/16"));
+        var second = await store.SaveRoutingListAsync(List("b", "10.2.0.0/16"));
+        await store.SetSelectedRoutingListAsync(second);
+        await store.InitializeRoutingSelectionAsync(first);
+        var selection = await store.GetRoutingSelectionAsync();
+        Assert.True(selection.Enabled);
+        Assert.Equal([first], selection.ListIds);
+
+        await store.SetRoutingEnabledAsync(false);
+        await store.SetRoutingMembershipAsync([second], true);
+        await store.InitializeRoutingSelectionAsync(first);
+        selection = await store.GetRoutingSelectionAsync();
+        Assert.False(selection.Enabled);
+        Assert.Equal([first, second], selection.ListIds);
+    }
+
+    [Fact]
     public async Task WindowsSet_FirstListJoinsWithoutEnablingRouting()
     {
         var store = await OpenAsync();
