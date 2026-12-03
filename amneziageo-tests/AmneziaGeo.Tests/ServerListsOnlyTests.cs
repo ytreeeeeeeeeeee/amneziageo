@@ -3,6 +3,8 @@ using AmneziaGeo.Decl;
 using AmneziaGeo.Geo;
 using AmneziaGeo.Ipc;
 using AmneziaGeo.Ipc.Fleet;
+using AmneziaGeo.Linux.App;
+using AmneziaGeo.Routing;
 using AmneziaGeo.Windows.App;
 using AmneziaGeo.Windows.App.Fleet;
 using AmneziaGeo.Localization;
@@ -92,6 +94,60 @@ public sealed class ServerListsOnlyTests : IAsyncLifetime
         var limit = await ServerListsOnly.OfAsync(_store, "office", CancellationToken.None);
 
         Assert.Equal(ids["Unblock"], limit!.Pick);
+    }
+
+    [Fact]
+    public async Task LinuxWaitsForRequiredListsAndDoesNotSaveTheAutomaticChoice()
+    {
+        await _store.InitializeRoutingSelectionAsync();
+        await AskAsync(true);
+        var saved = await _store.GetRoutingSelectionAsync();
+        var choice = await TunnelRouting.SelectAsync(_store, "office", saved, CancellationToken.None);
+        Assert.True(choice.Waiting);
+
+        await AskAsync(true, Item(First, "Base", Morning, marked: true), Item(Second, "Media", Morning));
+        var ids = await IdsAsync();
+        var dormant = await _store.GetRoutingSelectionAsync();
+        choice = await TunnelRouting.SelectAsync(_store, "office", dormant, CancellationToken.None);
+        Assert.False(choice.Waiting);
+        Assert.Equal(ids["Base"], choice.Automatic);
+        Assert.Equal([ids["Base"]], choice.Ids);
+        Assert.False((await _store.GetRoutingSelectionAsync()).Enabled);
+
+        var geo = new GeoConfigurator(_store, new NoFiles());
+        var custom = await geo.ApplyToRoutingListAsync(0, "Local", ["domain:local.example"]);
+        await _store.SetRoutingMembershipAsync([ids["Media"], custom], true);
+        await _store.SetRoutingEnabledAsync(true);
+        saved = await _store.GetRoutingSelectionAsync();
+        choice = await TunnelRouting.SelectAsync(_store, "office", saved, CancellationToken.None);
+        Assert.Null(choice.Automatic);
+        Assert.Equal(new[] { ids["Base"], ids["Media"] }.Order(), choice.Ids);
+        Assert.Contains(custom, saved.ListIds);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LinuxMergesRangesExclusionsAndApplicationRules(bool full)
+    {
+        var geo = new GeoConfigurator(_store, new NoFiles());
+        var broad = await geo.ApplyToRoutingListAsync(0, "Broad",
+            ["cidr:198.18.0.0/15", "block|cidr:198.18.0.128/25", "domain:example.org", "app:path=/usr/bin/example"]);
+        var narrow = await geo.ApplyToRoutingListAsync(0, "Narrow",
+            ["direct|cidr:198.18.0.0/24", "block|domain:sub.example.org", "block|app:path=/usr/bin/example"]);
+        await _store.SetRoutingSettingsAsync(new RoutingSettings(broad, "", false, UseGlobalProxy: full));
+        await _store.SetRoutingSettingsAsync(new RoutingSettings(narrow, "198.18.1.0/24 sub.example.org", true));
+        var first = await TunnelRouting.ReadAsync(_store, broad, CancellationToken.None);
+        var second = await TunnelRouting.ReadAsync(_store, narrow, CancellationToken.None);
+        var plan = await TunnelRouting.BuildAsync(_store, geo, [first, second], null, CancellationToken.None);
+        Assert.Equal(!full, plan.Split);
+        Assert.True(plan.AllUdp);
+        Assert.Contains("198.18.0.0/25", plan.DirectRoutes);
+        Assert.Contains("198.18.1.0/24", plan.DirectRoutes);
+        Assert.Contains("198.18.0.128/25", plan.BlockRoutes);
+        Assert.Equal(RouteVerdict.Block, NameRules.Of(plan.List!, plan.ExcludedDomains).Verdict("sub.example.org"));
+        Assert.Equal(full ? [] : new[] { "path=/usr/bin/example" }, plan.TunnelApps);
+        Assert.DoesNotContain(plan.Rules, rule => rule is { Kind: GeoRuleKind.App, Role: RouteRole.Block });
     }
 
     [Fact]

@@ -298,6 +298,7 @@ internal sealed class Shell : Window
             lines.Add($"{Localized("Tui_LastFailure")}: {snapshot.ConnectFailReason} {snapshot.ConnectFailDetail}".TrimEnd());
         }
 
+        lines.AddRange(RoutingMessages(snapshot));
         return Panel(
             new ReadOnlyText { Text = string.Join('\n', lines), CanFocus = false },
             Action(Localized("Tui_Connect"), () => Apply(Send(IpcContract.OpSetConnection, "connect"))),
@@ -305,16 +306,47 @@ internal sealed class Shell : Window
             Action(Localized("Tui_Refresh"), Refresh));
     }
 
-    // The globally selected routing list, or the off label when none is picked.
     private string RoutingLabel(StatusSnapshot snapshot)
     {
+        if (snapshot.RoutingSelection is { } saved)
+        {
+            var names = saved.ListIds.Select(id => RoutingName(snapshot, id));
+            var summary = Loc.Instance.Get("Main_RoutingSetSummary", saved.ListIds.Count, string.Join(", ", names));
+            return saved.Enabled ? summary : $"{Localized("Main_RoutingOffState")} · {summary}";
+        }
+
         if (snapshot.SelectedRoutingList is not { } id)
         {
             return Localized("Main_RoutingOffState");
         }
 
-        var list = snapshot.RoutingLists?.FirstOrDefault(entry => entry.Id == id);
-        return list?.Name ?? id.ToString(CultureInfo.InvariantCulture);
+        return RoutingName(snapshot, id);
+    }
+
+    private static string RoutingName(StatusSnapshot snapshot, long id) =>
+        snapshot.RoutingLists?.FirstOrDefault(entry => entry.Id == id)?.Name ?? id.ToString(CultureInfo.InvariantCulture);
+
+    private static IEnumerable<string> RoutingMessages(StatusSnapshot snapshot)
+    {
+        foreach (var list in snapshot.AutomaticRoutingLists ?? new Dictionary<string, long>())
+        {
+            yield return Loc.Instance.Get("Main_AutomaticRoutingList", list.Key, RoutingName(snapshot, list.Value));
+        }
+
+        if (snapshot.WaitingForRoutingLists)
+        {
+            yield return Localized("Main_WaitingForRoutingLists");
+        }
+
+        if (snapshot.RestartRequired)
+        {
+            yield return Localized("Main_RestartSheetTitle");
+        }
+
+        foreach (var error in snapshot.RoutingApplyErrors ?? new Dictionary<string, string>())
+        {
+            yield return Loc.Instance.Get("Main_RoutingApplyError", error.Key, error.Value);
+        }
     }
 
     private View Configs()
@@ -435,21 +467,34 @@ internal sealed class Shell : Window
     {
         var snapshot = _agent.Snapshot;
         var lists = snapshot.RoutingLists ?? [];
+        var saved = snapshot.RoutingSelection;
+        bool Included(long id) => saved?.ListIds.Contains(id) ?? snapshot.SelectedRoutingList == id;
         var list = Rows([.. lists.Select(entry =>
-            $"{(entry.Id == snapshot.SelectedRoutingList ? "*" : " ")} #{entry.Id.ToString(CultureInfo.InvariantCulture)} {entry.Name}  {entry.RuleCount.ToString(CultureInfo.InvariantCulture)} / {entry.RouteCount.ToString(CultureInfo.InvariantCulture)} / {entry.DomainCount.ToString(CultureInfo.InvariantCulture)}")]);
+            $"{(Included(entry.Id) ? "*" : " ")} #{entry.Id.ToString(CultureInfo.InvariantCulture)} {entry.Name}  {entry.RuleCount.ToString(CultureInfo.InvariantCulture)} / {entry.RouteCount.ToString(CultureInfo.InvariantCulture)} / {entry.DomainCount.ToString(CultureInfo.InvariantCulture)}")]);
 
         RoutingListEntry? Current() => Pick(list, lists);
+        string[] summary = [RoutingLabel(snapshot), .. RoutingMessages(snapshot)];
+        var body = Host();
+        body.Add(new ReadOnlyText { Text = string.Join('\n', summary), Width = Dim.Fill(), Height = summary.Length, CanFocus = false });
+        list.Y = summary.Length;
+        list.Width = Dim.Fill();
+        list.Height = Dim.Fill();
+        body.Add(list);
 
         return Panel(
-            list,
-            Action(Localized("Tui_Select"), () =>
+            body,
+            Action(Localized(saved is null ? "Tui_Select" : "Tui_RoutingMembership"), () =>
             {
                 if (Current() is { } entry)
                 {
-                    Apply(Send(IpcContract.OpAssignRouting, entry.Id.ToString(CultureInfo.InvariantCulture)));
+                    var id = entry.Id.ToString(CultureInfo.InvariantCulture);
+                    Apply(saved is null ? Send(IpcContract.OpAssignRouting, id)
+                        : Send(IpcContract.OpEditRoutingSelection, Included(entry.Id) ? "disuse" : "use", id));
                 }
             }),
-            Action(Localized("Main_RoutingOffButton"), () => Apply(Send(IpcContract.OpAssignRouting, "none"))),
+            Action(Localized(saved is { Enabled: false } ? "Tui_RoutingOn" : "Main_RoutingOffButton"), () =>
+                Apply(saved is null ? Send(IpcContract.OpAssignRouting, "none")
+                    : Send(IpcContract.OpEditRoutingSelection, saved.Enabled ? "disable" : "enable"))),
             Action(Localized("Tui_Rules"), () =>
             {
                 if (Current() is { } entry)

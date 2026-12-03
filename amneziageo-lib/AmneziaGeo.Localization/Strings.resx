@@ -3071,4 +3071,16 @@ an address is downloaded; Ctrl+Shift+V pastes from the terminal</value>
   <data name="Probe_RoutingRuleSource" xml:space="preserve">
     <value>{0} → {1} · Lists: {2}</value>
   </data>
+  <data name="Main_AutomaticRoutingList" xml:space="preserve">
+    <value>{0}: automatic server list {1}</value>
+  </data>
+  <data name="Tui_RoutingMembership" xml:space="preserve">
+    <value>Toggle list</value>
+  </data>
+  <data name="Tui_RoutingOn" xml:space="preserve">
+    <value>Enable routing</value>
+  </data>
+  <data name="Probe_RouteForecast" xml:space="preserve">
+    <value>Route forecast for the selected profile</value>
+  </data>
 </root>

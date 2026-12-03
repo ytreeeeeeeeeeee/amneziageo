@@ -129,9 +129,16 @@ internal sealed class LinuxAgent : IDisposable
     private DateTime _handshakeDueUtc = DateTime.MaxValue;
     private bool _connectFailed;
     private bool _restartRequired;
+    private bool _routingRestartRequired;
+    private bool _routingRulesRestartRequired;
+    private string? _waitingForRoutingLists;
+    private TunnelRouting _appliedRouting = TunnelRouting.None;
+    private RoutingError? _routingError;
     private string _connectFailReason = string.Empty;
     private string _connectFailDetail = string.Empty;
     private bool _disposed;
+
+    private sealed record RoutingError(string Config, string Lists);
 
     /// <summary>
     /// ctor
@@ -158,7 +165,8 @@ internal sealed class LinuxAgent : IDisposable
             fetch: FetchOffered,
             take: TakeLater,
             carried: Carries,
-            dialed: (config, _) => Task.FromResult(Carries(config) ? _tunnel.EndpointAddress : null));
+            dialed: (config, _) => Task.FromResult(Carries(config) ? _tunnel.EndpointAddress : null),
+            assignDefault: false);
     }
 
     // Whether the tunnel of a config is up now: the hello then goes inside it.
@@ -176,6 +184,7 @@ internal sealed class LinuxAgent : IDisposable
     public async Task InitializeAsync(CancellationToken ct)
     {
         await _store.InitializeAsync(ct).ConfigureAwait(false);
+        await _store.InitializeRoutingSelectionAsync(ct).ConfigureAwait(false);
         await GeoDefaults.SeedAsync(_store, _geoFiles, null, ct).ConfigureAwait(false);
         await _geo.RematerializeIfStaleAsync(ct).ConfigureAwait(false);
 
@@ -412,18 +421,24 @@ internal sealed class LinuxAgent : IDisposable
                 s.ProxyRuleCount, s.DirectRuleCount, s.BlockRuleCount, s.AllUdp, s.UseGlobalProxy, s.Source, s.HasUpdate, s.ReadOnly))
             .ToList();
         var limit = await ServerListsLimitAsync(ct).ConfigureAwait(false);
+        var selection = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+        var applied = _appliedRouting;
+        var active = _tunnel.Running;
+        var bound = _boundTarget;
+        var required = active && limit is not null && applied.Sources.Count == 1
+            && limit.Allows(applied.Sources[0].Id) ? applied.Sources[0].Id : (long?)null;
         var (updateSources, updateSource) = _updater.Sources(await UpdateServersAsync(ct).ConfigureAwait(false));
 
         return new StatusSnapshot(
             AgentVersion: AgentBuild.Version,
-            BoundTarget: _boundTarget,
+            BoundTarget: bound,
             Configs: configs,
             RoutingLists: routingLists,
-            Active: _tunnel.Running,
+            Active: active,
             BoundStatus: _boundStatus,
-            RestartRequired: _restartRequired,
+            RestartRequired: _restartRequired || _routingRestartRequired || _routingRulesRestartRequired,
             SelectedTarget: _selectedTarget ?? string.Empty,
-            SelectedRoutingList: await _store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false),
+            SelectedRoutingList: selection.Enabled && selection.ListIds.Count > 0 ? selection.ListIds[0] : null,
             Sources: await BuildSourcesAsync(ct).ConfigureAwait(false),
             ConnectFailed: _connectFailed,
             LogLevel: _logLevel,
@@ -486,7 +501,15 @@ internal sealed class LinuxAgent : IDisposable
             DnsTransport: _dnsTransport,
             ServerListsOf: limit?.Config ?? string.Empty,
             ServerLists: limit?.Lists,
-            FoundApps: await AppFinds.ReadAsync(_store, ct).ConfigureAwait(false));
+            FoundApps: await AppFinds.ReadAsync(_store, ct).ConfigureAwait(false),
+            RoutingSelection: selection,
+            AutomaticRoutingLists: active && bound is not null && applied.AutomaticList is long automatic
+                ? new Dictionary<string, long>(StringComparer.Ordinal) { [bound] = automatic } : null,
+            RequiredRoutingLists: bound is not null && required is long id
+                ? new Dictionary<long, string> { [id] = bound } : null,
+            RoutingApplyErrors: _routingError is { } error
+                ? new Dictionary<string, string>(StringComparer.Ordinal) { [error.Config] = error.Lists } : null,
+            WaitingForRoutingLists: _waitingForRoutingLists is not null);
     }
 
     // One proxy setting on top of the ones in force.
@@ -576,6 +599,14 @@ internal sealed class LinuxAgent : IDisposable
     // keepalive view to the clients: nothing else pushes a snapshot while the tunnel just runs.
     private async Task SuperviseAsync(CancellationToken ct)
     {
+        if (_waitingForRoutingLists is { } waiting && DateTime.UtcNow >= _nextRetryUtc)
+        {
+            _nextRetryUtc = DateTime.UtcNow.AddSeconds(_reconnectIntervalSeconds);
+            var text = await _store.GetConfigTextAsync(waiting, ct).ConfigureAwait(false);
+            await _offers.AskAsync(waiting, text, ct).ConfigureAwait(false);
+            await GatedAsync(() => ContinueRoutingWaitAsync(waiting, ct), ct).ConfigureAwait(false);
+        }
+
         await SuperviseHotspotAsync(ct).ConfigureAwait(false);
         var counters = _tunnel.Running ? await _tunnel.PeerCountersAsync(ct).ConfigureAwait(false) : null;
         var age = -1;
@@ -614,7 +645,7 @@ internal sealed class LinuxAgent : IDisposable
             await GatedAsync(() => SettleConnectingAsync(ct), ct).ConfigureAwait(false);
         }
 
-        if (!_desiredConnected || _tunnel.Running)
+        if (!_desiredConnected || _tunnel.Running || _waitingForRoutingLists is not null)
         {
             return;
         }
@@ -624,7 +655,8 @@ internal sealed class LinuxAgent : IDisposable
             await GatedAsync(() => FellAsync(ct), ct).ConfigureAwait(false);
         }
 
-        if (!_desiredConnected || _tunnel.Running || (!_periodicReconnect && !_hold.Active) || DateTime.UtcNow < _nextRetryUtc)
+        if (!_desiredConnected || _tunnel.Running || _waitingForRoutingLists is not null
+            || (!_periodicReconnect && !_hold.Active) || DateTime.UtcNow < _nextRetryUtc)
         {
             return;
         }
@@ -670,6 +702,11 @@ internal sealed class LinuxAgent : IDisposable
 
         if (await _tunnel.PeerCountersAsync(ct).ConfigureAwait(false) is { HandshakeUnix: > 0 })
         {
+            if (await FinishRoutingSetupAsync(ct).ConfigureAwait(false) is not null)
+            {
+                return;
+            }
+
             _handshakeDueUtc = DateTime.MaxValue;
             _boundStatus = ConnectionStatus.Connected;
             Stood();
@@ -920,6 +957,9 @@ internal sealed class LinuxAgent : IDisposable
             case IpcContract.OpAssignRouting:
                 return await AssignRoutingAsync(args, ct).ConfigureAwait(false);
 
+            case IpcContract.OpEditRoutingSelection:
+                return await EditRoutingSelectionAsync(args, ct).ConfigureAwait(false);
+
             case IpcContract.OpSetGeo:
                 return await SetGeoAsync(args, ct).ConfigureAwait(false);
 
@@ -1090,11 +1130,15 @@ internal sealed class LinuxAgent : IDisposable
             _recovery.Held = false;
             _heldUnanswered = false;
             _desiredConnected = false;
+            _waitingForRoutingLists = null;
             _restartRequired = false;
+            _routingRestartRequired = false;
+            _routingRulesRestartRequired = false;
             _handshakeDueUtc = DateTime.MaxValue;
             _boundStatus = ConnectionStatus.Disconnecting;
             await PushAsync(ct).ConfigureAwait(false);
             await _tunnel.DownAsync(ct).ConfigureAwait(false);
+            _appliedRouting = TunnelRouting.None;
             StopLossProbe();
             _session.Closed();
             _boundTarget = null;
@@ -1121,18 +1165,66 @@ internal sealed class LinuxAgent : IDisposable
         }
 
         _desiredConnected = true;
+        if (!_tunnel.Running)
+        {
+            _boundTarget = configName;
+            _boundStatus = ConnectionStatus.Connecting;
+            _connectFailed = false;
+            await PushAsync(ct).ConfigureAwait(false);
+        }
+
+        var offer = await _offers.BeforeConnectAsync(configName, config, OfferChangedAsync, ct).ConfigureAwait(false);
+        var selection = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+        var choice = await TunnelRouting.SelectAsync(_store, configName, selection, ct).ConfigureAwait(false);
+        if (choice.Waiting)
+        {
+            _waitingForRoutingLists = configName;
+            _nextRetryUtc = DateTime.UtcNow.AddSeconds(_reconnectIntervalSeconds);
+            if (!_tunnel.Running)
+            {
+                _boundTarget = configName;
+                _boundStatus = ConnectionStatus.Connecting;
+            }
+
+            _log.Info("routing", $"{configName}: waiting for the server's routing lists");
+            await PushAsync(ct).ConfigureAwait(false);
+            return new IpcAck(true, IpcMessage.Key("Main_WaitingForRoutingLists"));
+        }
+
+        _waitingForRoutingLists = null;
+        TunnelRouting routing;
+        var routingNames = new List<string>(choice.Ids.Length);
+        try
+        {
+            var sources = new List<TunnelRouting.Source>(choice.Ids.Length);
+            foreach (var id in choice.Ids)
+            {
+                routingNames.Add($"#{id}");
+                var source = await TunnelRouting.ReadAsync(_store, id, ct).ConfigureAwait(false);
+                routingNames[^1] = source.Stamp.Name;
+                sources.Add(source);
+            }
+
+            routing = await TunnelRouting.BuildAsync(_store, _geo, sources, choice.Automatic, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return await RoutingFailedAsync(configName, string.Join(", ", routingNames), ex.Message, _tunnel.Running, ct)
+                .ConfigureAwait(false);
+        }
+
+        var previousTarget = _boundTarget;
+        var previousStatus = _boundStatus;
+        var previousRestartRequired = _restartRequired;
         _connectFailed = false;
         _restartRequired = false;
         _gaveUpLogged = false;
         _connectFailReason = string.Empty;
         _connectFailDetail = string.Empty;
-        _boundTarget = _selectedTarget;
+        _boundTarget = configName;
         _boundStatus = ConnectionStatus.Connecting;
         await PushAsync(ct).ConfigureAwait(false);
 
-        var offer = await _offers.BeforeConnectAsync(configName, config, OfferChangedAsync, ct).ConfigureAwait(false);
-        await KeepServerListsAsync(configName, ct).ConfigureAwait(false);
-        var routing = await TunnelRouting.LoadAsync(_store, configName, ct).ConfigureAwait(false);
         var configDns = await _store.GetConfigDnsAsync(configName, ct).ConfigureAwait(false);
         var configTransport = await _store.GetConfigTransportAsync(configName, ct).ConfigureAwait(false);
         _hold.Set(configTransport?.HoldTraffic ?? true);
@@ -1140,23 +1232,50 @@ internal sealed class LinuxAgent : IDisposable
         _recovery.Held = _hold.Active;
         _heldUnanswered = false;
         var options = TunnelOptions.Read(configDns?.Servers, _routeTtlSeconds, configTransport, _dnsTransport) with { Offer = offer, Dns = configDns };
-        _tunnel.SetRouteMemory(new StoredRouteMemory(_store, configName, routing.TunnelApps, routing.ProxyDomains, routing.DirectDomains, routing.BlockDomains));
+        _tunnel.SetRouteMemory(new StoredRouteMemory(_store, configName, routing.TunnelApps, routing.ProxyDomains,
+            [.. routing.DirectDomains, .. routing.ExcludedDomains], routing.BlockDomains));
         _tunnel.FrontAsker = Asker(configName, config);
+        _log.Debug("routing", $"{configName}: applying routing lists [{routing.ListName}]");
         var failure = await _tunnel.UpAsync(config, routing, options, ct).ConfigureAwait(false);
         if (failure is { } refusal)
         {
+            if (_tunnel.Running)
+            {
+                _boundTarget = previousTarget;
+                _boundStatus = previousStatus;
+                _restartRequired = previousRestartRequired;
+            }
+
+            if (refusal.Routing)
+            {
+                return await RoutingFailedAsync(configName, routing.ListName, refusal.Detail, _tunnel.Running, ct)
+                    .ConfigureAwait(false);
+            }
+
             _connectFailed = true;
             _connectFailReason = refusal.Reason.ToString();
             _connectFailDetail = refusal.Detail;
-            _boundStatus = ConnectionStatus.Failed;
+            if (!_tunnel.Running)
+            {
+                _boundStatus = ConnectionStatus.Failed;
+            }
             _nextRetryUtc = DateTime.UtcNow.AddSeconds(_reconnectIntervalSeconds);
             await PushAsync(ct).ConfigureAwait(false);
             return new IpcAck(false, refusal.Detail);
         }
 
+        _appliedRouting = routing;
+        _routingRestartRequired = false;
+        _routingRulesRestartRequired = false;
+        _routingError = null;
         StartLossProbe(config);
         if (await FirstHandshakeAsync(ct).ConfigureAwait(false))
         {
+            if (await FinishRoutingSetupAsync(ct).ConfigureAwait(false) is { } refusedRouting)
+            {
+                return refusedRouting;
+            }
+
             _boundStatus = ConnectionStatus.Connected;
             Stood();
             FindAppsLater();
@@ -1172,6 +1291,19 @@ internal sealed class LinuxAgent : IDisposable
         _log.Info("agent", $"{_boundTarget}: the interface is up, waiting for the server's first answer");
         await PushAsync(ct).ConfigureAwait(false);
         return new IpcAck(true, IpcMessage.Key("Agent_ConnectWaiting"));
+    }
+
+    private async Task<IpcAck?> FinishRoutingSetupAsync(CancellationToken ct)
+    {
+        var routing = _appliedRouting;
+        if (!routing.HasDomainRules || await _tunnel.DomainRoutingReadyAsync(ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        await _tunnel.DownAsync(CancellationToken.None).ConfigureAwait(false);
+        return await RoutingFailedAsync(_boundTarget ?? string.Empty, routing.ListName,
+            "Could not configure the system resolver for the domain rules.", working: false, CancellationToken.None).ConfigureAwait(false);
     }
 
     // Takes the session down on the signal of its server, the way the command of the user does.
@@ -1674,9 +1806,19 @@ internal sealed class LinuxAgent : IDisposable
         }
 
         // Nothing selected leaves nothing to run: the tunnel bound to the old target goes down with it.
-        if (config is null && _tunnel.Running)
+        if (config is null && (_tunnel.Running || _waitingForRoutingLists is not null))
         {
             await SetConnectionAsync("disconnect", ct).ConfigureAwait(false);
+        }
+        else if (_waitingForRoutingLists is not null && _waitingForRoutingLists != config)
+        {
+            _waitingForRoutingLists = null;
+            _desiredConnected = _tunnel.Running;
+            if (!_desiredConnected)
+            {
+                _boundTarget = null;
+                _boundStatus = ConnectionStatus.Disconnected;
+            }
         }
 
         Journal(SwitchLog.Config(_selectedTarget, config));
@@ -1694,52 +1836,196 @@ internal sealed class LinuxAgent : IDisposable
         }
     }
 
-    // The name a routing list id stands for; null id is routing off.
-    private async Task<string?> ListNameAsync(long? listId, CancellationToken ct)
-    {
-        return listId is long id ? (await _store.GetRoutingListStampAsync(id, ct).ConfigureAwait(false))?.Name : null;
-    }
-
-    // Picks the routing list every config uses; a missing or unparsable id turns routing off.
+    // Older GUI builds still send a single-list assignment.
     private async Task<IpcAck> AssignRoutingAsync(IReadOnlyList<string> args, CancellationToken ct)
     {
-        var listId = args.Count > 0 && long.TryParse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
-            ? parsed
-            : (long?)null;
-        if (listId is not null && await _store.GetRoutingListStampAsync(listId.Value, ct).ConfigureAwait(false) is null)
+        if (args is [var off] && (off == "none" || off == "0"))
         {
-            return NotFound(args[0]);
+            return await EditRoutingSelectionAsync(["disable"], ct).ConfigureAwait(false);
         }
 
-        if (ServerListsOnly.Refusal(await ServerListsLimitAsync(ct).ConfigureAwait(false), listId) is { } refusal)
+        if (args is not [var id] || !long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var listId) || listId <= 0)
         {
-            return refusal;
+            return Fail();
         }
 
-        var currentList = await _store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false);
-        Journal(SwitchLog.RoutingList(
-            await ListNameAsync(currentList, ct).ConfigureAwait(false),
-            await ListNameAsync(listId, ct).ConfigureAwait(false)));
-        await _store.SetSelectedRoutingListAsync(listId, ct).ConfigureAwait(false);
-        await ApplyRoutingAsync(ct).ConfigureAwait(false);
+        if (await _store.GetRoutingListStampAsync(listId, ct).ConfigureAwait(false) is null)
+        {
+            return NotFound(id);
+        }
+
+        await _store.AssignLegacyRoutingListAsync(listId, ct).ConfigureAwait(false);
+        await RoutingSelectionChangedAsync(ct).ConfigureAwait(false);
         await PushAsync(ct).ConfigureAwait(false);
         return Ok();
     }
 
-    // Hands the edited rules to the running tunnel; what a live session cannot take raises the reconnect banner.
-    private async Task ApplyRoutingAsync(CancellationToken ct)
+    private async Task<IpcAck> EditRoutingSelectionAsync(IReadOnlyList<string> args, CancellationToken ct)
     {
-        if (!_tunnel.Running)
+        if (args is ["enable"] or ["disable"])
+        {
+            if (!await _store.SetRoutingEnabledAsync(args[0] == "enable", ct).ConfigureAwait(false))
+            {
+                return new IpcAck(false, IpcMessage.Key("Agent_RoutingEmptyCatalogue"));
+            }
+        }
+        else if (args.Count > 1 && args[0] is "use" or "disuse"
+            && RoutingListIds.Parse([.. args.Skip(1)]) is { } ids)
+        {
+            var use = args[0] == "use";
+            var before = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+            if (!use && before.Enabled && _tunnel.Running && await ServerListsLimitAsync(ct).ConfigureAwait(false) is { } limit)
+            {
+                var applicable = before.ListIds.Where(id => limit.Allows(id)).ToArray();
+                if (applicable.Length > 0 && !applicable.Except(ids).Any())
+                {
+                    return new IpcAck(false, IpcMessage.Key("Agent_RoutingListsServerOnly", limit.Config));
+                }
+            }
+
+            var catalogue = (await _store.ListRoutingListSummariesAsync(ct).ConfigureAwait(false))
+                .Select(list => list.Id).ToHashSet();
+            if (ids.Any(id => !catalogue.Contains(id)))
+            {
+                return Fail();
+            }
+
+            await _store.SetRoutingMembershipAsync(ids, use, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            return Fail();
+        }
+
+        var after = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+        _log.Info("routing", $"saved routing set: {(after.Enabled ? "enabled" : "disabled")}, {after.ListIds.Count} list(s)");
+        await RoutingSelectionChangedAsync(ct).ConfigureAwait(false);
+        await PushAsync(ct).ConfigureAwait(false);
+        return Ok();
+    }
+
+    private async Task RoutingSelectionChangedAsync(CancellationToken ct)
+    {
+        if (!_tunnel.Running || _boundTarget is null)
         {
             return;
         }
 
-        var routing = await TunnelRouting.LoadAsync(_store, _boundTarget, ct).ConfigureAwait(false);
-        if (!_tunnel.ApplyRules(routing))
+        var selection = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+        var choice = await TunnelRouting.SelectAsync(_store, _boundTarget, selection, ct).ConfigureAwait(false);
+        _routingRestartRequired = choice.Waiting || choice.Automatic != _appliedRouting.AutomaticList
+            || !choice.Ids.SequenceEqual(_appliedRouting.Sources.Select(source => source.Id));
+    }
+
+    // Hands the edited rules to the running tunnel; what a live session cannot take raises the reconnect banner.
+    private async Task<IpcAck?> ApplyRoutingAsync(CancellationToken ct, long? changedId = null, bool discoveredApps = false)
+    {
+        var previous = _appliedRouting;
+        var config = _boundTarget;
+        if (!_tunnel.Running || config is null || previous.Definitions.Count == 0
+            || (changedId is long id && !previous.Definitions.Any(source => source.Stamp.Id == id)))
         {
-            _restartRequired = true;
-            _log.Info("agent", "the edited rules change the tunnel mode; they apply on the next connect");
+            return null;
         }
+
+        var names = previous.ListName;
+        TunnelRouting routing;
+        try
+        {
+            var sources = new List<TunnelRouting.Source>(previous.Definitions.Count);
+            foreach (var source in previous.Definitions)
+            {
+                names = source.Stamp.Name;
+                sources.Add(await _store.GetRoutingListStampAsync(source.Stamp.Id, ct).ConfigureAwait(false) is { } stamp
+                    ? new TunnelRouting.Source(stamp, await _store.GetRoutingSettingsAsync(stamp.Id, ct).ConfigureAwait(false))
+                    : source);
+            }
+
+            if (!discoveredApps && sources.Zip(previous.Definitions).All(pair =>
+                pair.First.Stamp.Generation == pair.Second.Stamp.Generation && pair.First.Settings == pair.Second.Settings))
+            {
+                return null;
+            }
+
+            names = previous.ListName;
+            routing = await TunnelRouting.BuildAsync(_store, _geo, sources, previous.AutomaticList, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return await RoutingFailedAsync(config, names, ex.Message, working: true, ct).ConfigureAwait(false);
+        }
+
+        try
+        {
+            if (_tunnel.ApplyRules(routing))
+            {
+                _appliedRouting = routing;
+                _routingRulesRestartRequired = false;
+                _routingError = null;
+                _log.Debug("routing", $"{config}: updated routing lists [{routing.ListName}] on the active tunnel");
+                return null;
+            }
+        }
+        catch (Exception ex)
+        {
+            var restored = false;
+            try
+            {
+                restored = _tunnel.ApplyRules(previous);
+            }
+            catch (Exception rollback)
+            {
+                _log.Error("routing", $"{config}: could not restore the previous routing rules", rollback);
+            }
+
+            if (!restored)
+            {
+                await _tunnel.DownAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            return await RoutingFailedAsync(config, names, ex.Message, restored, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        if (discoveredApps && !_routingRulesRestartRequired && _waitingForRoutingLists is null && config == _selectedTarget)
+        {
+            await RoutingSelectionChangedAsync(ct).ConfigureAwait(false);
+            if (!_routingRestartRequired)
+            {
+                _log.Info("routing", $"{config}: reconnecting to take the newly discovered applications");
+                var ack = await SetConnectionAsync("connect", ct).ConfigureAwait(false);
+                return ack.Ok ? null : ack;
+            }
+        }
+
+        _routingRulesRestartRequired = true;
+        _log.Info("routing", $"{config}: the edited routing rules require a new tunnel");
+        return null;
+    }
+
+    private async Task<IpcAck> RoutingFailedAsync(string config, string lists, string detail, bool working, CancellationToken ct)
+    {
+        _log.Warn("routing", $"{config}: failed to apply [{lists}]: {detail}; previous rules in force: {working}");
+        var target = string.IsNullOrEmpty(lists) ? detail : $"{lists}: {detail}";
+        _routingError = new RoutingError(config, $"{target} {(working ? "The previous plan is still in use." : "The VPN is stopped.")}");
+        _routingRulesRestartRequired = working;
+        if (!working)
+        {
+            _desiredConnected = false;
+            _appliedRouting = TunnelRouting.None;
+            _routingRestartRequired = false;
+            _boundTarget = config;
+            _boundStatus = ConnectionStatus.Failed;
+            _connectFailed = true;
+            _connectFailReason = ConnectFailureReason.TunnelSetupFailed.ToString();
+            _connectFailDetail = detail;
+            _hold.Released();
+            _recovery.Held = false;
+            _handshakeDueUtc = DateTime.MaxValue;
+            StopLossProbe();
+        }
+
+        await PushAsync(ct).ConfigureAwait(false);
+        return new IpcAck(false, IpcMessage.Key("Main_RoutingApplyError", config, _routingError.Lists));
     }
 
     private async Task<IpcAck> SetGeoAsync(IReadOnlyList<string> args, CancellationToken ct)
@@ -1914,8 +2200,7 @@ internal sealed class LinuxAgent : IDisposable
             return;
         }
 
-        var routing = await TunnelRouting.LoadAsync(_store, name, ct).ConfigureAwait(false);
-        if (!await _tunnel.ApplyInboundAsync(transport, routing, ct).ConfigureAwait(false))
+        if (!await _tunnel.ApplyInboundAsync(transport, _appliedRouting, ct).ConfigureAwait(false))
         {
             _restartRequired = true;
             _log.Info("agent", "access from the tunnel applies on the next connect");
@@ -2008,6 +2293,13 @@ internal sealed class LinuxAgent : IDisposable
     private async Task<IpcAck> ImportBundleAsync(IReadOnlyList<string> args, CancellationToken ct)
     {
         var ack = await _bundles.ImportAsync(args, ct).ConfigureAwait(false);
+        if (ack.Ok)
+        {
+            await RoutingSelectionChangedAsync(ct).ConfigureAwait(false);
+            ack = await ApplyRoutingAsync(ct).ConfigureAwait(false) ?? ack;
+            FindAppsLater();
+        }
+
         await PushAsync(ct).ConfigureAwait(false);
         return ack;
     }
@@ -2027,7 +2319,7 @@ internal sealed class LinuxAgent : IDisposable
         return new IpcAck(true, JsonSerializer.Serialize(new { total = entries.Count, entries = entries.Take(cap).ToArray() }));
     }
 
-    private async Task<IpcAck> SaveRoutingListAsync(IReadOnlyList<string> args, CancellationToken ct)
+    private async Task<IpcAck> SaveRoutingListAsync(IReadOnlyList<string> args, CancellationToken ct, bool apply = true)
     {
         if (args.Count < 2)
         {
@@ -2041,18 +2333,17 @@ internal sealed class LinuxAgent : IDisposable
             return Fail();
         }
 
-        var lists = await _store.ListRoutingListsAsync(ct).ConfigureAwait(false);
-
         var saved = await _geo.ApplyToRoutingListAsync(id, name, [.. args.Skip(2)], ct).ConfigureAwait(false);
-
-        // The first list applies at once.
-        if (id == 0 && lists.Count == 0)
+        if (apply)
         {
-            await _store.SetSelectedRoutingListAsync(saved, ct).ConfigureAwait(false);
+            var failure = await ApplyRoutingAsync(ct, saved).ConfigureAwait(false);
+            await PushAsync(ct).ConfigureAwait(false);
+            if (failure is not null)
+            {
+                return failure;
+            }
         }
 
-        await ApplyRoutingAsync(ct).ConfigureAwait(false);
-        await PushAsync(ct).ConfigureAwait(false);
         return new IpcAck(true, saved.ToString(CultureInfo.InvariantCulture));
     }
 
@@ -2098,9 +2389,21 @@ internal sealed class LinuxAgent : IDisposable
             return Fail();
         }
 
-        await _store.RemoveRoutingListAsync(id, ct).ConfigureAwait(false);
-        await _store.RemoveRoutingSettingsAsync(id, ct).ConfigureAwait(false);
-        await ApplyRoutingAsync(ct).ConfigureAwait(false);
+        long? replacement = null;
+        if (_tunnel.Running && _appliedRouting.Sources is [var only] && only.Id == id
+            && await ServerListsLimitAsync(ct).ConfigureAwait(false) is { } limit && limit.Allows(id))
+        {
+            var selection = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+            var first = (await _store.ListRoutingListSummariesAsync(ct).ConfigureAwait(false))
+                .FirstOrDefault(list => list.Id != id);
+            if (selection.Enabled && selection.ListIds.Contains(id) && first is not null && limit.Allows(first.Id))
+            {
+                replacement = first.Id;
+            }
+        }
+
+        await _store.RemoveRoutingListAsync(id, replacement, ct).ConfigureAwait(false);
+        await RoutingSelectionChangedAsync(ct).ConfigureAwait(false);
         await PushAsync(ct).ConfigureAwait(false);
         return Ok();
     }
@@ -2115,7 +2418,7 @@ internal sealed class LinuxAgent : IDisposable
             return Fail();
         }
 
-        var saved = await SaveRoutingListAsync(waiting.SaveArgs, ct).ConfigureAwait(false);
+        var saved = await SaveRoutingListAsync(waiting.SaveArgs, ct, apply: false).ConfigureAwait(false);
         if (!saved.Ok)
         {
             return saved;
@@ -2162,9 +2465,9 @@ internal sealed class LinuxAgent : IDisposable
             await _store.SetRoutingSettingsAsync(new RoutingSettings(id, exclusions, allUdp, useGlobalProxy ? "full" : "split", useGlobalProxy), ct).ConfigureAwait(false);
         }
 
-        await ApplyRoutingAsync(ct).ConfigureAwait(false);
+        var failure = await ApplyRoutingAsync(ct, id).ConfigureAwait(false);
         await PushAsync(ct).ConfigureAwait(false);
-        return Ok();
+        return failure ?? Ok();
     }
 
     private async Task<IpcAck> AddSourceAsync(IReadOnlyList<string> args, CancellationToken ct)
@@ -2604,22 +2907,16 @@ internal sealed class LinuxAgent : IDisposable
             report.Append("mtu          : ").Append(WgConfigEditor.GetMtu(text)).Append('\n');
         }
 
-        var selectedList = await ConfigRouting.AllowedAsync(_store, configName ?? string.Empty, ct).ConfigureAwait(false)
-            && await _store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false) is { } selectedId
-                ? await _store.GetRoutingListAsync(selectedId, ct).ConfigureAwait(false)
-                : null;
-        report.Append("routing list : ").Append(selectedList?.Name ?? "(off)").Append('\n');
-        if (selectedList is not null)
-        {
-            report.Append("  geoip routes   : ").Append(selectedList.Routes.Count).Append('\n');
-            report.Append("  geosite domains: ").Append(selectedList.Domains.Count).Append('\n');
-            var listSettings = await _store.GetRoutingSettingsAsync(selectedList.Id, ct).ConfigureAwait(false);
-            report.Append("  all udp        : ").Append(listSettings is { AllUdp: true, UseGlobalProxy: false } ? "on" : "off").Append('\n');
-        }
+        var saved = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+        var catalogue = await _store.ListRoutingListSummariesAsync(ct).ConfigureAwait(false);
+        report.Append("saved routing : ").Append(saved.Enabled ? "on" : "off").Append(" (")
+            .Append(string.Join(", ", catalogue.Where(list => saved.ListIds.Contains(list.Id)).Select(list => list.Name)))
+            .Append(")\n");
 
         report.Append("mode         : ").Append(_tunnel.Mode).Append('\n');
         if (_tunnel.Running)
         {
+            report.Append("applied routing: ").Append(_appliedRouting.ListName).Append('\n');
             report.Append("advertised   : ").Append(string.Join(", ", _tunnel.Advertised)).Append('\n');
             report.Append("live routes  : ").Append(_tunnel.Tunneled.Count).Append(" tunneled, ").Append(_tunnel.Bypassed.Count).Append(" bypassed").Append('\n');
             report.Append("route ttl    : ").Append(_routeTtlSeconds).Append(" s idle").Append('\n');
@@ -2986,22 +3283,64 @@ internal sealed class LinuxAgent : IDisposable
             return new IpcAck(false, "check-target requires a domain, an address, an app token or a geo rule");
         }
 
-        var list = await ConfigRouting.AllowedAsync(_store, _selectedTarget ?? string.Empty, ct).ConfigureAwait(false)
-            && await _store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false) is { } listId
-            && await _store.GetRoutingListAsync(listId, ct).ConfigureAwait(false) is { } stored
-                ? await AppFinds.ExpandListAsync(_store, stored, ct).ConfigureAwait(false)
-                : null;
-        var split = _tunnel.RoutingMode is not (SessionReport.ModeFull or SessionReport.ModeOff);
-        // A probe nothing answers is counted on the tunnel, as the ladder counts its peer.
-        var probes = new TargetProbes(
-            Held,
-            Trace: _tunnel.Running ? (address, token) => ChannelProbe.TraceAsync(address, _tunnel.TunnelCountersAsync, token) : null);
-        var report = await new TargetInspector(list, split, directApps: !split)
-            .InspectAsync(await AppFinds.TargetAsync(_store, args[0], ct).ConfigureAwait(false), _selectedTarget ?? string.Empty, probes, ct)
-            .ConfigureAwait(false);
-
+        var report = await InspectRoutingAsync(args[0], measure: true, ct).ConfigureAwait(false);
         Record(report.Render(), report.VerdictKey != TargetVerdicts.Proxy);
         return new IpcAck(true, report.ToPayload());
+    }
+
+    private async Task<TargetReport> InspectRoutingAsync(string target, bool measure, CancellationToken ct)
+    {
+        var active = _tunnel.Running;
+        var config = active ? _boundTarget : _selectedTarget;
+        var routing = active ? _appliedRouting : TunnelRouting.None;
+        if (!active && config is not null)
+        {
+            var selection = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+            var choice = await TunnelRouting.SelectAsync(_store, config, selection, ct).ConfigureAwait(false);
+            if (choice.Waiting)
+            {
+                return new TargetReport(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), config, target, [],
+                    ProbeVerdicts.WaitingForRoutingLists, []);
+            }
+
+            var sources = new List<TunnelRouting.Source>(choice.Ids.Length);
+            foreach (var id in choice.Ids)
+            {
+                sources.Add(await TunnelRouting.ReadAsync(_store, id, ct).ConfigureAwait(false));
+            }
+
+            routing = await TunnelRouting.BuildAsync(_store, _geo, sources, choice.Automatic, ct).ConfigureAwait(false);
+        }
+
+        var list = routing.List;
+        var split = routing.Split;
+        if (config is not null && !split)
+        {
+            var allowed = active ? _tunnel.Advertised : WgConfigEditor.GetAllowedIps(
+                await _store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty);
+            list ??= new RoutingList(0, config, [], [], [], [], [], [], [], [], []);
+            if (allowed.Count > 0 && !allowed.Contains("0.0.0.0/0"))
+            {
+                split = true;
+                list = list with { Routes = SystemRoutes.Without(allowed, [.. list.DirectRoutes, .. list.BlockRoutes]) };
+            }
+        }
+
+        var probes = active && measure
+            ? new TargetProbes(Held, Trace: (address, token) => ChannelProbe.TraceAsync(address, _tunnel.TunnelCountersAsync, token))
+            : new TargetProbes();
+        var inspector = new TargetInspector(list, split, routing.TunnelApps.Count > 0 ? AppScope.Additive : AppScope.None,
+            directApps: !routing.Split, sources: routing.Sources, expanded: routing.Expanded, exclusions: routing.ExcludedDomains);
+        var report = await inspector.InspectAsync(await AppFinds.TargetAsync(_store, target, ct).ConfigureAwait(false),
+            config ?? string.Empty, probes, ct, planOnly: !active || !measure).ConfigureAwait(false);
+        if (!active)
+        {
+            return report with { Facts = [new CheckFact("state", "routing", "forecast", "forecast for the selected profile"), .. report.Facts] };
+        }
+
+        return _routingRestartRequired || _routingRulesRestartRequired
+            ? report with { Facts = [new CheckFact("state", "routing", "pending", "reconnect required"), .. report.Facts] }
+            : report;
     }
 
     // Measures one destination over the path asked for; the routing cache holds it in the tunnel for the run only.
@@ -3014,6 +3353,27 @@ internal sealed class LinuxAgent : IDisposable
 
         var target = args[0];
         var path = args.Count > 1 && args[1].Length > 0 ? args[1] : ProbePaths.Auto;
+        var routing = path == ProbePaths.Auto
+            ? await InspectRoutingAsync(target, measure: false, ct).ConfigureAwait(false) : null;
+        var rules = routing?.Facts.Where(fact => fact.Kind == "source").ToArray() ?? [];
+        var taken = routing?.VerdictKey switch
+        {
+            TargetVerdicts.Proxy or TargetVerdicts.ProxyAppsOnly => "tunnel by rule",
+            TargetVerdicts.UnlistedFull => "tunnel by default",
+            TargetVerdicts.Direct => "bypass by rule",
+            TargetVerdicts.UnlistedSplit => "bypass by default",
+            TargetVerdicts.Blocked => "blocked by rule",
+            _ => string.Empty,
+        };
+        if (!_tunnel.Running && routing is not null)
+        {
+            var verdict = routing.VerdictKey == ProbeVerdicts.WaitingForRoutingLists
+                ? ProbeVerdicts.WaitingForRoutingLists : ProbeVerdicts.RouteForecast;
+            var forecast = new ProbeReport(routing.UnixMs, target, path, taken, [], verdict, []) { RoutingRules = rules };
+            RecordProbe(forecast);
+            return new IpcAck(true, forecast.ToPayload());
+        }
+
         if (!_tunnel.Running && path != ProbePaths.Bypass)
         {
             var refused = TargetProbe.Refused(target, path, ProbeVerdicts.NotConnected);
@@ -3034,8 +3394,8 @@ internal sealed class LinuxAgent : IDisposable
         var held = bypass is null ? HoldProbe(cache, address, path) : null;
         try
         {
-            var options = new TargetProbeOptions(target, path, TakenPath(cache, address, path), upload, bypass, own);
-            var report = await TargetProbe.RunAsync(options, ct).ConfigureAwait(false);
+            var options = new TargetProbeOptions(target, path, taken.Length > 0 ? taken : TakenPath(cache, address, path), upload, bypass, own);
+            var report = (await TargetProbe.RunAsync(options, ct).ConfigureAwait(false)) with { RoutingRules = rules };
             RecordProbe(report);
             return new IpcAck(true, report.ToPayload());
         }
@@ -3196,9 +3556,7 @@ internal sealed class LinuxAgent : IDisposable
         }
     }
 
-    // A server that offers the tunnel something else now shows it in the next snapshot. An offer that changed may
-    // change the routing too, by lists the server handed out or by a ban; the tunnel takes it once the command that
-    // asked is done.
+    // A changed offer can unblock a waiting connect or mark a running plan for the next connect.
     private Task OfferChangedAsync(string config)
     {
         _ = Task.Run(() => ReapplyRoutingAsync(config));
@@ -3214,12 +3572,11 @@ internal sealed class LinuxAgent : IDisposable
             await GatedAsync(
                 async () =>
                 {
-                    if (_desiredConnected && string.Equals(config, _boundTarget, StringComparison.Ordinal))
+                    await ContinueRoutingWaitAsync(config, CancellationToken.None).ConfigureAwait(false);
+                    if (string.Equals(config, _boundTarget, StringComparison.Ordinal))
                     {
-                        await KeepServerListsAsync(config, CancellationToken.None).ConfigureAwait(false);
+                        await RoutingSelectionChangedAsync(CancellationToken.None).ConfigureAwait(false);
                     }
-
-                    await ApplyRoutingAsync(CancellationToken.None).ConfigureAwait(false);
                 },
                 CancellationToken.None).ConfigureAwait(false);
             await PushAsync(CancellationToken.None).ConfigureAwait(false);
@@ -3230,26 +3587,21 @@ internal sealed class LinuxAgent : IDisposable
         }
     }
 
-    // Puts on the routing list a configuration whose server allows none but its own lists, and puts one of them in use
-    // in place of the list in use.
-    private async Task KeepServerListsAsync(string config, CancellationToken ct)
+    private async Task ContinueRoutingWaitAsync(string config, CancellationToken ct)
     {
-        if (await ServerListsOnly.RoutingOnAsync(_store, config, ct).ConfigureAwait(false))
-        {
-            _log.Info("agent", $"{config}: its server allows none but its own routing lists; the configuration takes the routing list");
-        }
-
-        var inUse = await _store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false);
-        if (ServerListsOnly.Switch(await ServerListsOnly.OfAsync(_store, config, ct).ConfigureAwait(false), inUse) is not { } pick)
+        if (!_desiredConnected || config != _waitingForRoutingLists || config != _selectedTarget)
         {
             return;
         }
 
-        Journal(SwitchLog.RoutingList(
-            await ListNameAsync(inUse, ct).ConfigureAwait(false),
-            await ListNameAsync(pick, ct).ConfigureAwait(false)));
-        await _store.SetSelectedRoutingListAsync(pick, ct).ConfigureAwait(false);
-        _log.Info("agent", $"{config}: its server allows none but its own routing lists; routing list {pick} is put in use");
+        var selection = await _store.GetRoutingSelectionAsync(ct).ConfigureAwait(false);
+        if ((await TunnelRouting.SelectAsync(_store, config, selection, ct).ConfigureAwait(false)).Waiting)
+        {
+            return;
+        }
+
+        _log.Info("routing", $"{config}: the server's routing lists are available; continuing the connection");
+        await SetConnectionAsync("connect", ct).ConfigureAwait(false);
     }
 
     // Has the programs of the machine searched again behind a command that changed a routing list.
@@ -3296,30 +3648,13 @@ internal sealed class LinuxAgent : IDisposable
     // Puts the programs found again in force on the running tunnel when the list in use names them.
     private async Task TakeFoundAppsAsync(IReadOnlyList<string> changed)
     {
-        if (!_tunnel.Running
-            || await _store.GetSelectedRoutingListAsync(CancellationToken.None).ConfigureAwait(false) is not { } listId
-            || await _store.GetRoutingListStampAsync(listId, CancellationToken.None).ConfigureAwait(false) is not { } stamp
-            || !AppFinds.NamesOf(stamp.Rules).Intersect(changed, StringComparer.OrdinalIgnoreCase).Any())
+        if (!_appliedRouting.Definitions.Any(source =>
+            AppFinds.NamesOf(source.Stamp.Rules).Intersect(changed, StringComparer.OrdinalIgnoreCase).Any()))
         {
             return;
         }
 
-        var routing = await TunnelRouting.LoadAsync(_store, _boundTarget, CancellationToken.None).ConfigureAwait(false);
-        if (_tunnel.ApplyRules(routing))
-        {
-            return;
-        }
-
-        if (!string.Equals(_boundTarget, _selectedTarget, StringComparison.Ordinal))
-        {
-            _restartRequired = true;
-            _log.Info("agent", "the routed list names other programs now; they apply on the next connect");
-            return;
-        }
-
-        _log.Info("agent", $"{_boundTarget}: the routed list names other programs now; reconnecting so the tunnel takes them");
-        await SetConnectionAsync("disconnect", CancellationToken.None).ConfigureAwait(false);
-        await SetConnectionAsync("connect", CancellationToken.None).ConfigureAwait(false);
+        await ApplyRoutingAsync(CancellationToken.None, discoveredApps: true).ConfigureAwait(false);
     }
 
     // The limit the server of the configuration standing up sets on the routing lists.

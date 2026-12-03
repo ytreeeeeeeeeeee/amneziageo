@@ -33,6 +33,8 @@ internal sealed class DnsRouter : IDisposable
     private readonly bool _network;
     private readonly RoutingCache _routes;
     private readonly ConcurrentDictionary<string, string> _names = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _domainOverrides = new(StringComparer.Ordinal);
+    private string? _overrideTable;
 
     // Names a block rule refused, which no address of theirs is ever held for.
     private readonly RefusedNames _refused = new();
@@ -49,14 +51,16 @@ internal sealed class DnsRouter : IDisposable
     /// <summary>
     /// ctor
     /// </summary>
-    public DnsRouter(TunnelRouting routing, bool stripV6, IReadOnlyList<IPAddress> tunnelResolvers, IReadOnlyList<IPAddress> lanResolvers, RoutingCache routes, AgentLog log, string dnsTransport = AmneziaGeo.Ipc.DnsTransports.Auto, bool network = false)
+    public DnsRouter(TunnelRouting routing, bool stripV6, IReadOnlyList<IPAddress> tunnelResolvers, IReadOnlyList<IPAddress> lanResolvers,
+        RoutingCache routes, AgentLog log, string dnsTransport, bool network, string? overrideTable)
     {
         _split = routing.Split;
         _stripV6 = stripV6;
-        _rules = new NameRules(routing.ProxyDomains, routing.DirectDomains, routing.BlockDomains);
+        _rules = new NameRules(routing.ProxyDomains, routing.DirectDomains, routing.BlockDomains, routing.ExcludedDomains);
         _tunnelResolvers = tunnelResolvers;
         _lanResolvers = lanResolvers;
         _network = network;
+        _overrideTable = overrideTable;
         _routes = routes;
         _log = log;
         _doh = AmneziaGeo.Ipc.DnsTransports.Of(dnsTransport) == AmneziaGeo.Ipc.DnsTransports.Plain
@@ -102,9 +106,16 @@ internal sealed class DnsRouter : IDisposable
     /// <summary>
     /// Takes the edited rules over; the next lookup is answered by them.
     /// </summary>
-    public void ApplyRules(TunnelRouting routing)
+    public void ApplyRules(TunnelRouting routing, string? overrideTable)
     {
-        _rules = new NameRules(routing.ProxyDomains, routing.DirectDomains, routing.BlockDomains);
+        var rules = new NameRules(routing.ProxyDomains, routing.DirectDomains, routing.BlockDomains, routing.ExcludedDomains);
+        lock (_domainOverrides)
+        {
+            var fresh = _names.Where(pair => OverridesMark(rules.Verdict(pair.Value))).Select(pair => pair.Key).ToArray();
+            ReplaceOverrides(overrideTable, fresh);
+            _rules = rules;
+        }
+
         _log.Info("dns", $"name rules reloaded: {routing.ProxyDomains.Count} tunneled, {routing.DirectDomains.Count} direct, {routing.BlockDomains.Count} refused");
     }
 
@@ -337,7 +348,7 @@ internal sealed class DnsRouter : IDisposable
             return null;
         }
 
-        return ApplyAnswer(name, verdict, answer) ? DnsWire.BuildRefusal(query, length) : answer;
+        return ApplyAnswer(name, answer) ? DnsWire.BuildRefusal(query, length) : answer;
     }
 
     // A name of a single label, which only the machine's own network answers.
@@ -351,8 +362,22 @@ internal sealed class DnsRouter : IDisposable
     // Hands the addresses the answer carries to the cache, which installs what each one's verdict asks for; true
     // when the destination is blocked and must not be answered. A name that matched a rule decides for its
     // addresses, and the rest are left to the ranges.
-    private bool ApplyAnswer(string name, RouteVerdict verdict, byte[] answer)
+    private bool ApplyAnswer(string name, byte[] answer)
     {
+        lock (_domainOverrides)
+        {
+            // A lookup can finish while the list is being updated.
+            return ApplyAddresses(name, Decide(name), answer);
+        }
+    }
+
+    private bool ApplyAddresses(string name, RouteVerdict verdict, byte[] answer)
+    {
+        if (verdict == RouteVerdict.Block)
+        {
+            return true;
+        }
+
         foreach (var address in DnsWire.ReadAddresses(answer, answer.Length))
         {
             if (address.AddressFamily != AddressFamily.InterNetwork
@@ -367,6 +392,12 @@ internal sealed class DnsRouter : IDisposable
                 return true;
             }
 
+            var host = address.ToString();
+            if (!Remember(name, host, verdict))
+            {
+                return true;
+            }
+
             if (verdict == RouteVerdict.None)
             {
                 _routes.Note(value);
@@ -376,7 +407,6 @@ internal sealed class DnsRouter : IDisposable
                 _routes.Note(value, verdict);
             }
 
-            Remember(name, address.ToString());
             _log.Route($"{name} -> {address} {verdict.ToString().ToLowerInvariant()}");
         }
 
@@ -384,14 +414,83 @@ internal sealed class DnsRouter : IDisposable
     }
 
     // Keeps the name an address came with, dropping the whole set once it has grown past what a journal needs.
-    private void Remember(string name, string address)
+    private bool Remember(string name, string address, RouteVerdict verdict)
     {
         if (_names.Count >= MaxNames)
         {
+            try
+            {
+                ReplaceOverrides(_overrideTable, []);
+            }
+            catch (Exception ex)
+            {
+                _log.Error("dns", "could not clear the domain routing overrides", ex);
+                return false;
+            }
+
             _names.Clear();
         }
 
-        _names[address] = name;
+        if (_overrideTable is { } table && verdict != RouteVerdict.None && OverridesMark(verdict) != _domainOverrides.Contains(address))
+        {
+            var add = OverridesMark(verdict);
+            var (code, output) = Shell.RunAsync("nft", CancellationToken.None, add ? "add" : "delete", "element", "inet",
+                table, SteeringRules.DomainOverride, "{", address, "}").GetAwaiter().GetResult();
+            if (code != 0)
+            {
+                _log.Warn("dns", $"could not apply the domain rule for {name} at {address}: {output}");
+                return false;
+            }
+
+            if (add)
+            {
+                _domainOverrides.Add(address);
+            }
+            else
+            {
+                _domainOverrides.Remove(address);
+            }
+        }
+
+        if (verdict != RouteVerdict.None || !_names.ContainsKey(address))
+        {
+            _names[address] = name;
+        }
+
+        return true;
+    }
+
+    private bool OverridesMark(RouteVerdict verdict) =>
+        verdict == RouteVerdict.Block || verdict == (_split ? RouteVerdict.Direct : RouteVerdict.Proxy);
+
+    private void ReplaceOverrides(string? table, IReadOnlyList<string> addresses)
+    {
+        if (table is not null && (table != _overrideTable || !_domainOverrides.SetEquals(addresses)))
+        {
+            var target = $"inet {table} {SteeringRules.DomainOverride}";
+            var path = Path.GetTempFileName();
+            try
+            {
+                var elements = addresses.Count == 0 ? string.Empty : $"add element {target} {{ {string.Join(", ", addresses)} }}\n";
+                File.WriteAllText(path, $"flush set {target}\n{elements}");
+                var (code, output) = Shell.RunAsync("nft", CancellationToken.None, "-f", path).GetAwaiter().GetResult();
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"Could not update the domain routing overrides: {output}");
+                }
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        _overrideTable = table;
+        _domainOverrides.Clear();
+        if (table is not null)
+        {
+            _domainOverrides.UnionWith(addresses);
+        }
     }
 
     // The narrowest rule that holds the name decides it.

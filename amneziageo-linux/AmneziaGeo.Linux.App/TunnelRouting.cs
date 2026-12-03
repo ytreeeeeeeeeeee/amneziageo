@@ -1,5 +1,8 @@
+using System.Net;
+using AmneziaGeo.Dal;
 using AmneziaGeo.Decl;
 using AmneziaGeo.Geo;
+using AmneziaGeo.Routing;
 
 namespace AmneziaGeo.Linux.App;
 
@@ -30,42 +33,104 @@ internal sealed record TunnelRouting(
     /// </summary>
     public IReadOnlyList<string> DirectApps { get; init; } = [];
 
+    public RoutingList? List { get; init; }
+    public IReadOnlyList<RoutingRuleSource> Sources { get; init; } = [];
+    public IReadOnlyList<RuleUnfold> Expanded { get; init; } = [];
+    public IReadOnlyList<GeoDomain> ExcludedDomains { get; init; } = [];
+    public IReadOnlyList<Source> Definitions { get; init; } = [];
+    public long? AutomaticList { get; init; }
+
+    internal sealed record Source(RoutingListStamp Stamp, RoutingSettings? Settings);
+
+    public bool HasDomainRules => ProxyDomains.Count + DirectDomains.Count + BlockDomains.Count + ExcludedDomains.Count > 0;
+
     /// <summary>
     /// Whether any bucket carries a rule.
     /// </summary>
     public bool HasRules =>
-        ProxyRoutes.Count > 0 || ProxyDomains.Count > 0
-        || DirectRoutes.Count > 0 || DirectDomains.Count > 0
-        || BlockRoutes.Count > 0 || BlockDomains.Count > 0
+        ProxyRoutes.Count > 0 || DirectRoutes.Count > 0 || BlockRoutes.Count > 0 || HasDomainRules
         || TunnelApps.Count > 0 || DirectApps.Count > 0;
 
     /// <summary>
-    /// Reads the globally selected list and the mode it runs in; none for a config kept off routing.
+    /// Gets the effective set for a config, including a server's default only for that connection.
     /// </summary>
-    public static async Task<TunnelRouting> LoadAsync(IStateStore store, string? name, CancellationToken ct)
+    public static async Task<(long[] Ids, long? Automatic, bool Waiting)> SelectAsync(
+        IStateStore store, string? name, RoutingSelection selection, CancellationToken ct)
     {
-        if (name is not null && !await ConfigRouting.AllowedAsync(store, name, ct).ConfigureAwait(false))
+        var ids = selection.Enabled ? selection.ListIds.Order().ToArray() : [];
+        if (name is null)
+        {
+            return (ids, null, false);
+        }
+
+        if (await ServerListsOnly.OfAsync(store, name, ct).ConfigureAwait(false) is { } limit)
+        {
+            var allowed = ids.Where(id => limit.Allows(id)).ToArray();
+            return allowed.Length == 0 ? ([limit.Pick], limit.Pick, false) : (allowed, null, false);
+        }
+
+        var text = await store.GetConfigTextAsync(name, ct).ConfigureAwait(false);
+        if ((await ServerOfferStore.ReadAsync(store, name, text, ct).ConfigureAwait(false)).PresetsOnly)
+        {
+            return ([], null, true);
+        }
+
+        return (await ConfigRouting.AllowedAsync(store, name, ct).ConfigureAwait(false) ? ids : [], null, false);
+    }
+
+    public static async Task<Source> ReadAsync(IStateStore store, long id, CancellationToken ct)
+    {
+        var stamp = await store.GetRoutingListStampAsync(id, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Routing list #{id} no longer exists.");
+        return new Source(stamp, await store.GetRoutingSettingsAsync(id, ct).ConfigureAwait(false));
+    }
+
+    public static async Task<TunnelRouting> BuildAsync(IStateStore store, GeoConfigurator geo,
+        IReadOnlyList<Source> definitions, long? automatic, CancellationToken ct)
+    {
+        if (definitions.Count == 0)
         {
             return None;
         }
 
-        var listId = await store.GetSelectedRoutingListAsync(ct).ConfigureAwait(false);
-        if (listId is null)
+        var split = !definitions.Any(source => source.Settings?.UseGlobalProxy == true);
+        var finds = await AppFinds.ReadAsync(store, ct).ConfigureAwait(false);
+        var sources = new List<RoutingRuleSource>(definitions.Count);
+        var effective = new List<GeoRule>();
+        var exclusions = new List<RuleUnfold>();
+        foreach (var source in definitions)
         {
-            return None;
+            var rules = AppFinds.ExpandRules(source.Stamp.Rules, finds)
+                .Where(rule => rule.Kind != GeoRuleKind.App
+                    || rule.Role == RouteRole.Direct || (split && rule.Role == RouteRole.Proxy)).ToArray();
+            var extra = Exclusions(source.Settings?.Exclusions).ToArray();
+            effective.AddRange(rules);
+            exclusions.AddRange(extra);
+            sources.Add(new RoutingRuleSource(source.Stamp.Id, source.Stamp.Name,
+                [.. rules, .. extra.Select(rule => rule.Rule)]) { Automatic = source.Stamp.Id == automatic });
         }
 
-        var stored = await store.GetRoutingListAsync(listId.Value, ct).ConfigureAwait(false);
-        if (stored is null)
+        var rulesByRole = effective
+            .GroupBy(GeoConfigurator.Format, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.MaxBy(rule => rule.Role)!).ToArray();
+        var list = await geo.MaterializeDraftAsync(rulesByRole.Select(GeoConfigurator.FormatWithRole).ToArray(), ct)
+            .ConfigureAwait(false);
+        var unfolded = await geo.UnfoldEachAsync(rulesByRole, ct).ConfigureAwait(false);
+        var excludedRoutes = exclusions.SelectMany(rule => rule.Routes).Distinct().ToArray();
+        var excludedDomains = exclusions.SelectMany(rule => rule.Domains).Distinct().ToArray();
+        if (excludedRoutes.Length != 0)
         {
-            return None;
+            var blocking = unfolded.Where(rule => rule.Rule.Role == RouteRole.Block).SelectMany(rule => rule.Routes).ToArray();
+            var direct = SystemRoutes.Without(excludedRoutes, blocking);
+            list = list with
+            {
+                Routes = SystemRoutes.Without(list.Routes, excludedRoutes),
+                DirectRoutes = [.. SystemRoutes.Without(list.DirectRoutes, excludedRoutes), .. direct],
+                BlockRoutes = [.. list.BlockRoutes, .. SystemRoutes.Without(excludedRoutes, direct)],
+            };
         }
 
-        // A program the list names stands for what this machine found for it last.
-        var list = await AppFinds.ExpandListAsync(store, stored, ct).ConfigureAwait(false);
-
-        var settings = await store.GetRoutingSettingsAsync(listId.Value, ct).ConfigureAwait(false);
-        var split = !(settings?.UseGlobalProxy ?? false);
+        list = list with { Id = definitions[0].Stamp.Id, Name = string.Join(", ", sources.Select(source => source.Name)) };
         return new TunnelRouting(
             split,
             list.Name,
@@ -77,9 +142,37 @@ internal sealed record TunnelRouting(
             list.BlockRoutes,
             list.BlockDomains,
             list.Apps,
-            settings?.AllUdp ?? false)
+            definitions.Any(source => source.Settings?.AllUdp == true))
         {
             DirectApps = list.DirectApps,
+            List = list,
+            Sources = sources,
+            Expanded = [.. unfolded, .. exclusions],
+            ExcludedDomains = excludedDomains,
+            Definitions = definitions,
+            AutomaticList = automatic,
         };
+    }
+
+    private static IEnumerable<RuleUnfold> Exclusions(string? value)
+    {
+        foreach (var token in (value ?? string.Empty).Split([',', ';', '\n', '\r', ' ', '\t'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var host = token.Split('/', 2)[0];
+            if (IPAddress.TryParse(host, out _))
+            {
+                if (GeoIpRanges.TryParse(token, out var start, out _, out var bits))
+                {
+                    var cidr = $"{GeoIpRanges.Format(start)}/{bits}";
+                    yield return new RuleUnfold(new GeoRule(GeoRuleKind.Cidr, cidr, RouteRole.Direct), [cidr], []);
+                }
+            }
+            else
+            {
+                yield return new RuleUnfold(new GeoRule(GeoRuleKind.Domain, token, RouteRole.Direct), [],
+                    [new GeoDomain(GeoDomainKind.Domain, token, Named: true)]);
+            }
+        }
     }
 }

@@ -691,6 +691,9 @@ public sealed class RoutingCache
             rules.Proxy.Count, rules.Direct.Count, rules.Block.Count, moved);
     }
 
+    /// <summary>Whether the current decisions for destinations already in use were installed.</summary>
+    public bool AppliedEntriesReady => _entries.Values.All(Installed);
+
     /// <summary>
     /// Hands the cache the store that carries its hottest entries between sessions.
     /// </summary>

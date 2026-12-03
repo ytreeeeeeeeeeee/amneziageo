@@ -93,21 +93,22 @@ public sealed class SteeringRulesTests
     }
 
     [Fact]
-    public void Marks_AFullTunnelStandsNoSets()
+    public void Marks_AFullTunnelStandsNoAddressRangeSets()
     {
         var text = SteeringRules.Marks("awg0", "amneziageo", null, false, "192.0.2.1");
 
-        Assert.DoesNotContain("set ", text.Replace("mark set", string.Empty, StringComparison.Ordinal), StringComparison.Ordinal);
+        Assert.Contains("set domain_override", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("set spared", text, StringComparison.Ordinal);
         Assert.DoesNotContain("@proxied", text, StringComparison.Ordinal);
-        Assert.DoesNotContain("return", text.Replace(Apps, string.Empty, StringComparison.Ordinal), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Marks_ApplicationsAreMarkedBeforeAnythingIsLetBy()
+    public void Marks_DomainOverridesPrecedeApplicationAndDatagramMarks()
     {
         var text = SteeringRules.Marks("awg0", "amneziageo", ["198.18.10.0/25"], true, "192.0.2.1");
 
         var cgroup = text.IndexOf(Apps, StringComparison.Ordinal);
+        Assert.InRange(text.IndexOf("ip daddr @domain_override return", StringComparison.Ordinal), 0, cgroup - 1);
         Assert.InRange(cgroup, 0, text.IndexOf("oifname \"lo\" return", StringComparison.Ordinal));
     }
 
@@ -147,6 +148,7 @@ public sealed class SteeringRulesTests
         var chain = string.Join(
             '\n',
             "    type route hook output priority mangle; policy accept;",
+            "    ip daddr @domain_override return",
             "    oifname \"lo\" return",
             "    ip daddr 192.0.2.1 return",
             Rule.TrimEnd('\n'),
@@ -321,7 +323,7 @@ public sealed class SteeringRulesTests
         var text = SteeringRules.Passes("amneziageo-direct", ["eth0"]);
 
         Assert.StartsWith("table inet amneziageo-direct {\n", text, StringComparison.Ordinal);
-        Assert.Contains("    type route hook output priority mangle; policy accept;\n    socket cgroupv2 level 1 \"amneziageo-direct\" meta mark set 0x51822\n", text, StringComparison.Ordinal);
+        Assert.Contains("    ip daddr @domain_override return\n    socket cgroupv2 level 1 \"amneziageo-direct\" meta mark set 0x51822\n", text, StringComparison.Ordinal);
         Assert.DoesNotContain(SteeringRules.Mark, text, StringComparison.Ordinal);
     }
 

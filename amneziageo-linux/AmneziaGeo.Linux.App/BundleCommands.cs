@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AmneziaGeo.Decl;
 using AmneziaGeo.Geo;
@@ -146,6 +147,18 @@ internal sealed class BundleCommands(IStateStore store, GeoConfigurator geo)
         // Configs collide by name, routing lists by their lasting id; the snapshots detect collisions.
         var existingConfigs = new HashSet<string>(await store.ListConfigNamesAsync(ct).ConfigureAwait(false), StringComparer.Ordinal);
         var existingLists = await store.ListRoutingListsAsync(ct).ConfigureAwait(false);
+        if (policy != "skip")
+        {
+            foreach (var block in bundle.RoutingLists)
+            {
+                if (BundleLists.Held(block, existingLists) is { } existing
+                    && await OfferedLists.ReadOnlyRefusalAsync(store, [existing.Id.ToString(CultureInfo.InvariantCulture)], ct)
+                        .ConfigureAwait(false) is { } refusal)
+                {
+                    return refusal;
+                }
+            }
+        }
 
         // A growing name space so the add-as-new path never reuses a name taken earlier in THIS import.
         var configNames = new HashSet<string>(existingConfigs, StringComparer.Ordinal);

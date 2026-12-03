@@ -68,9 +68,10 @@ internal sealed class DirectPath
             return false;
         }
 
-        if (removed.Count > 0)
+        if (removed.Count > 0 && !await RunAsync(SteeringRules.Withdrawals(removed, Table), true, ct).ConfigureAwait(false))
         {
-            await RunAsync(SteeringRules.Withdrawals(removed, Table), true, ct).ConfigureAwait(false);
+            await LowerAsync(ct).ConfigureAwait(false);
+            return false;
         }
 
         _standing = [.. ranges];
@@ -107,7 +108,12 @@ internal sealed class DirectPath
         }
 
         var staying = Staying(ranges);
-        await RunAsync(SteeringRules.Withdrawals(removed, Table), true, ct).ConfigureAwait(false);
+        if (!await RunAsync(SteeringRules.Withdrawals(removed, Table), true, ct).ConfigureAwait(false))
+        {
+            await LowerAsync(ct).ConfigureAwait(false);
+            throw new InvalidOperationException("Could not withdraw the obsolete direct address rules.");
+        }
+
         _standing = staying;
         _log.Info("routing", $"direct ranges past the tunnel squared: 0 added, {removed.Count} removed");
     }

@@ -369,17 +369,12 @@ internal sealed class AppTunnel : IDisposable
         Loosen();
 
         // The ranges of a list are of the fourth family alone.
-        if (_allUdp)
+        if (_allUdp && !await SixAsync(ct, Mark, Table, false).ConfigureAwait(false))
         {
-            await SixAsync(ct, Mark, Table, false).ConfigureAwait(false);
+            return false;
         }
 
-        if (!_images.Empty)
-        {
-            await SixAsync(ct, AppMark, AppTable, true).ConfigureAwait(false);
-        }
-
-        return true;
+        return _images.Empty || await SixAsync(ct, AppMark, AppTable, true).ConfigureAwait(false);
     }
 
     // The table of the applications: the tunnel and the networks the machine reaches without it, nothing a rule laid.
@@ -428,14 +423,19 @@ internal sealed class AppTunnel : IDisposable
 
     // The sixth family takes the same mark, so it needs the same table: the tunnel where the tunnel carries it, and
     // a wall where it does not. Left alone it would walk out the physical link while the fourth rides the tunnel.
-    private async Task SixAsync(CancellationToken ct, string mark, string table, bool local)
+    private async Task<bool> SixAsync(CancellationToken ct, string mark, string table, bool local)
     {
+        if (!File.Exists("/proc/net/ipv6_route"))
+        {
+            return true;
+        }
+
         var rule = await Shell.RunAsync("ip", ct, "-6", "rule", "add", "fwmark", mark, "lookup", table,
             "priority", RulePriority.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false);
         if (rule.ExitCode != 0)
         {
             _log.Warn("apps", $"the sixth family keeps the path of the machine: {rule.Output}");
-            return;
+            return false;
         }
 
         await CarveAsync(ct, "-6", table, local).ConfigureAwait(false);
@@ -447,12 +447,13 @@ internal sealed class AppTunnel : IDisposable
         if (route.ExitCode != 0)
         {
             _log.Warn("apps", $"the sixth family of the application table was refused: {route.Output}");
-            return;
+            return false;
         }
 
         _log.Info("apps", tunnelled
             ? "the sixth family of the carried applications rides the tunnel as well"
             : "the tunnel carries no sixth family, so it is refused to the carried applications instead of leaking");
+        return true;
     }
 
     // Marks what the path carries and rewrites its source on the way out: the address the socket took belongs to

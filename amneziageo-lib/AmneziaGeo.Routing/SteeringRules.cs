@@ -10,6 +10,9 @@ namespace AmneziaGeo.Routing;
 /// </summary>
 public static class SteeringRules
 {
+    /// <summary>Resolved destinations whose domain rules take precedence over a packet mark.</summary>
+    public const string DomainOverride = "domain_override";
+
     /// <summary>
     /// The mark that selects the routing table of the tunnel.
     /// </summary>
@@ -97,6 +100,7 @@ public static class SteeringRules
     {
         var text = new StringBuilder();
         text.Append("table inet ").Append(Table).Append(" {\n");
+        Set(text, DomainOverride, false, []);
         if (ranges is not null)
         {
             Set(text, Proxied, true, ranges);
@@ -114,6 +118,7 @@ public static class SteeringRules
 
         text.Append("  chain apps {\n");
         text.Append("    type route hook output priority mangle; policy accept;\n");
+        text.Append("    ip daddr @").Append(DomainOverride).Append(" return\n");
         if (cgroup is { Length: > 0 })
         {
             text.Append("    socket cgroupv2 level 1 \"").Append(cgroup).Append("\" meta mark set ").Append(AppMark).Append(" return\n");
@@ -174,8 +179,10 @@ public static class SteeringRules
     {
         var text = new StringBuilder();
         text.Append("table inet ").Append(DirectTable).Append(" {\n");
+        Set(text, DomainOverride, false, []);
         text.Append("  chain apps {\n");
         text.Append("    type route hook output priority mangle; policy accept;\n");
+        text.Append("    ip daddr @").Append(DomainOverride).Append(" return\n");
         text.Append("    socket cgroupv2 level 1 \"").Append(cgroup).Append("\" meta mark set ").Append(DirectMark).Append('\n');
         text.Append("  }\n");
         text.Append("  chain source {\n");

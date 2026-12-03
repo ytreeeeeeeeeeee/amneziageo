@@ -3071,4 +3071,16 @@
   <data name="Probe_RoutingRuleSource" xml:space="preserve">
     <value>{0} → {1} · Списки: {2}</value>
   </data>
+  <data name="Main_AutomaticRoutingList" xml:space="preserve">
+    <value>{0}: автоматический список сервера {1}</value>
+  </data>
+  <data name="Tui_RoutingMembership" xml:space="preserve">
+    <value>В набор / из набора</value>
+  </data>
+  <data name="Tui_RoutingOn" xml:space="preserve">
+    <value>Включить маршрутизацию</value>
+  </data>
+  <data name="Probe_RouteForecast" xml:space="preserve">
+    <value>Прогноз маршрута для выбранного профиля</value>
+  </data>
 </root>

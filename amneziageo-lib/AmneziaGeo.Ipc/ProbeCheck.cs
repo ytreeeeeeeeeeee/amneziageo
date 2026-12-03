@@ -75,6 +75,16 @@ public static class ProbeVerdicts
     /// The path asked for needs a tunnel and none runs.
     /// </summary>
     public const string NotConnected = "Probe_NotConnected";
+
+    /// <summary>
+    /// Route predicted for the selected profile without measuring the target.
+    /// </summary>
+    public const string RouteForecast = "Probe_RouteForecast";
+
+    /// <summary>
+    /// A route cannot be predicted until the server provides its required lists.
+    /// </summary>
+    public const string WaitingForRoutingLists = "Main_WaitingForRoutingLists";
 }
 
 /// <summary>
@@ -208,7 +218,9 @@ public static class ProbePhrase
                 : $"{Arg(args, 0)} Mbit/s in, {Arg(args, 1)} Mbit/s out",
             ProbeVerdicts.NoRate => $"{Arg(args, 0)} answers but hands over too little to time a rate",
             ProbeVerdicts.PathUnavailable => $"this system cannot hold traffic {Arg(args, 0)} the tunnel, so nothing was measured",
-            ProbeVerdicts.NotConnected => "no tunnel runs, so this path could not be measured",
+            ProbeVerdicts.NotConnected => NotConnected,
+            ProbeVerdicts.RouteForecast => RouteForecast,
+            ProbeVerdicts.WaitingForRoutingLists => WaitingForRoutingLists,
             _ => $"{Arg(args, 0)} never answered",
         };
     }
@@ -219,6 +231,16 @@ public static class ProbePhrase
     /// </summary>
     public static (string Key, IReadOnlyList<string> Args) Read(string sentence)
     {
+        if (sentence == RouteForecast)
+        {
+            return (ProbeVerdicts.RouteForecast, []);
+        }
+
+        if (sentence == WaitingForRoutingLists)
+        {
+            return (ProbeVerdicts.WaitingForRoutingLists, []);
+        }
+
         if (sentence == NotConnected)
         {
             return (ProbeVerdicts.NotConnected, []);
@@ -289,6 +311,8 @@ public static class ProbePhrase
     private const string RefusedHead = "this system cannot hold traffic ";
     private const string RefusedTail = " the tunnel, so nothing was measured";
     private const string NotConnected = "no tunnel runs, so this path could not be measured";
+    private const string RouteForecast = "Route forecast for the selected profile";
+    private const string WaitingForRoutingLists = "Waiting for the server’s required routing lists";
 }
 
 /// <summary>

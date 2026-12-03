@@ -48,7 +48,8 @@ public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps
     /// <summary>
     /// Runs the check and returns the finished report.
     /// </summary>
-    public async Task<TargetReport> InspectAsync(string target, string config, TargetProbes probes, CancellationToken ct)
+    public async Task<TargetReport> InspectAsync(string target, string config, TargetProbes probes, CancellationToken ct,
+        bool planOnly = false)
     {
         var token = target.Trim();
         var kind = KindOf(token);
@@ -63,7 +64,7 @@ public sealed class TargetInspector(RoutingList? list, bool split, AppScope apps
             _ => await NameAsync(token, facts, findings, probes, ct).ConfigureAwait(false),
         };
 
-        if (kind is CheckTargetKind.Domain or CheckTargetKind.Address && findings.Role == RoleToken.Proxy
+        if (!planOnly && (kind is CheckTargetKind.Domain or CheckTargetKind.Address) && findings.Role == RoleToken.Proxy
             && findings.Addresses > 0 && findings.OffPath == 0)
         {
             var reached = await ReachableAsync(token, facts, ct).ConfigureAwait(false);

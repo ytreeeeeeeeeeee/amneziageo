@@ -10,16 +10,10 @@ namespace AmneziaGeo.Linux.App;
 internal static class BlockFirewall
 {
     /// <summary>
-    /// Refuses the ranges from the first packet and returns whether the table stands; no ranges take it down.
+    /// Atomically replaces the blocked ranges and reports whether the new table stands.
     /// </summary>
     public static async Task<bool> ApplyAsync(IReadOnlyList<string> ranges, AgentLog log, CancellationToken ct)
     {
-        if (ranges.Count == 0)
-        {
-            await RemoveAsync(ct).ConfigureAwait(false);
-            return false;
-        }
-
         var path = Path.Combine(AgentPaths.Root, "block.nft");
         try
         {
@@ -27,13 +21,13 @@ internal static class BlockFirewall
             var applied = await Shell.RunAsync("nft", ct, "-f", path).ConfigureAwait(false);
             if (applied.ExitCode != 0)
             {
-                log.Warn("routing", $"the blocked ranges are refused only once a connection to them is seen: {applied.Output}");
+                log.Warn("routing", $"could not replace the blocked ranges: {applied.Output}");
                 return false;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
         {
-            log.Warn("routing", $"the blocked ranges are refused only once a connection to them is seen: {ex.Message}");
+            log.Warn("routing", $"could not replace the blocked ranges: {ex.Message}");
             return false;
         }
 

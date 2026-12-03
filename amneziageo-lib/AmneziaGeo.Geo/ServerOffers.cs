@@ -50,6 +50,7 @@ public sealed class ServerOffers
     private readonly Func<string, bool>? _carried;
     private readonly Func<string, CancellationToken, Task<string?>>? _dialed;
     private readonly Action<string, Exception?>? _note;
+    private readonly bool _assignDefault;
     private readonly TimeProvider _time;
     private readonly HashSet<string> _asking = new(StringComparer.Ordinal);
     private readonly object _lock = new();
@@ -68,7 +69,8 @@ public sealed class ServerOffers
         Func<IReadOnlyList<long>, CancellationToken, Task>? take = null,
         Func<string, bool>? carried = null,
         Func<ServiceTarget, CancellationToken, Task<HelloReply>>? askInside = null,
-        Func<string, CancellationToken, Task<string?>>? dialed = null)
+        Func<string, CancellationToken, Task<string?>>? dialed = null,
+        bool assignDefault = true)
     {
         _store = store;
         _note = note;
@@ -81,6 +83,7 @@ public sealed class ServerOffers
         _fetch = fetch;
         _rerouted = rerouted;
         _take = take;
+        _assignDefault = assignDefault;
     }
 
     /// <summary>
@@ -410,7 +413,7 @@ public sealed class ServerOffers
                 _fetch?.Invoke(taken.Fetch);
             }
 
-            var lists = await OfferedLists.TakePresetsAsync(_store, geo, config, presets, ct).ConfigureAwait(false);
+            var lists = await OfferedLists.TakePresetsAsync(_store, geo, config, presets, ct, _assignDefault).ConfigureAwait(false);
             if (lists.Any)
             {
                 var use = lists.InUse is null ? string.Empty : "; a list the server marks default was put in use";

@@ -144,8 +144,7 @@ internal sealed class AppBypass : IDisposable
         }
 
         Loosen();
-        await LaySixAsync(six, ct).ConfigureAwait(false);
-        return true;
+        return await LaySixAsync(six, ct).ConfigureAwait(false);
     }
 
     // Marks what the sockets of the cgroup send and rewrites its source on the way out.
@@ -209,17 +208,17 @@ internal sealed class AppBypass : IDisposable
     }
 
     // Leads the sixth family of the applications past the tunnel where the machine has a way of its own for it.
-    private async Task LaySixAsync((bool Tunnelled, string? Via, string? Device) six, CancellationToken ct)
+    private async Task<bool> LaySixAsync((bool Tunnelled, string? Via, string? Device) six, CancellationToken ct)
     {
         if (!six.Tunnelled)
         {
-            return;
+            return true;
         }
 
         if (six.Device is not { } hop)
         {
             _log.Info("apps", "the machine has no way of its own for the sixth family, so it is refused to these applications instead of riding the tunnel");
-            return;
+            return true;
         }
 
         string[][] steps =
@@ -234,11 +233,12 @@ internal sealed class AppBypass : IDisposable
             if (exitCode != 0)
             {
                 _log.Warn("apps", $"the sixth family of the applications the list keeps direct rides the tunnel: ip {string.Join(' ', step)} failed: {output}");
-                return;
+                return false;
             }
         }
 
         _log.Info("apps", $"the sixth family of these applications leaves past the tunnel as well, on {hop}");
+        return true;
     }
 
     // The iproute2 words that lay the default of the sixth family in the table.

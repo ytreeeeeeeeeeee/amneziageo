@@ -17,6 +17,7 @@ internal sealed class LinuxRouteApplier : IRouteApplier
     private readonly string? _gateway;
     private readonly string? _device;
     private readonly List<string> _advertised;
+    private readonly GeoIpRanges? _fullTunnelRanges;
     private readonly string? _endpoint;
     private readonly AgentLog _log;
     private readonly HashSet<string> _live = new(StringComparer.Ordinal);
@@ -36,7 +37,8 @@ internal sealed class LinuxRouteApplier : IRouteApplier
     /// <summary>
     /// ctor
     /// </summary>
-    public LinuxRouteApplier(string interfaceName, string? peerPublicKeyHex, AwgDaemon daemon, string? gateway, string? device, IReadOnlyList<string> advertised, string? endpoint, AgentLog log)
+    public LinuxRouteApplier(string interfaceName, string? peerPublicKeyHex, AwgDaemon daemon, string? gateway,
+        string? device, IReadOnlyList<string> advertised, string? endpoint, AgentLog log, bool split)
     {
         _iface = interfaceName;
         _peerKey = peerPublicKeyHex;
@@ -44,6 +46,7 @@ internal sealed class LinuxRouteApplier : IRouteApplier
         _gateway = gateway;
         _device = device;
         _advertised = [.. advertised];
+        _fullTunnelRanges = split ? null : GeoIpRanges.Build(advertised);
         _endpoint = endpoint;
         _log = log;
     }
@@ -238,6 +241,11 @@ internal sealed class LinuxRouteApplier : IRouteApplier
     /// </summary>
     public bool TryTunnel(IPAddress address)
     {
+        if (!WithinProfile(address))
+        {
+            return false;
+        }
+
         var host = Cidr(address);
         if (!Advertise(host))
         {
@@ -269,6 +277,11 @@ internal sealed class LinuxRouteApplier : IRouteApplier
     /// </summary>
     public IReadOnlyList<IPAddress> AddTunnel(IReadOnlyList<IPAddress> addresses)
     {
+        if (_fullTunnelRanges is not null)
+        {
+            addresses = addresses.Where(WithinProfile).ToArray();
+        }
+
         if (addresses.Count == 0 || _peerKey is null)
         {
             return [];
@@ -317,6 +330,9 @@ internal sealed class LinuxRouteApplier : IRouteApplier
 
         return addresses;
     }
+
+    private bool WithinProfile(IPAddress address) =>
+        _fullTunnelRanges is null || !GeoIpRanges.TryToNumeric(address, out var value) || _fullTunnelRanges.Contains(value);
 
     /// <summary>
     /// Withdraws tunnelled addresses: their routes go first, so the traffic falls back to the physical path before
@@ -370,13 +386,24 @@ internal sealed class LinuxRouteApplier : IRouteApplier
     {
         foreach (var cidr in removed)
         {
-            Ip("route", "del", cidr, "dev", _iface);
+            if (!Ip("route", "del", cidr, "dev", _iface))
+            {
+                var (code, output) = Shell.RunAsync("ip", CancellationToken.None, "route", "show", "exact", cidr,
+                    "dev", _iface).GetAwaiter().GetResult();
+                if (code != 0 || output.Length != 0)
+                {
+                    throw new InvalidOperationException($"Could not withdraw route {cidr}.");
+                }
+            }
         }
 
         var carried = Readvertise(added, removed);
         foreach (var cidr in added)
         {
-            Ip("route", "replace", cidr, "dev", _iface);
+            if (!Ip("route", "replace", cidr, "dev", _iface))
+            {
+                throw new InvalidOperationException($"Could not install route {cidr}.");
+            }
         }
 
         return carried;
@@ -387,28 +414,15 @@ internal sealed class LinuxRouteApplier : IRouteApplier
     {
         lock (_sync)
         {
-            _advertised.RemoveAll(cidr => removed.Contains(cidr, StringComparer.Ordinal));
-            foreach (var cidr in added)
-            {
-                if (!_advertised.Contains(cidr, StringComparer.Ordinal))
-                {
-                    _advertised.Add(cidr);
-                }
-            }
-
+            var fresh = _advertised.Except(removed, StringComparer.Ordinal).Union(added, StringComparer.Ordinal).ToArray();
             if (_peerKey is not null)
             {
-                try
-                {
-                    _daemon.ReplaceAllowedIpsAsync(_peerKey, [.. _advertised, .. _live]).GetAwaiter().GetResult();
-                }
-                catch (Exception ex)
-                {
-                    _log.Error("route", "handing the standing ranges to the engine failed", ex);
-                }
+                _daemon.ReplaceAllowedIpsAsync(_peerKey, [.. fresh, .. _live]).GetAwaiter().GetResult();
             }
 
-            return [.. _advertised];
+            _advertised.Clear();
+            _advertised.AddRange(fresh);
+            return fresh;
         }
     }
 

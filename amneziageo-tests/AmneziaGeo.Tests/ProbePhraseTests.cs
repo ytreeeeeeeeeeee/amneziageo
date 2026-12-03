@@ -23,6 +23,19 @@ public sealed class ProbePhraseTests
         Assert.Contains(rule.ToRow(), report.Render());
     }
 
+    [Theory]
+    [InlineData("Probe_RouteForecast", "Route forecast for the selected profile")]
+    [InlineData("Main_WaitingForRoutingLists", "Waiting for the server’s required routing lists")]
+    public void OfflineRoutingVerdictSurvivesTheProbeJournal(string key, string sentence)
+    {
+        var report = new ProbeReport(0, "work.example", ProbePaths.Auto, string.Empty, [], key, []);
+
+        Assert.EndsWith($"  verdict   {sentence}\n", report.Render());
+        var (read, args) = ProbePhrase.Read(sentence);
+        Assert.Equal(key, read);
+        Assert.Empty(args);
+    }
+
     [Fact]
     public void EveryVerdictReadsBackIntoWhatItWasMadeFrom()
     {

@@ -159,7 +159,8 @@ public static class OfferedLists
         GeoConfigurator geo,
         string config,
         IReadOnlyList<OfferedPreset> offered,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool assignDefault = true)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(geo);
@@ -239,7 +240,7 @@ public static class OfferedLists
             origins.Add(fresh);
             ids.Add(id);
             added++;
-            if (preset.Default && !await InUseAsync(store, ids, ct).ConfigureAwait(false))
+            if (assignDefault && preset.Default && !await InUseAsync(store, ids, ct).ConfigureAwait(false))
             {
                 await store.SetSelectedRoutingListAsync(id, ct).ConfigureAwait(false);
                 inUse = id;

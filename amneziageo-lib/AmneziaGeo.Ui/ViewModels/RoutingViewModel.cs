@@ -801,7 +801,8 @@ internal partial class RoutingViewModel : ViewModelBase
             }
 
             return string.Join(Environment.NewLine, new[] { summary.TrimEnd() }
-                .Concat(_automaticLists.Select(pair => $"{pair.Key}: {CatalogueRow(pair.Value)?.Name}")));
+                .Concat(_automaticLists.Select(pair => Loc.Instance.Get("Main_AutomaticRoutingList", pair.Key,
+                    CatalogueRow(pair.Value)?.Name ?? pair.Value.ToString(CultureInfo.InvariantCulture)))));
         }
     }
 

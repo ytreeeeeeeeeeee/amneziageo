@@ -18,7 +18,7 @@ internal readonly record struct PeerCounters(long HandshakeUnix, long RxBytes, l
 /// <summary>
 /// A refused connect: what it was refused for, and the text that says it.
 /// </summary>
-internal readonly record struct TunnelFailure(ConnectFailureReason Reason, string Detail);
+internal readonly record struct TunnelFailure(ConnectFailureReason Reason, string Detail, bool Routing = false);
 
 /// <summary>
 /// Brings the amneziawg-go interface up and down over UAPI and iproute2, and applies the routing rules the
@@ -58,6 +58,8 @@ internal sealed class TunnelController : IDisposable
     // tunnel to them.
     private IReadOnlyList<string> _networkResolvers = [];
     private bool _resolverApplied;
+    private Task<bool>? _resolverSetup;
+    private bool _blocking;
     // The VPNs of other programs beside this tunnel.
     private OtherVpns? _others;
     private bool _inboundBlocked;
@@ -203,7 +205,7 @@ internal sealed class TunnelController : IDisposable
 
         EndpointAddress = endpointIp;
 
-        var split = routing.Split && routing.HasRules;
+        var split = routing.Split;
         var hasRules = routing.HasRules;
         routing = AroundLocal(routing);
         var vpnDns = VpnDns.Pick(options.Dns, options.Offer?.Dns(), WgConfigEditor.GetDns(resolved), Beside());
@@ -317,7 +319,8 @@ internal sealed class TunnelController : IDisposable
         // connect never leaves a tunnel that carries traffic under no rules.
         try
         {
-            var failure = await ApplyNetworkAsync(config, allowedIps, endpointIp, MtuPlan.ResolveForLink(options.Transport, underlay), ct).ConfigureAwait(false);
+            var failure = await ApplyNetworkAsync(config, allowedIps, endpointIp, MtuPlan.ResolveForLink(options.Transport, underlay),
+                routing.List is not null, ct).ConfigureAwait(false);
             if (failure is not null)
             {
                 await DownAsync(ct).ConfigureAwait(false);
@@ -338,7 +341,7 @@ internal sealed class TunnelController : IDisposable
             RoutingMode = Token(split, hasRules);
             ListName = routing.ListName;
             _split = split;
-            var applier = new LinuxRouteApplier(_iface, PeerKeyHex(config), daemon, hop.Via, hop.Dev, allowedIps, endpointIp, _log);
+            var applier = new LinuxRouteApplier(_iface, PeerKeyHex(config), daemon, hop.Via, hop.Dev, allowedIps, endpointIp, _log, split);
             _standingBasis = new StandingBasis(ownNetworks, resolverRanges, [.. resolverRoutes.Select(server => server.ToString())], applier);
             _inboundRoutes = inboundRoutes;
             _signal = signal;
@@ -355,18 +358,26 @@ internal sealed class TunnelController : IDisposable
             var past = SteeringRules.Bypassed(routing.DirectRoutes, routing.BlockRoutes, endpointIp is null ? pinned : [.. pinned, endpointIp]);
             _apps = await AppTunnel.TryStartAsync(_iface, routing.TunnelApps,
                 [.. routing.DirectRoutes, .. routing.BlockRoutes], marked, [], past, allUdp, endpointIp, _log, ct).ConfigureAwait(false);
+            if (_apps is null && (routing.TunnelApps.Count > 0 || allUdp || marked is { Count: > 0 }))
+            {
+                var required = routing.TunnelApps.Count > 0 ? "application VPN rules" : allUdp ? "all UDP" : "VPN address rules";
+                throw new InvalidOperationException($"Could not install {required}.");
+            }
+
             _appRules = routing.TunnelApps;
             _allUdp = allUdp && _apps is not null;
             applier.Attach(_apps);
             if (_apps is not null && !applier.CarryEverything())
             {
-                _log.Warn("apps", "the peer would not take the whole range, so the applications reach only what the rules "
-                    + "already advertised");
+                throw new InvalidOperationException("The VPN peer could not apply the address range required by the routing lists.");
             }
             // Hands the cache what the previous session used most; loading and writing back happen on its own loop.
             // In a split the far end of a connection this machine took in earns no route: its answers go back the way
             // the connection came.
-            var cache = new RoutingCache(applier, new ProcNet(split), split, Proxied(routing), routing.DirectRoutes, routing.BlockRoutes, options.RouteTtlSeconds, new AgentLogger<RoutingCache>(_log, "route"), pinned, directStanding: !split);
+            var cache = new RoutingCache(applier, new ProcNet(split), split, Proxied(routing), routing.DirectRoutes, routing.BlockRoutes, options.RouteTtlSeconds, new AgentLogger<RoutingCache>(_log, "route"), pinned, directStanding: !split)
+            {
+                DomainRulesFirst = routing.List is not null,
+            };
             cache.Spare(WgConfigEditor.GetAddresses(config).Select(Host).OfType<IPAddress>());
             _cache = cache;
             applier.Follow(cache.Classify);
@@ -376,6 +387,11 @@ internal sealed class TunnelController : IDisposable
             _direct = !split && hop is ({ } gateway, { } device) ? new DirectPath(gateway, device, _log) : null;
             await PassAsync(cache, routing, ct).ConfigureAwait(false);
             _bypass = await BypassAsync(routing, split, hop, ct).ConfigureAwait(false);
+            if (!split && routing.DirectApps.Count > 0 && _bypass is null)
+            {
+                throw new InvalidOperationException("Could not install the application bypass rules.");
+            }
+
             _bypassRules = split ? [] : routing.DirectApps;
             if (_memory is { } memory)
             {
@@ -399,7 +415,7 @@ internal sealed class TunnelController : IDisposable
         {
             _log.Error("tunnel", "routing setup failed; the tunnel is taken down", ex);
             await DownAsync(CancellationToken.None).ConfigureAwait(false);
-            return Refused($"routing setup failed: {ex.Message}");
+            return Refused($"routing setup failed: {ex.Message}") with { Routing = routing.List is not null };
         }
     }
 
@@ -512,7 +528,7 @@ internal sealed class TunnelController : IDisposable
             return false;
         }
 
-        if ((routing.Split && routing.HasRules) != _split)
+        if (routing.Split != _split || (routing.HasDomainRules && (_dns is null || !_resolverApplied)))
         {
             return false;
         }
@@ -546,9 +562,15 @@ internal sealed class TunnelController : IDisposable
         Shed(cache, routing);
 
         // Names take the edit first: the rebuild decides each held address by the name it came with.
-        _dns?.ApplyRules(routing);
+        _dns?.ApplyRules(routing, DomainOverrideTable());
         cache.Rebuild(Proxied(routing), routing.DirectRoutes, routing.BlockRoutes, address => _dns?.VerdictOf(address) ?? RouteVerdict.None);
         PassAsync(cache, routing, CancellationToken.None).GetAwaiter().GetResult();
+        cache.Reinstall();
+        if (!cache.AppliedEntriesReady)
+        {
+            throw new InvalidOperationException("Could not install the new routes for active destinations.");
+        }
+
         Mode = _split ? $"split ({routing.ListName})" : hasRules ? $"full ({routing.ListName})" : "full";
         RoutingMode = Token(_split, hasRules);
         ListName = routing.ListName;
@@ -613,7 +635,7 @@ internal sealed class TunnelController : IDisposable
             basis.Applier.Shore(ranges);
             if (!apps.Reload(ranges, held, past))
             {
-                return;
+                throw new InvalidOperationException("Could not update the VPN address rules.");
             }
         }
         else
@@ -628,12 +650,12 @@ internal sealed class TunnelController : IDisposable
             basis.Applier.Attach(_apps);
             if (_apps is null)
             {
-                return;
+                throw new InvalidOperationException("Could not install the VPN address rules.");
             }
 
             if (!basis.Applier.CarryEverything())
             {
-                _log.Warn("routing", "the peer would not take the whole range, so the ranges of the list reach only what the rules already advertised");
+                throw new InvalidOperationException("The VPN peer could not apply the address range required by the routing lists.");
             }
         }
 
@@ -669,18 +691,33 @@ internal sealed class TunnelController : IDisposable
     private async Task RefuseAsync(RoutingCache cache, TunnelRouting routing, CancellationToken ct)
     {
         var refused = SteeringRules.Refused(routing.BlockRoutes, Kept(cache));
-        var standing = await BlockFirewall.ApplyAsync(refused, _log, ct).ConfigureAwait(false);
+        if ((refused.Count > 0 || _blocking) && !await BlockFirewall.ApplyAsync(refused, _log, ct).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException("Could not install blocked address rules.");
+        }
+
+        _blocking = refused.Count > 0;
         var marked = _apps?.CarriesApplications == true || (!_split && routing.DirectApps.Count > 0);
-        _standingBasis?.Applier.Refuse(standing && marked ? refused : []);
+        _standingBasis?.Applier.Refuse(marked ? refused : []);
     }
 
     // Lays the ranges the list keeps direct past a tunnel that carries everything; a held address they no longer
     // lead there takes a route of its own.
     private async Task PassAsync(RoutingCache cache, TunnelRouting routing, CancellationToken ct)
     {
+        var past = Past(cache, routing);
+        if (!_split && past.Count > 0 && (_direct is null || !await _direct.ApplyAsync(past, ct).ConfigureAwait(false)))
+        {
+            throw new InvalidOperationException("Could not install direct address rules.");
+        }
+
         if (_direct is { } direct)
         {
-            await direct.ApplyAsync(Past(cache, routing), ct).ConfigureAwait(false);
+            if (past.Count == 0)
+            {
+                await direct.ApplyAsync(past, ct).ConfigureAwait(false);
+            }
+
             _standingBasis?.Applier.Uphold(direct.Standing);
         }
     }
@@ -766,17 +803,14 @@ internal sealed class TunnelController : IDisposable
         var standing = StandingRanges.Of(routing.ProxyRoutes, routing.Rules, _split, _inboundRoutes.Count > 0, basis.OwnNetworks, infrastructure);
         cache.Pin([.. basis.Resolvers, .. _inboundRoutes, .. _signalRoutes, .. standing.Return]);
         IReadOnlyList<string> fresh = [.. _inboundRoutes, .. _signalRoutes, .. standing.All];
-        if (_split)
+        var (added, removed) = StandingRanges.Diff(_standingRoutes, fresh);
+        _standingRoutes = fresh;
+        if (_split && (added.Count > 0 || removed.Count > 0))
         {
-            var (added, removed) = StandingRanges.Diff(_standingRoutes, fresh);
-            if (added.Count > 0 || removed.Count > 0)
-            {
-                Advertised = basis.Applier.Restand(added, removed);
-                _log.Info("routing", $"ranges standing on {_iface} squared: {added.Count} added, {removed.Count} removed");
-            }
+            Advertised = basis.Applier.Restand(added, removed);
+            _log.Info("routing", $"ranges standing on {_iface} squared: {added.Count} added, {removed.Count} removed");
         }
 
-        _standingRoutes = fresh;
         _configNetworks = standing.Networks;
         _standing = standing;
     }
@@ -795,6 +829,12 @@ internal sealed class TunnelController : IDisposable
             _sessionCts = null;
             await cts.CancelAsync().ConfigureAwait(false);
             cts.Dispose();
+        }
+
+        if (_resolverSetup is { } setup)
+        {
+            _resolverSetup = null;
+            await setup.ConfigureAwait(false);
         }
 
         _dns?.Dispose();
@@ -828,6 +868,7 @@ internal sealed class TunnelController : IDisposable
         }
 
         await BlockFirewall.RemoveAsync(CancellationToken.None).ConfigureAwait(false);
+        _blocking = false;
         if (_direct is not null)
         {
             _direct = null;
@@ -919,19 +960,31 @@ internal sealed class TunnelController : IDisposable
     private void StartNameRouter(TunnelRouting routing, IReadOnlyList<string> allowedIps, IReadOnlyList<IPAddress> tunnelResolvers, IReadOnlyList<IPAddress> lanResolvers, string dnsTransport, bool network)
     {
         var stripV6 = !allowedIps.Any(range => range.Contains(':', StringComparison.Ordinal));
-        var router = new DnsRouter(routing, stripV6, tunnelResolvers, lanResolvers, _cache!, _log, dnsTransport, network);
+        var router = new DnsRouter(routing, stripV6, tunnelResolvers, lanResolvers, _cache!, _log, dnsTransport, network, DomainOverrideTable());
         if (!router.Start())
         {
             router.Dispose();
+            if (routing.HasDomainRules)
+            {
+                throw new InvalidOperationException("Could not start the DNS router for the domain rules.");
+            }
+
             _log.Warn("dns", "the name router could not bind, so rules by domain name do not apply; only rules by address do");
             return;
         }
 
         _dns = router;
-        _ = Task.Run(() => ApplyResolverWhenUpAsync(_sessionCts!.Token));
+        var session = _sessionCts!.Token;
+        _resolverSetup = ApplyResolverWhenUpAsync(session);
     }
 
-    private async Task ApplyResolverWhenUpAsync(CancellationToken ct)
+    private string? DomainOverrideTable() => _apps is not null ? SteeringRules.Table
+        : _bypass is not null ? SteeringRules.DirectTable : null;
+
+    public Task<bool> DomainRoutingReadyAsync(CancellationToken ct) =>
+        _resolverSetup?.WaitAsync(ct) ?? Task.FromResult(false);
+
+    private async Task<bool> ApplyResolverWhenUpAsync(CancellationToken ct)
     {
         try
         {
@@ -940,14 +993,20 @@ internal sealed class TunnelController : IDisposable
                 if (await HandshakeSeenAsync(ct).ConfigureAwait(false))
                 {
                     _resolverApplied = await ResolvConf.ApplyAsync(DnsRouter.Listen, _iface, _log).ConfigureAwait(false);
+                    if (!_resolverApplied)
+                    {
+                        _log.Warn("dns", "the system resolver could not be configured");
+                        return false;
+                    }
+
                     _log.Info("dns", $"lookups now go to {DnsRouter.Listen}");
                     // Another VPN that points the resolver elsewhere later is followed, not fought.
-                    if (_resolverApplied && _others is { } others && _dns is { } router)
+                    if (_others is { } others && _dns is { } router)
                     {
                         _ = Task.Run(() => others.WatchResolverAsync(router, ct));
                     }
 
-                    return;
+                    return true;
                 }
 
                 await Task.Delay(500, ct).ConfigureAwait(false);
@@ -958,6 +1017,12 @@ internal sealed class TunnelController : IDisposable
         catch (OperationCanceledException)
         {
         }
+        catch (Exception ex)
+        {
+            _log.Error("dns", "setting the system resolver failed", ex);
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1275,7 +1340,8 @@ internal sealed class TunnelController : IDisposable
     }
 
     // Addresses, MTU, and the routes for the ranges the tunnel starts with.
-    private async Task<string?> ApplyNetworkAsync(string config, IReadOnlyList<string> allowedIps, string? endpointIp, int mtu, CancellationToken ct)
+    private async Task<string?> ApplyNetworkAsync(string config, IReadOnlyList<string> allowedIps, string? endpointIp, int mtu,
+        bool strictRouting, CancellationToken ct)
     {
         foreach (var address in WgConfigEditor.GetAddresses(config))
         {
@@ -1309,6 +1375,11 @@ internal sealed class TunnelController : IDisposable
                 }
                 else
                 {
+                    if (strictRouting)
+                    {
+                        throw new InvalidOperationException($"Could not install route {route}: {added.Output}");
+                    }
+
                     _log.Warn("tunnel", $"ip route add {route} failed: {added.Output}");
                 }
             }

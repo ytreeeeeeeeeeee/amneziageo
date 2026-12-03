@@ -458,7 +458,7 @@ internal partial class LogsViewModel : ViewModelBase
     /// <summary>
     /// Whether the picked path asks for a tunnel that is not up: the pick stands, the run behind it does not.
     /// </summary>
-    public bool PathNeedsTunnel => !TunnelUp && !IsProbeBypass;
+    public bool PathNeedsTunnel => !TunnelUp && !IsProbeBypass && !(OperatingSystem.IsLinux() && ProbePath == ProbePaths.Auto);
 
     /// <summary>
     /// Whether the destination and the run behind it are open to the finger.
