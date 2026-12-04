@@ -1,6 +1,7 @@
 using System.Net;
 using AmneziaGeo.Decl;
 using AmneziaGeo.Routing;
+using AmneziaGeo.Windows.App;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -1144,6 +1145,34 @@ public sealed class RoutingCacheTests
 
         Assert.Equal(new[] { "10.80.1.1", "10.80.1.2" }, applier.Tunneled);
         Assert.Equal(1, cache.Size);
+    }
+
+    [Fact]
+    public async Task SplitLanDns_DoesNotTakeAnAppRouteAfterReconnectOrNetworkChange()
+    {
+        const string oldDns = "192.168.10.1";
+        const string newDns = "192.168.20.1";
+        const string vpnDns = "192.168.10.2";
+        var servers = TunnelRunner.LanDnsHosts([oldDns, vpnDns, "1.1.1.1"], [vpnDns], ["192.168.10.0/24"]);
+        Assert.Equal(IPAddress.Parse(oldDns), Assert.Single(servers));
+        var remembered = new RememberedRoute(oldDns, nameof(RouteVerdict.None), false, true, DateTimeOffset.UtcNow);
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, split: true, pinned: [.. servers.Select(address => address.ToString())], hot: 2);
+
+        Assert.Equal(0, cache.Restore([remembered]));
+        cache.Note(Numeric(oldDns), app: true);
+        Assert.Empty(applier.Tunneled);
+
+        Assert.Equal(1, cache.Restore([remembered with { Address = newDns }]));
+        await cache.WarmAsync(TestContext.Current.CancellationToken);
+        Assert.Equal([newDns], applier.Tunneled);
+
+        servers = TunnelRunner.LanDnsHosts([newDns], [], ["192.168.20.0/24"]);
+        cache.Pin([.. servers.Select(address => address.ToString())]);
+        cache.Note(Numeric(newDns), app: true);
+        Assert.Equal(0, cache.Size);
+        Assert.Equal([newDns], applier.Tunneled);
+        Assert.Equal([newDns], applier.Untunneled);
     }
 
     [Fact]

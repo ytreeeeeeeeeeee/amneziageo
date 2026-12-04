@@ -32,6 +32,7 @@ internal sealed class DomainTracker(
 {
     private readonly object _lock = new();
     private readonly Dictionary<string, HashSet<string>> _current = [];
+    private IReadOnlyList<IPAddress> _lanDns = [];
     // App-discovered remote IPs, unioned into allowed-ips so the watcher and DNS path share one authority. Each
     // carries its last contact and ages on the same idle window as a name: an address nobody talks to is reclaimed
     // whatever put it here.
@@ -1079,14 +1080,49 @@ internal sealed class DomainTracker(
         return false;
     }
 
-    // /32 for IPv4, /128 for IPv6; single source of truth for the prefix.
-    // A destination the cache classified as Direct or Block must not be pulled into the tunnel: the cache owns that
-    // decision, and two host routes on different interfaces would be settled by metric instead of by the rules.
+    // Drop any dynamic host route whose address has become a DNS server of the connected network.
+    internal void KeepLanDns(IReadOnlyList<IPAddress> servers)
+    {
+        var released = new List<IPAddress>();
+        lock (_lock)
+        {
+            _lanDns = servers;
+            foreach (var address in servers)
+            {
+                var ip = address.ToString();
+                var held = _appIps.Remove(ip);
+                _udpIps.Remove(ip);
+                foreach (var addresses in _current.Values)
+                {
+                    held |= addresses.Remove(ip);
+                }
+
+                if (held)
+                {
+                    released.Add(address);
+                }
+            }
+
+            if (released.Count > 0 && EnsureIndex() is { } index)
+            {
+                routes.RemoveTunnelRoutes(released, index);
+            }
+        }
+
+        if (released.Count > 0)
+        {
+            var cidrs = released.Select(Cidr).ToList();
+            uapi.QueueRemoveAllowedIps(tunnelName, peerPublicKey, cidrs);
+            Forget(cidrs);
+        }
+    }
+
+    // Direct and Block decisions belong to the cache; a tunnel host route would compete with its route.
     private bool KeptOffTunnel(IPAddress address)
     {
         // A name answering with a stub or an application talking to the machine itself or to a group would
         // otherwise leave a route and a range of the engine nothing ever goes through.
-        if (SpecialAddresses.Holds(address))
+        if (SpecialAddresses.Holds(address) || _lanDns.Contains(address))
         {
             logger.LogDebug("{Address}: kept out of the tunnel, no packet goes to it through a tunnel", address);
             return true;

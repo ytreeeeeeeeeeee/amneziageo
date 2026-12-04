@@ -679,8 +679,12 @@ internal sealed class TunnelRunner(
 
         pinnedRoutes.AddRange(bypassed);
 
+        var tunnelDns = vpnDns.Network ? routedResolvers : [.. tunnelResolver, .. routedResolvers];
+        var lanDns = geoSplit ? LanDnsHosts(lanResolvers, tunnelDns, routes.LocalSubnets()) : [];
         _standingBasis = new StandingBasis(geoSplit, ownNetworks, new HashSet<string>(resolverRoutes, StringComparer.Ordinal), [.. pinnedRoutes], inboundRoutes, inboundAddresses);
         _standing = standing;
+        _lanDns = lanDns;
+        pinnedRoutes.AddRange(lanDns.Select(address => address.ToString()));
         pinnedRoutes.AddRange(inboundReturn);
         var routing = new RoutingCache(applier, liveDestinations, geoSplit, proxyRanges, listDirect, blockRoutes, appSettings.RouteTtlSeconds, loggerFactory.CreateLogger<RoutingCache>(), pinnedRoutes, duties.CarriesDefault)
         {
@@ -725,6 +729,7 @@ internal sealed class TunnelRunner(
                 var trackerStatic = geoSplit ? startupRoutes : geoRoutes;
                 var trackerList = geoSplit ? standing.All.ToList() : listRoutes;
                 tracker = new DomainTracker(store, routes, uapi, loggerFactory.CreateLogger<DomainTracker>(), name, peer, trackerStatic, trackerList, appSettings.RouteTtlSeconds, stripV6, routing, synReset);
+                tracker.KeepLanDns(lanDns);
                 session.SetTracker(tracker);
                 routing.SetAdoptionCheck(tracker.Holds);
             }
@@ -883,7 +888,8 @@ internal sealed class TunnelRunner(
                 proxy.UpdateSuffixPools(SuffixPools(dns.CaptureSuffixResolvers()));
             }
 
-            _ = Task.Run(() => FollowLanAsync(name, proxy, LocalsWith, geoSplit && preferredDns.Count == 0, otherVpns is not null, sessionCts.Token));
+            _ = Task.Run(() => FollowLanAsync(name, proxy, LocalsWith, geoSplit && preferredDns.Count == 0, otherVpns is not null,
+                geoSplit ? servers => UpdateLanDns(routing, tracker, LanDnsHosts(servers, tunnelDns, routes.LocalSubnets())) : null, sessionCts.Token));
         }
 
         // Keeps the other VPNs squared with the tunnel as they come and go; a destination one of them leads now is
@@ -1350,6 +1356,12 @@ internal sealed class TunnelRunner(
 
         return hosts;
     }
+
+    // On-link DNS already has a physical route. Keep its host address out of the dynamic tunnel routes.
+    internal static IReadOnlyList<IPAddress> LanDnsHosts(IReadOnlyList<string> servers, IReadOnlyCollection<string> tunnelDns, IReadOnlyList<string> localSubnets) =>
+        [.. Addresses(servers).Where(address => address.AddressFamily == AddressFamily.InterNetwork
+            && !IPAddress.IsLoopback(address) && !tunnelDns.Contains(address.ToString())
+            && RouteManager.IsWithinSubnets(address, localSubnets)).Distinct()];
 
     // The addresses among the given servers.
     private static IEnumerable<IPAddress> Addresses(IEnumerable<string> servers)
@@ -1907,7 +1919,7 @@ internal sealed class TunnelRunner(
     private static readonly TimeSpan[] LanRereadDelays = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(15)];
 
     // Hands the proxy the own network's resolvers and suffixes after every change of the adapters.
-    private async Task FollowLanAsync(string name, DnsProxy proxy, Func<IReadOnlyList<string>, IReadOnlyList<string>> locals, bool localFollows, bool bySuffix, CancellationToken ct)
+    private async Task FollowLanAsync(string name, DnsProxy proxy, Func<IReadOnlyList<string>, IReadOnlyList<string>> locals, bool localFollows, bool bySuffix, Action<IReadOnlyList<string>>? keepDns, CancellationToken ct)
     {
         var changed = new SemaphoreSlim(0, 1);
         void OnChanged(object? sender, EventArgs e)
@@ -1937,7 +1949,7 @@ internal sealed class TunnelRunner(
                         continue;
                     }
 
-                    ReadLan(name, proxy, locals, localFollows, bySuffix);
+                    ReadLan(name, proxy, locals, localFollows, bySuffix, keepDns);
                     step++;
                 }
             }
@@ -1952,13 +1964,14 @@ internal sealed class TunnelRunner(
     }
 
     // Reads the own network's resolvers and suffixes and hands them to the proxy when they moved.
-    private void ReadLan(string name, DnsProxy proxy, Func<IReadOnlyList<string>, IReadOnlyList<string>> locals, bool localFollows, bool bySuffix)
+    private void ReadLan(string name, DnsProxy proxy, Func<IReadOnlyList<string>, IReadOnlyList<string>> locals, bool localFollows, bool bySuffix, Action<IReadOnlyList<string>>? keepDns)
     {
         try
         {
             var resolvers = dns.CaptureUpstream();
             var suffixes = dns.CaptureLocalDnsSuffixes();
             var (first, pool) = LanResolvers(resolvers);
+            keepDns?.Invoke(resolvers);
             var pooled = bySuffix && proxy.UpdateSuffixPools(SuffixPools(dns.CaptureSuffixResolvers()));
             if (!proxy.UpdateLan(first, pool, localFollows, locals(suffixes)) && !pooled)
             {
@@ -2021,6 +2034,8 @@ internal sealed class TunnelRunner(
     // The bring-up facts the standing ranges of an edited list are worked out from.
     private StandingBasis? _standingBasis;
     private StandingRanges _standing = StandingRanges.None;
+    private readonly Lock _infrastructureGate = new();
+    private IReadOnlyList<IPAddress> _lanDns = [];
     private ProcessImages? _processImages;
 
     private const int FirewallArmAttempts = 4;
@@ -2315,6 +2330,21 @@ internal sealed class TunnelRunner(
     // infrastructure, what the cache holds outside it and the inbound access.
     private sealed record StandingBasis(bool Split, IReadOnlyList<string> OwnNetworks, IReadOnlySet<string> Infrastructure, IReadOnlyList<string> Pinned, IReadOnlyList<string> InboundRoutes, IReadOnlyList<string> InboundAddresses);
 
+    private void UpdateLanDns(RoutingCache routing, DomainTracker? tracker, IReadOnlyList<IPAddress> servers)
+    {
+        lock (_infrastructureGate)
+        {
+            if (!ReferenceEquals(session.Cache, routing) || _standingBasis is not { } basis || _lanDns.SequenceEqual(servers))
+            {
+                return;
+            }
+
+            _lanDns = servers;
+            tracker?.KeepLanDns(servers);
+            routing.Pin([.. basis.Pinned, .. servers.Select(address => address.ToString()), .. _standing.Return]);
+        }
+    }
+
     // Works out the ranges the edited list keeps standing and hands the answers to inbound access to the cache and the firewall.
     private StandingRanges? Restand(RoutingCache routing, string tunnelName, RoutingList? list, IReadOnlyList<string> carried)
     {
@@ -2324,13 +2354,19 @@ internal sealed class TunnelRunner(
         }
 
         var standing = StandingRanges.Of(carried, list?.Rules ?? [], basis.Split, basis.InboundRoutes.Count > 0, basis.OwnNetworks, basis.Infrastructure);
-        routing.Pin([.. basis.Pinned, .. standing.Return]);
-        if (basis.InboundRoutes.Count > 0 && !new HashSet<string>(_standing.Return, StringComparer.Ordinal).SetEquals(standing.Return))
+        IReadOnlyList<string> previous;
+        lock (_infrastructureGate)
+        {
+            previous = _standing.Return;
+            _standing = standing;
+            routing.Pin([.. basis.Pinned, .. _lanDns.Select(address => address.ToString()), .. standing.Return]);
+        }
+
+        if (basis.InboundRoutes.Count > 0 && !new HashSet<string>(previous, StringComparer.Ordinal).SetEquals(standing.Return))
         {
             InboundFirewall.Allow(tunnelName, basis.InboundAddresses, [.. basis.InboundRoutes.Concat(standing.Return).Distinct(StringComparer.OrdinalIgnoreCase)], logger);
         }
 
-        _standing = standing;
         return standing;
     }
 
