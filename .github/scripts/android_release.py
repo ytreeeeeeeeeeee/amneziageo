@@ -10,7 +10,6 @@ import zipfile
 
 
 ABIS = {"arm64": "arm64-v8a", "arm": "armeabi-v7a"}
-CERTIFICATE = "8f75b2d8ab2698b3f0d36543f5cd1625b109a92452a247c6901cdae75f83f276"
 
 
 class Refusal(ValueError):
@@ -38,7 +37,7 @@ def inspect_apk(path, arch):
             raise Refusal(f"{path.name}: expected only {ABIS[arch]}, found {sorted(found)}")
 
 
-def inspect_signer(output, expected=CERTIFICATE):
+def inspect_signer(output, expected):
     digests = re.findall(r"^(?:Signer #\d+|V3\.0 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$", output, re.MULTILINE)
     if [digest.lower() for digest in digests] != [expected]:
         observed = "; ".join(line.strip() for line in output.splitlines()
@@ -66,27 +65,27 @@ def build_tools(directory=None):
     return max(versions, key=lambda path: tuple(map(int, path.name.split("."))))
 
 
-def verify(path, arch, version, directory=None):
+def verify(path, arch, version, expected, directory=None):
     inspect_apk(path, arch)
     tools = build_tools(directory)
     signer = tools / ("apksigner.bat" if os.name == "nt" else "apksigner")
     aapt = tools / ("aapt2.exe" if os.name == "nt" else "aapt2")
     signed = subprocess.run([str(signer), "verify", "--verbose", "--print-certs", str(path)], capture_output=True, text=True, check=True)
-    inspect_signer(signed.stdout)
+    inspect_signer(signed.stdout, expected)
     manifest = subprocess.run([str(aapt), "dump", "badging", str(path)], capture_output=True, text=True, check=True)
     inspect_manifest(manifest.stdout, version)
 
 
-def installers(directory, version, verifier=verify, tools=None):
+def installers(directory, version, expected, verifier=verify, tools=None):
     version_code(version)
-    expected = {package_name(version, arch) for arch in ABIS}
+    expected_names = {package_name(version, arch) for arch in ABIS}
     found = {path.name for path in directory.glob("*.apk")}
-    if found != expected:
-        raise Refusal(f"public Android APK set differs: expected {sorted(expected)}, found {sorted(found)}")
+    if found != expected_names:
+        raise Refusal(f"public Android APK set differs: expected {sorted(expected_names)}, found {sorted(found)}")
     entries = []
     for arch in ABIS:
         path = directory / package_name(version, arch)
-        verifier(path, arch, version, tools)
+        verifier(path, arch, version, expected, tools)
         with path.open("rb") as source:
             digest = hashlib.sha256()
             for block in iter(lambda: source.read(1024 * 1024), b""):
@@ -105,11 +104,14 @@ def main():
     parser.add_argument("--build-tools")
     args = parser.parse_args()
     try:
+        expected = os.environ.get("ANDROID_SIGNING_CERT_SHA256", "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise Refusal("Set ANDROID_SIGNING_CERT_SHA256 to the 64-digit hexadecimal APK signing certificate fingerprint")
         if args.command == "installers":
-            for entry in installers(args.directory, args.version, tools=args.build_tools):
+            for entry in installers(args.directory, args.version, expected, tools=args.build_tools):
                 print(json.dumps(entry))
         else:
-            verify(args.file, args.arch, args.version, args.build_tools)
+            verify(args.file, args.arch, args.version, expected, args.build_tools)
     except (Refusal, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print(str(error), file=sys.stderr)
         return 1

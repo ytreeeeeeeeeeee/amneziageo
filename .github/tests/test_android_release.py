@@ -1,8 +1,12 @@
+from contextlib import redirect_stderr
 import hashlib
 import importlib.util
+import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -14,6 +18,7 @@ spec.loader.exec_module(release)
 
 class AndroidReleaseTests(unittest.TestCase):
     version = "1.11.3.7801"
+    certificate = "0123456789abcdef" * 4
 
     def apk(self, directory, arch, abis=None):
         path = directory / release.package_name(self.version, arch)
@@ -29,9 +34,11 @@ class AndroidReleaseTests(unittest.TestCase):
             directory = Path(home)
             paths = [self.apk(directory, arch) for arch in release.ABIS]
             checked = []
-            entries = release.installers(directory, self.version, lambda path, arch, version, tools: checked.append((path, arch, version)))
+            entries = release.installers(
+                directory, self.version, self.certificate,
+                lambda path, arch, version, expected, tools: checked.append((path, expected)))
             self.assertEqual(["arm64", "arm"], [entry["arch"] for entry in entries])
-            self.assertEqual(paths, [one[0] for one in checked])
+            self.assertEqual([(path, self.certificate) for path in paths], checked)
             for entry, path in zip(entries, paths):
                 self.assertEqual("android", entry["platform"])
                 self.assertEqual("apk", entry["variant"])
@@ -47,7 +54,7 @@ class AndroidReleaseTests(unittest.TestCase):
                     self.apk(directory, "arm")
                     (directory / extra).write_bytes(b"unexpected")
                 with self.assertRaises(release.Refusal):
-                    release.installers(directory, self.version, lambda *args: None)
+                    release.installers(directory, self.version, self.certificate, lambda *args: None)
 
     def test_mislabeled_universal_and_other_native_architectures_are_rejected(self):
         for abis in [["arm64-v8a", "armeabi-v7a"], ["x86_64"], ["armeabi-v7a"]]:
@@ -60,22 +67,40 @@ class AndroidReleaseTests(unittest.TestCase):
             for arch in release.ABIS:
                 release.inspect_apk(self.apk(Path(home), arch), arch)
 
-    def test_only_the_existing_release_signer_is_accepted(self):
-        good = f"Verified using v2 scheme (APK Signature Scheme v2): true\nSigner #1 certificate SHA-256 digest: {release.CERTIFICATE}\n"
-        release.inspect_signer(good)
-        for output in ["", good.replace(release.CERTIFICATE, "a" * 64), good.replace("true", "false"), good + f"Signer #2 certificate SHA-256 digest: {release.CERTIFICATE}\n"]:
+    def test_only_the_configured_release_signer_is_accepted(self):
+        good = f"Verified using v2 scheme (APK Signature Scheme v2): true\nSigner #1 certificate SHA-256 digest: {self.certificate}\n"
+        release.inspect_signer(good, self.certificate)
+        for output in ["", good.replace(self.certificate, "a" * 64), good.replace("true", "false"), good + f"Signer #2 certificate SHA-256 digest: {self.certificate}\n"]:
             with self.subTest(output=output), self.assertRaises(release.Refusal):
-                release.inspect_signer(output)
+                release.inspect_signer(output, self.certificate)
 
     def test_build_tools_37_format_preserves_pin_v2_and_single_signer(self):
-        good = f"Verified using v2 scheme (APK Signature Scheme v2): true\nV3.0 Signer: certificate SHA-256 digest: {release.CERTIFICATE}\n"
-        release.inspect_signer(good)
-        outputs = [good.replace(release.CERTIFICATE, "a" * 64), good.replace("true", "false"),
-            good + good, good + f"Signer #2 certificate SHA-256 digest: {release.CERTIFICATE}\n",
+        good = f"Verified using v2 scheme (APK Signature Scheme v2): true\nV3.0 Signer: certificate SHA-256 digest: {self.certificate}\n"
+        release.inspect_signer(good, self.certificate)
+        outputs = [good.replace(self.certificate, "a" * 64), good.replace("true", "false"),
+            good + good, good + f"Signer #2 certificate SHA-256 digest: {self.certificate}\n",
             good.replace("V3.0 Signer:", "Source Stamp Signer"), good.replace("V3.0 Signer:", "Unknown Signer:")]
         for output in outputs:
             with self.subTest(output=output), self.assertRaises(release.Refusal):
-                release.inspect_signer(output)
+                release.inspect_signer(output, self.certificate)
+
+    def test_release_commands_require_a_valid_certificate_variable(self):
+        variable = "ANDROID_SIGNING_CERT_SHA256"
+        commands = [
+            ["verify", "--file", "missing.apk", "--arch", "arm64"],
+            ["installers", "--directory", "missing"],
+        ]
+        for command in commands:
+            for value in [None, "", "g" * 64, "a" * 63]:
+                with self.subTest(command=command[0], value=value), patch.dict(os.environ):
+                    if value is None:
+                        os.environ.pop(variable, None)
+                    else:
+                        os.environ[variable] = value
+                    argv = ["android_release.py", *command, "--version", self.version]
+                    with patch("sys.argv", argv), redirect_stderr(io.StringIO()) as stderr:
+                        self.assertEqual(1, release.main())
+                    self.assertIn(variable, stderr.getvalue())
 
     def test_package_identity_version_and_both_launchers_are_required(self):
         good = f"package: name='org.amneziageo.android' versionCode='{release.version_code(self.version)}' versionName='{self.version}'\nlaunchable-activity: name='main'\nleanback-launchable-activity: name='main'\n"

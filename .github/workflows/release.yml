@@ -315,6 +315,8 @@ jobs:
 
       - name: Verify the public Android package
         shell: bash
+        env:
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           python3 .github/scripts/android_release.py verify --version "$RELEASE_VERSION" \
             --arch '${{ matrix.abi == 'android-arm64' && 'arm64' || 'arm' }}' \
@@ -407,6 +409,8 @@ jobs:
 
       - name: Assemble release assets and update manifest
         shell: bash
+        env:
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
           shopt -s nullglob
