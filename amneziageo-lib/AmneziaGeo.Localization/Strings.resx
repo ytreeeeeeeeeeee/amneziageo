@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <root>
   <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
     <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
@@ -68,7 +68,7 @@
     <value>Network repair</value>
   </data>
   <data name="General_NetworkRepairHint" xml:space="preserve">
-    <value>If the internet is gone, restores the network adapters' original DNS servers. Configurations and routes stay as they are.</value>
+    <value>Resets the DNS and learned route caches and reconnects active VPNs. If the agent is unavailable, restores the network adapters' original DNS servers.</value>
   </data>
   <data name="General_NetworkRepairButton" xml:space="preserve">
     <value>Repair</value>
@@ -78,6 +78,9 @@
   </data>
   <data name="General_NetworkRepairFailed" xml:space="preserve">
     <value>Could not start the repair.</value>
+  </data>
+  <data name="General_RoutingRepairRequested" xml:space="preserve">
+    <value>Network repair requested. Active VPNs will reconnect.</value>
   </data>
   <data name="General_ShowNotifications" xml:space="preserve">
     <value>Show notifications</value>
@@ -612,9 +615,6 @@
   </data>
   <data name="RoutingEditor_RoutesTrimmed" xml:space="preserve">
     <value>The list doesn't fit: only {0} of {1} Direct ranges go direct, the rest go through the tunnel.</value>
-  </data>
-  <data name="RoutingEditor_PreviousRulePage" xml:space="preserve">
-    <value>Previous</value>
   </data>
   <data name="RoutingEditor_RelayNotice" xml:space="preserve">
     <value>Entries in the list: {0} (ranges: {1}, names: {2}, a name counts as 8), threshold {3}: {4} of them are decided on the fly - rules over half the threshold and what did not fit. Every app sees the VPN; add an app the VPN gets in the way of to Direct.</value>
@@ -1400,7 +1400,7 @@
     <value>UDP on the loopback (lo) is blocked on this computer, and WebSocket hands the tunnel to the engine through it. Allow UDP on lo.</value>
   </data>
   <data name="MainVm_NoticeConnectFailed_TransportRejected" xml:space="preserve">
-    <value>The transport refused the connection: check the server TLS certificate ({0}).</value>
+    <value>Could not connect through the proxy: {0}</value>
   </data>
   <data name="MainVm_NoticeConnectFailed_Timeout" xml:space="preserve">
     <value>The connection timed out.</value>
@@ -1413,9 +1413,6 @@
   </data>
   <data name="MainVm_NoticeConnectFailed_PermissionDenied" xml:space="preserve">
     <value>Could not connect: the VPN permission was refused.</value>
-  </data>
-  <data name="Android_TileSetupRequired" xml:space="preserve">
-    <value>Open AmneziaGeo to set up the VPN and connect once.</value>
   </data>
   <data name="MainVm_NoticeConnectFailed_TooManyRoutes" xml:space="preserve">
     <value>The routing list is too large for this device ({0}).</value>
@@ -1480,12 +1477,6 @@
   <data name="QrScanner_CameraPermissionDenied" xml:space="preserve">
     <value>Camera access denied</value>
   </data>
-  <data name="RoutingEditor_AddExactApplication" xml:space="preserve">
-    <value>Add this application</value>
-  </data>
-  <data name="RoutingEditor_AddWholeFolder" xml:space="preserve">
-    <value>Add the entire folder</value>
-  </data>
   <data name="RoutingEditor_AppKindApplication" xml:space="preserve">
     <value>{0} · application</value>
   </data>
@@ -1507,9 +1498,6 @@
   <data name="RoutingEditor_ImportedNameTaken" xml:space="preserve">
     <value>A routing list named «{0}» already exists, so this one is saved as «{1}».</value>
   </data>
-  <data name="RoutingEditor_NextRulePage" xml:space="preserve">
-    <value>Next</value>
-  </data>
   <data name="RoutingEditor_NotARoutingList" xml:space="preserve">
     <value>This does not look like a routing list.</value>
   </data>
@@ -1524,9 +1512,6 @@
   </data>
   <data name="RoutingEditor_RuleEntriesShown" xml:space="preserve">
     <value>First {0} of {1} entries</value>
-  </data>
-  <data name="RoutingEditor_RulePageRange" xml:space="preserve">
-    <value>{0}–{1} of {2}</value>
   </data>
   <data name="RoutingEditor_RuleNoEntries" xml:space="preserve">
     <value>No entries: the category is absent from the downloaded databases</value>
@@ -1610,7 +1595,7 @@
     <value>Preempted</value>
   </data>
   <data name="Transport_InvalidMtu" xml:space="preserve">
-    <value>MTU must be 1280 to 1500; leave it empty for 1280.</value>
+    <value>Enter an MTU between {0} and {1}.</value>
   </data>
   <data name="Transport_InvalidHost" xml:space="preserve">
     <value>Enter a valid WebSocket address (host, host:port or a wss address).</value>
@@ -2134,12 +2119,6 @@ Download the ARM64 installer: the x64 version installs, but its tunnel won't wor
   <data name="Main_MethodImportHint" xml:space="preserve">
     <value>A ready list from a file, the clipboard or a QR code</value>
   </data>
-  <data name="Preset_AdsTitle" xml:space="preserve">
-    <value>Block ads</value>
-  </data>
-  <data name="Preset_AdsHint" xml:space="preserve">
-    <value>Adds to any preset</value>
-  </data>
   <data name="Preset_ClosedName" xml:space="preserve">
     <value>Unavailable sites</value>
   </data>
@@ -2574,7 +2553,7 @@ an address is downloaded; Ctrl+Shift+V pastes from the terminal</value>
     <value>hours</value>
   </data>
   <data name="Main_CardReorder" xml:space="preserve">
-    <value>Reorder</value>
+    <value>Move</value>
   </data>
   <data name="Main_RolePrimary" xml:space="preserve">
     <value>Primary</value>
@@ -3052,6 +3031,219 @@ an address is downloaded; Ctrl+Shift+V pastes from the terminal</value>
   </data>
   <data name="Notice_StoppedChannel" xml:space="preserve">
     <value>Tunnel stopped</value>
+  </data>
+  <data name="Proxies_Failover" xml:space="preserve"><value>Fallback proxies</value></data>
+  <data name="Proxies_FailoverAuto" xml:space="preserve"><value>Automatic selection</value></data>
+  <data name="Proxies_FailoverEnableAll" xml:space="preserve"><value>Enable all proxies</value></data>
+  <data name="Proxies_FailoverUp" xml:space="preserve"><value>Move proxy up</value></data>
+  <data name="Proxies_FailoverDown" xml:space="preserve"><value>Move proxy down</value></data>
+  <data name="Proxies_FailoverRemove" xml:space="preserve"><value>Remove proxy</value></data>
+  <data name="Proxies_FailoverAdd" xml:space="preserve"><value>Add</value></data>
+  <data name="Proxies_FailoverSave" xml:space="preserve"><value>Apply</value></data>
+  <data name="Proxies_Title" xml:space="preserve"><value>Proxies</value></data>
+  <data name="Proxies_RailSubtitle" xml:space="preserve"><value>VPN transport</value></data>
+  <data name="Proxies_Local" xml:space="preserve"><value>Local</value></data>
+  <data name="Proxies_None" xml:space="preserve"><value>Not used</value></data>
+  <data name="Proxies_Available" xml:space="preserve"><value>Available</value></data>
+  <data name="Proxies_Unavailable" xml:space="preserve"><value>Unavailable</value></data>
+  <data name="Proxies_Unknown" xml:space="preserve"><value>Not checked</value></data>
+  <data name="Proxies_Missing" xml:space="preserve"><value>Proxy is missing</value></data>
+  <data name="Proxies_Empty" xml:space="preserve"><value>No proxies</value></data>
+  <data name="Proxies_New" xml:space="preserve"><value>New proxy</value></data>
+  <data name="Proxies_Name" xml:space="preserve"><value>Name</value></data>
+  <data name="Proxies_Transport" xml:space="preserve"><value>Transport</value></data>
+  <data name="Proxies_Host" xml:space="preserve"><value>Host</value></data>
+  <data name="Proxies_Path" xml:space="preserve"><value>Path</value></data>
+  <data name="Proxies_Pin" xml:space="preserve"><value>TLS certificate SHA-256</value></data>
+  <data name="Proxies_PinDescription" xml:space="preserve"><value>With a fingerprint, only that certificate is accepted. An empty field uses system trust.</value></data>
+  <data name="Proxies_BearerCredential" xml:space="preserve"><value>Access token</value></data>
+  <data name="Proxies_VlessCredential" xml:space="preserve"><value>VLESS UUID</value></data>
+  <data name="Proxies_BasicCredential" xml:space="preserve"><value>Authorization</value></data>
+  <data name="Proxies_Check" xml:space="preserve"><value>Check availability</value></data>
+  <data name="Proxies_Delete" xml:space="preserve"><value>Delete proxy</value></data>
+  <data name="Proxies_Invalid" xml:space="preserve"><value>Check the proxy settings.</value></data>
+  <data name="Proxies_InvalidName" xml:space="preserve"><value>Enter a name of 1–64 characters.</value></data>
+  <data name="Proxies_InvalidHost" xml:space="preserve"><value>Enter a host name or IP address.</value></data>
+  <data name="Proxies_InvalidPath" xml:space="preserve"><value>Enter a path of 1–64 letters, digits, hyphens or underscores.</value></data>
+  <data name="Proxies_InvalidSni" xml:space="preserve"><value>Enter a valid SNI host name.</value></data>
+  <data name="Proxies_InvalidPin" xml:space="preserve"><value>Enter the 64 hexadecimal digits of the certificate SHA-256.</value></data>
+  <data name="Proxies_InvalidCredential" xml:space="preserve"><value>Check the access credential</value></data>
+  <data name="Proxies_NotLocal" xml:space="preserve"><value>Only local proxies can be edited.</value></data>
+  <data name="Proxies_LegacyTarget" xml:space="preserve"><value>This proxy belongs to another VPN destination.</value></data>
+  <data name="Proxies_Busy" xml:space="preserve"><value>The proxy catalog is busy. Try saving again.</value></data>
+  <data name="Proxies_Unsupported" xml:space="preserve"><value>Availability checks are not supported by this proxy.</value></data>
+  <data name="Proxies_IdentityFault" xml:space="preserve"><value>The proxy source identity could not be verified.</value></data>
+  <data name="Proxies_AuthFault" xml:space="preserve"><value>The proxy rejected authorization.</value></data>
+  <data name="Proxies_ConfigMissing" xml:space="preserve"><value>The VPN configuration is missing.</value></data>
+  <data name="Proxies_EndpointFault" xml:space="preserve"><value>The VPN destination is invalid.</value></data>
+  <data name="Proxies_NoAddress" xml:space="preserve"><value>The proxy host could not be resolved.</value></data>
+  <data name="Proxies_NoAnswer" xml:space="preserve"><value>The proxy did not respond.</value></data>
+  <data name="Proxies_TlsFault" xml:space="preserve"><value>The TLS certificate could not be verified.</value></data>
+  <data name="Proxies_BadAnswer" xml:space="preserve"><value>The proxy returned an unexpected response.</value></data>
+  <data name="Proxies_RequestFailed" xml:space="preserve"><value>The proxy request failed. Try again.</value></data>
+  <data name="Proxies_InvalidCatalog" xml:space="preserve"><value>The proxy catalog could not be read.</value></data>
+  <data name="Proxies_XhttpUnavailable" xml:space="preserve"><value>HTTP transport unavailable</value></data>
+  <data name="Proxies_XhttpFailed" xml:space="preserve"><value>The HTTP proxy could not start</value></data>
+  <data name="Proxies_Server" xml:space="preserve"><value>Server</value></data>
+  <data name="Proxies_RestrictTargets" xml:space="preserve">
+    <value>Restrict destinations</value>
+  </data>
+  <data name="Proxies_Targets" xml:space="preserve">
+    <value>Allowed servers and UDP ports</value>
+  </data>
+  <data name="Proxies_TargetsTip" xml:space="preserve">
+    <value>host:port or [IPv6]:port, one per line</value>
+  </data>
+  <data name="Proxies_InvalidTargets" xml:space="preserve">
+    <value>Enter valid destination hosts and UDP ports.</value>
+  </data>
+  <data name="Proxies_TargetDenied" xml:space="preserve">
+    <value>This proxy does not allow this configuration.</value>
+  </data>
+  <data name="Proxies_ScopeAny" xml:space="preserve"><value>Any destination</value></data>
+  <data name="Proxies_ScopeRestricted" xml:space="preserve"><value>Restricted destinations</value></data>
+  <data name="Proxies_ScopeLegacy" xml:space="preserve"><value>Original interface</value></data>
+  <data name="Proxies_Selected" xml:space="preserve"><value>Selected</value></data>
+  <data name="Proxies_ActuallyUsed" xml:space="preserve"><value>In use</value></data>
+  <data name="Proxies_ActualUnknown" xml:space="preserve"><value>Transport details unavailable</value></data>
+  <data name="Proxies_View" xml:space="preserve"><value>View</value></data>
+  <data name="Proxies_Settings" xml:space="preserve"><value>Settings</value></data>
+  <data name="Proxies_Retry" xml:space="preserve"><value>Retry</value></data>
+  <data name="Proxies_Loading" xml:space="preserve"><value>Loading proxies</value></data>
+  <data name="Proxies_ChosenBy" xml:space="preserve"><value>Selected: {0}</value></data>
+  <data name="Proxies_UsedBy" xml:space="preserve"><value>In use: {0}</value></data>
+  <data name="Proxies_UseCertificate" xml:space="preserve"><value>Use certificate</value></data>
+  <data name="Proxies_HttpMethod" xml:space="preserve"><value>HTTP method</value></data>
+  <data name="Proxies_Rejected" xml:space="preserve"><value>Proxy connection rejected</value></data>
+  <data name="Main_ReorderActive" xml:space="preserve">
+    <value>Moving</value>
+  </data>
+  <data name="Main_ReorderDone" xml:space="preserve">
+    <value>Done</value>
+  </data>
+  <data name="Main_ReorderUp" xml:space="preserve">
+    <value>Move up</value>
+  </data>
+  <data name="Main_ReorderDown" xml:space="preserve">
+    <value>Move down</value>
+  </data>
+  <data name="Main_ReorderLeft" xml:space="preserve">
+    <value>Move left</value>
+  </data>
+  <data name="Main_ReorderRight" xml:space="preserve">
+    <value>Move right</value>
+  </data>
+  <data name="Proxies_EnterCredential" xml:space="preserve"><value>Enter token</value></data>
+  <data name="Proxies_CheckPassed" xml:space="preserve"><value>Check passed</value></data>
+  <data name="Proxies_NotSelected" xml:space="preserve"><value>Not selected</value></data>
+  <data name="Proxies_Use" xml:space="preserve"><value>Use proxy</value></data>
+  <data name="Proxies_Anonymous" xml:space="preserve"><value>Anonymous access</value></data>
+  <data name="Proxies_ScopeLocal" xml:space="preserve"><value>Local interfaces only</value></data>
+  <data name="Proxies_NotSet" xml:space="preserve"><value>Not set</value></data>
+  <data name="Proxies_Refresh" xml:space="preserve"><value>Refresh proxies</value></data>
+  <data name="Proxies_Protocol" xml:space="preserve"><value>Protocol</value></data>
+  <data name="Proxies_ServerName" xml:space="preserve"><value>Server name (SNI)</value></data>
+  <data name="Proxies_EditorTitle" xml:space="preserve"><value>Proxy</value></data>
+
+  <data name="Proxies_Diagnostic" xml:space="preserve"><value>{0}: {1}</value></data>
+  <data name="Proxies_DetailHttp" xml:space="preserve"><value>HTTP {0} ({1}).</value></data>
+  <data name="Proxies_Stage_connect" xml:space="preserve"><value>Proxy connection</value></data>
+  <data name="Proxies_Stage_tls" xml:space="preserve"><value>Proxy TLS</value></data>
+  <data name="Proxies_Stage_challenge" xml:space="preserve"><value>Proxy authentication challenge</value></data>
+  <data name="Proxies_Stage_probe" xml:space="preserve"><value>Proxy destination check</value></data>
+  <data name="Proxies_Reason_version" xml:space="preserve"><value>Unsupported protocol version in {0}; version 2 is required.</value></data>
+  <data name="Proxies_Reason_missing-header" xml:space="preserve"><value>The response is missing {0}.</value></data>
+  <data name="Proxies_Reason_duplicate-header" xml:space="preserve"><value>The response repeats {0}.</value></data>
+  <data name="Proxies_Reason_signature" xml:space="preserve"><value>The response signature could not be verified ({0}).</value></data>
+  <data name="Proxies_Reason_invalid-json" xml:space="preserve"><value>The response is not valid JSON.</value></data>
+  <data name="Proxies_Reason_invalid-field" xml:space="preserve"><value>The response contains an invalid {0} field.</value></data>
+  <data name="Proxies_Reason_nonce" xml:space="preserve"><value>The response does not match this request.</value></data>
+  <data name="Proxies_Reason_transport" xml:space="preserve"><value>The server reported a different proxy protocol.</value></data>
+  <data name="Proxies_Reason_not-running" xml:space="preserve"><value>The server did not confirm that the proxy is running.</value></data>
+  <data name="Proxies_Reason_target" xml:space="preserve"><value>The server did not confirm the requested UDP destination.</value></data>
+  <data name="Proxies_Reason_restarted" xml:space="preserve"><value>The server session changed during the check.</value></data>
+  <data name="Proxies_Reason_body-limit" xml:space="preserve"><value>The response exceeds 4096 bytes.</value></data>
+  <data name="Proxies_Reason_timeout" xml:space="preserve"><value>The operation timed out.</value></data>
+  <data name="Proxies_Reason_dns" xml:space="preserve"><value>The proxy hostname could not be resolved.</value></data>
+  <data name="Proxies_Reason_connection-refused" xml:space="preserve"><value>The server refused the TCP connection.</value></data>
+  <data name="Proxies_Reason_network" xml:space="preserve"><value>The proxy network is unreachable.</value></data>
+  <data name="Proxies_Reason_certificate-missing" xml:space="preserve"><value>The server did not provide a certificate.</value></data>
+  <data name="Proxies_Reason_certificate-name" xml:space="preserve"><value>The certificate does not match the TLS server name.</value></data>
+  <data name="Proxies_Reason_certificate-date" xml:space="preserve"><value>The certificate has expired or is not yet valid.</value></data>
+  <data name="Proxies_Reason_certificate-chain" xml:space="preserve"><value>The certificate chain could not be verified.</value></data>
+  <data name="Proxies_Reason_certificate-usage" xml:space="preserve"><value>The certificate does not permit server authentication.</value></data>
+  <data name="Proxies_Reason_certificate-pin" xml:space="preserve"><value>The certificate fingerprint does not match the configured SHA-256.</value></data>
+  <data name="Proxies_Reason_handshake" xml:space="preserve"><value>The TLS handshake failed.</value></data>
+  <data name="Proxies_Http_400" xml:space="preserve"><value>bad request</value></data>
+  <data name="Proxies_Http_401" xml:space="preserve"><value>authentication required</value></data>
+  <data name="Proxies_Http_403" xml:space="preserve"><value>access denied</value></data>
+  <data name="Proxies_Http_404" xml:space="preserve"><value>not found</value></data>
+  <data name="Proxies_Http_405" xml:space="preserve"><value>method not allowed</value></data>
+  <data name="Proxies_Http_408" xml:space="preserve"><value>request timed out</value></data>
+  <data name="Proxies_Http_426" xml:space="preserve"><value>protocol upgrade required</value></data>
+  <data name="Proxies_Http_429" xml:space="preserve"><value>too many requests</value></data>
+  <data name="Proxies_Http_500" xml:space="preserve"><value>internal server error</value></data>
+  <data name="Proxies_Http_502" xml:space="preserve"><value>bad gateway</value></data>
+  <data name="Proxies_Http_503" xml:space="preserve"><value>service unavailable</value></data>
+  <data name="Proxies_Http_504" xml:space="preserve"><value>gateway timed out</value></data>
+  <data name="Proxies_Http_other" xml:space="preserve"><value>unexpected status</value></data>
+  <data name="Proxies_HelloNoAnswer" xml:space="preserve"><value>The configuration server could not be reached.</value></data>
+  <data name="Proxies_HelloTimeout" xml:space="preserve"><value>The configuration server did not respond in time.</value></data>
+  <data name="Proxies_HelloAuth" xml:space="preserve"><value>The configuration server rejected authorization.</value></data>
+  <data name="Proxies_HelloBadAnswer" xml:space="preserve"><value>The configuration server response could not be verified.</value></data>
+  <data name="Proxies_HelloUnavailable" xml:space="preserve"><value>The configuration server returned a service error.</value></data>
+  <data name="Proxies_HelloFailed" xml:space="preserve"><value>The configuration server catalog could not be updated.</value></data>
+  <data name="Proxies_RefreshSourceFailed" xml:space="preserve"><value>{0}: {1}</value></data>
+  <data name="Proxies_DiagnosticsMixed" xml:space="preserve"><value>Proxy issues ({0})</value></data>
+  <data name="Proxies_DiagnosticsUnavailable" xml:space="preserve"><value>Unavailable proxies ({0})</value></data>
+  <data name="Proxies_DiagnosticsRefresh" xml:space="preserve"><value>Refresh errors ({0})</value></data>
+  <data name="Proxies_UnavailableGroup" xml:space="preserve"><value>Unavailable proxies</value></data>
+  <data name="Proxies_RefreshFailureGroup" xml:space="preserve"><value>Refresh errors</value></data>
+  <data name="Main_RecheckUpdatesButton" xml:space="preserve">
+    <value>Check again</value>
+  </data>
+  <data name="MainVm_UpdateUnchanged" xml:space="preserve">
+    <value>No newer version is available</value>
+  </data>
+  <data name="MainVm_UpdateFound" xml:space="preserve">
+    <value>A new version was found</value>
+  </data>
+  <data name="Agent_UpdateOperationRunning" xml:space="preserve">
+    <value>Another update operation is in progress</value>
+  </data>
+  <data name="Agent_UpdateOfferChanged" xml:space="preserve">
+    <value>The update offer changed; check again</value>
+  </data>
+  <data name="Transport_ServicesPort" xml:space="preserve"><value>Services port</value></data>
+  <data name="Transport_ServicesPortHint" xml:space="preserve"><value>Port for server services</value></data>
+  <data name="Transport_ServicesPortTip" xml:space="preserve"><value>Leave empty to use the server's port.</value></data>
+  <data name="Transport_Ipv6Yes" xml:space="preserve"><value>Yes</value></data>
+  <data name="Transport_Ipv6No" xml:space="preserve"><value>No</value></data>
+  <data name="Transport_Ipv6On" xml:space="preserve"><value>IPv6 will be used for the connection</value></data>
+  <data name="Transport_Ipv6Off" xml:space="preserve"><value>IPv6 will not be used for the connection</value></data>
+  <data name="Transport_Ipv6Unknown" xml:space="preserve"><value>IPv6 availability is not known yet</value></data>
+  <data name="Transport_MtuResolved" xml:space="preserve"><value>MTU for the connection: {0}</value></data>
+  <data name="Transport_MtuPending" xml:space="preserve"><value>MTU will be determined when connecting</value></data>
+  <data name="Main_ConfigurationUpdateTitle" xml:space="preserve"><value>Update configuration {0}?</value></data>
+  <data name="Main_ConfigurationUpdateLater" xml:space="preserve"><value>Later</value></data>
+  <data name="Main_ConfigurationUpdateFailed" xml:space="preserve"><value>The configuration could not be updated. Check for updates and try again.</value></data>
+  <data name="RoutingEditor_PreviousRulePage" xml:space="preserve">
+    <value>Previous</value>
+  </data>
+  <data name="Android_TileSetupRequired" xml:space="preserve">
+    <value>Open AmneziaGeo to set up the VPN and connect once.</value>
+  </data>
+  <data name="RoutingEditor_AddExactApplication" xml:space="preserve">
+    <value>Add this application</value>
+  </data>
+  <data name="RoutingEditor_AddWholeFolder" xml:space="preserve">
+    <value>Add the entire folder</value>
+  </data>
+  <data name="RoutingEditor_NextRulePage" xml:space="preserve">
+    <value>Next</value>
+  </data>
+  <data name="RoutingEditor_RulePageRange" xml:space="preserve">
+    <value>{0}–{1} of {2}</value>
   </data>
   <data name="Agent_RoutingEmptyCatalogue" xml:space="preserve">
     <value>Create or import a routing list first.</value>

@@ -16,7 +16,7 @@ internal static class ConfigCommands
     {
         if (args.Count == 0)
         {
-            return Reply.Usage("usage: amneziageo config <list|show|link|import|edit|rename|copy|remove|order|dns|exclusions|websocket|mtu|inbound|routing|signal|hold|geo>");
+            return Reply.Usage("usage: amneziageo config <list|show|link|import|edit|rename|copy|remove|order|dns|exclusions|websocket|proxy|mtu|inbound|routing|signal|hold|geo>");
         }
 
         var rest = (IReadOnlyList<string>)[.. args.Skip(1)];
@@ -43,6 +43,7 @@ internal static class ConfigCommands
             "vpn-dns" => await VpnDnsAsync(agent, rest).ConfigureAwait(false),
             "exclusions" => await ExclusionsAsync(agent, rest).ConfigureAwait(false),
             "websocket" => await WebSocketAsync(agent, rest).ConfigureAwait(false),
+            "proxy" => await TransportProxyCommands.SelectAsync(agent, rest).ConfigureAwait(false),
             "mtu" => await MtuAsync(agent, rest).ConfigureAwait(false),
             "inbound" => await InboundAsync(agent, rest).ConfigureAwait(false),
             "routing" => await RoutingAsync(agent, rest).ConfigureAwait(false),
@@ -68,7 +69,7 @@ internal static class ConfigCommands
                 config.Name,
                 config.Endpoint.Length > 0 ? config.Endpoint : "-",
                 config.GeoSplit ? $"on ({config.Rules.Count.ToString(CultureInfo.InvariantCulture)})" : "off",
-                config.WebSocket ? Front(config) : "-",
+                Proxy(config),
                 config.Dns.Length > 0 ? config.Dns : "-",
                 VpnDnsCell(config),
                 Inbound(config),
@@ -79,9 +80,14 @@ internal static class ConfigCommands
             ])
             .ToList();
 
-        Output.Table(["NAME", "ENDPOINT", "GEO", "WEBSOCKET", "DNS", "VPN DNS", "INBOUND", "ROUTING", "SIGNAL", "HOLD", "STATE"], rows, "no configurations yet");
+        Output.Table(["NAME", "ENDPOINT", "GEO", "PROXY", "DNS", "VPN DNS", "INBOUND", "ROUTING", "SIGNAL", "HOLD", "STATE"], rows, "no configurations yet");
         return Exit.Ok;
     }
+
+    // Names the selected proxy.
+    private static string Proxy(ConfigEntry config) => config.TransportProxyChosen
+        ? config.TransportProxy is { } reference ? reference.Source + "/" + reference.Id : "none"
+        : config.WebSocket ? Front(config) : "-";
 
     // Names the websocket front the tunnel is carried to, or says that the server offers none.
     private static string Front(ConfigEntry config) =>
@@ -265,7 +271,7 @@ internal static class ConfigCommands
 
         if (flags.Positional.Count != 2 || !Toggle.TryParse(flags.Positional[1], out var on))
         {
-            return Reply.Usage("usage: amneziageo config websocket <name> on|off [--host <h>] [--port <n>] [--mtu <n>] [--ipv6 on|off] [--router on|off]");
+            return Reply.Usage("usage: amneziageo config websocket <name> on|off [--host <h>] [--port <n>] [--mtu <n>] [--ipv6 auto|on|off] [--router on|off]");
         }
 
         if (flags.Value("port") is { } named && ConfigTransport.PortSent(named) < 0)
@@ -294,10 +300,10 @@ internal static class ConfigCommands
         }
 
         var mode = sized ? MtuMode.Custom : stored?.MtuMode ?? MtuMode.Auto;
-        var ipv6 = flags.Value("ipv6") ?? ((stored?.UseIpv6 ?? false) ? "on" : "off");
-        if (!Toggle.TryParse(ipv6, out var useIpv6))
+        var ipv6 = flags.Value("ipv6") ?? Ipv6Modes.Text(stored?.Ipv6Mode ?? (stored is null ? Ipv6Mode.Auto : stored.UseIpv6 ? Ipv6Mode.On : Ipv6Mode.Off));
+        if (Ipv6Modes.Read(ipv6) is not { } ipv6Mode)
         {
-            return Reply.Usage("--ipv6 takes on or off");
+            return Reply.Usage("--ipv6 takes auto, on or off");
         }
 
         var router = flags.Value("router") ?? ((stored?.UseRouter ?? true) ? "on" : "off");
@@ -311,14 +317,15 @@ internal static class ConfigCommands
             flags.Positional[0],
             Toggle.Text(on),
             mtu,
-            Toggle.Text(useIpv6),
+            Ipv6Modes.Text(ipv6Mode),
             MtuModes.Text(mode),
             Toggle.Text(useRouter),
             Toggle.Text(stored?.AllowInbound ?? false),
             Toggle.Text(stored?.InboundNetwork ?? false),
             Toggle.Text(stored?.UseRouting ?? true),
             port,
-            host).ConfigureAwait(false));
+            host,
+            "legacy").ConfigureAwait(false));
     }
 
     // The size travels with the rest of the transport, so the stored fields are resent untouched beside it.
@@ -342,7 +349,7 @@ internal static class ConfigCommands
             args[0],
             stored.WebSocket ? "on" : "off",
             size,
-            stored.UseIpv6 ? "on" : "off",
+            Ipv6Modes.Text(stored.Ipv6Mode ?? (stored.UseIpv6 ? Ipv6Mode.On : Ipv6Mode.Off)),
             MtuModes.Text(mode),
             stored.UseRouter ? "on" : "off").ConfigureAwait(false));
     }
@@ -366,7 +373,7 @@ internal static class ConfigCommands
             args[0],
             stored.WebSocket ? "on" : "off",
             stored.Mtu > 0 ? stored.Mtu.ToString(CultureInfo.InvariantCulture) : string.Empty,
-            stored.UseIpv6 ? "on" : "off",
+            Ipv6Modes.Text(stored.Ipv6Mode ?? (stored.UseIpv6 ? Ipv6Mode.On : Ipv6Mode.Off)),
             MtuModes.Text(stored.MtuMode),
             stored.UseRouter ? "on" : "off",
             scope.Allow ? "on" : "off",
@@ -392,7 +399,7 @@ internal static class ConfigCommands
             args[0],
             stored.WebSocket ? "on" : "off",
             stored.Mtu > 0 ? stored.Mtu.ToString(CultureInfo.InvariantCulture) : string.Empty,
-            stored.UseIpv6 ? "on" : "off",
+            Ipv6Modes.Text(stored.Ipv6Mode ?? (stored.UseIpv6 ? Ipv6Mode.On : Ipv6Mode.Off)),
             MtuModes.Text(stored.MtuMode),
             stored.UseRouter ? "on" : "off",
             stored.AllowInbound ? "on" : "off",

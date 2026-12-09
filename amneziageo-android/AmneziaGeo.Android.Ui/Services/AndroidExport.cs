@@ -9,7 +9,6 @@ namespace AmneziaGeo.Android.Ui.Services;
 /// </summary>
 internal static class AndroidExport
 {
-    // Provider authority declared in the manifest.
 
     /// <summary>
     /// Регистрирует пути отправки в общем UI.

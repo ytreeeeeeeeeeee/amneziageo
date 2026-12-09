@@ -50,10 +50,44 @@ public static class IpcContract
     public const string OpSetWebSocket = "set-websocket";
 
     /// <summary>
+    /// Lists the common transport proxy catalog.
+    /// </summary>
+    public const string OpListTransportProxies = "list-transport-proxies";
+
+    /// <summary>
+    /// Reads a local transport proxy definition.
+    /// </summary>
+    public const string OpGetTransportProxy = "get-transport-proxy";
+
+    /// <summary>
+    /// Saves a local transport proxy definition.
+    /// </summary>
+    public const string OpSaveTransportProxy = "save-transport-proxy";
+
+    /// <summary>
+    /// Removes a local transport proxy.
+    /// </summary>
+    public const string OpRemoveTransportProxy = "remove-transport-proxy";
+
+    /// <summary>
+    /// Selects a transport proxy or direct UDP for a configuration.
+    /// </summary>
+    public const string OpSelectTransportProxy = "select-transport-proxy";
+
+    public const string OpProxyFailover = "proxy-failover";
+
+    /// <summary>
+    /// Probes a transport proxy.
+    /// </summary>
+    public const string OpProbeTransportProxy = "probe-transport-proxy";
+    public const string OpProbeTransportProxyDraft = "probe-transport-proxy-draft";
+
+    /// <summary>
     /// Command to set whether a config takes the signal of its server to disconnect. Args: name, on/off. Applies on
     /// the next connect.
     /// </summary>
     public const string OpSetSignal = "set-signal";
+    public const string OpSetServicesPort = "set-services-port";
 
     /// <summary>
     /// Command to set whether a config holds its traffic while its tunnel is repaired. Args: name, on/off. On keeps a
@@ -199,6 +233,8 @@ public static class IpcContract
     /// Re-reads one subscription by name, or every one of them when none is named.
     /// </summary>
     public const string OpRefreshSubscription = "refresh-subscription";
+
+    public const string OpApplyConfigUpdate = "apply-config-update";
 
     /// <summary>
     /// Drops a subscription; the second argument "configs" drops what it brought in as well.
@@ -422,8 +458,7 @@ public static class IpcContract
     public const string OpServerOffer = "server-offer";
 
     /// <summary>
-    /// Command to ask the servers of every config what they offer now. Takes no args. The ack comes back at once;
-    /// the answers reach the window in the next snapshots.
+    /// Requests background server offers or a completed proxy refresh for the configuration argument.
     /// </summary>
     public const string OpAskServers = "ask-servers";
 
@@ -475,6 +510,11 @@ public static class IpcContract
     /// own). Args: [0] message. Logged at warning level.
     /// </summary>
     public const string OpLogClient = "log-client";
+
+    /// <summary>
+    /// Requests Windows network repair.
+    /// </summary>
+    public const string OpRepairNetwork = "repair-network";
 
     /// <summary>
     /// Sent once by the UI to mark its pipe connection as a presence-holding session. No args. The agent

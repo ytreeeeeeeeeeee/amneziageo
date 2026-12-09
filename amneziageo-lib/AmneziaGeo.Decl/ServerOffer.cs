@@ -21,7 +21,7 @@ public sealed record SpeedLeg(string Down, string Up);
 /// <param name="Fault">Why the server keeps the subscription off: a certificate not every client takes; empty while it
 /// does not.</param>
 /// <param name="Detail">The date, the name or the authority the fault is about.</param>
-public sealed record OfferedSubscription(string Url, string Revision, string Pin, string Fault = "", string Detail = "");
+public sealed record OfferedSubscription(string Url, string Revision, string Pin, string Fault = "", string Detail = "", string ConfigurationRevision = "");
 
 /// <summary>
 /// Where a server of ours hands out the releases of the client.
@@ -150,6 +150,15 @@ public sealed class ServerOffer
     public const string WebSocketFeature = "websocket";
 
     /// <summary>
+    /// The feature that publishes transport proxies.
+    /// </summary>
+    public const string ProxiesFeature = "proxies";
+
+    public const string ProxiesV2Feature = "proxiesV2";
+
+    public const string InboundAccessFeature = "inboundAccess";
+
+    /// <summary>
     /// The feature that measures the speed of the way to the server.
     /// </summary>
     public const string SpeedFeature = "speed";
@@ -251,7 +260,7 @@ public sealed class ServerOffer
         _features = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var (name, arguments) in features)
         {
-            if (arguments.ValueKind == JsonValueKind.Object)
+            if (arguments.ValueKind == JsonValueKind.Object || name is ProxiesFeature or ProxiesV2Feature or InboundAccessFeature)
             {
                 _features[name] = arguments.Clone();
             }
@@ -277,6 +286,29 @@ public sealed class ServerOffer
     /// The arguments of every feature, by name.
     /// </summary>
     public IReadOnlyDictionary<string, JsonElement> Features => _features;
+
+    public bool HasInboundAccess => _features.ContainsKey(InboundAccessFeature);
+
+    public OfferedInboundAccess? InboundAccess =>
+        _features.TryGetValue(InboundAccessFeature, out var body) ? OfferedInboundAccess.Read(body) : null;
+
+    /// <summary>
+    /// Whether the server publishes a proxy catalog.
+    /// </summary>
+    public bool HasProxyCatalog => _features.ContainsKey(ProxiesV2Feature) || _features.ContainsKey(ProxiesFeature);
+
+    /// <summary>
+    /// The published proxy catalog.
+    /// </summary>
+    public OfferedProxyCatalog? ProxyCatalog
+    {
+        get
+        {
+            var modern = _features.ContainsKey(ProxiesV2Feature);
+            var catalog = Arguments(modern ? ProxiesV2Feature : ProxiesFeature) is { } body ? OfferedProxyCatalog.Read(body) : null;
+            return catalog?.Version == (modern ? 2 : 1) ? catalog : null;
+        }
+    }
 
     /// <summary>
     /// Whether a server of ours answered.
@@ -480,7 +512,8 @@ public sealed class ServerOffer
             Text(arguments, "revision"),
             Text(arguments, "pin"),
             Text(arguments, "fault"),
-            Text(arguments, "detail"));
+            Text(arguments, "detail"),
+            Text(arguments, "configurationRevision") is { Length: 64 } mark && mark.All(char.IsAsciiHexDigit) ? mark.ToLowerInvariant() : string.Empty);
     }
 
     /// <summary>
@@ -605,7 +638,34 @@ public sealed class ServerOffer
 
         return Ours == other.Ours
             && WebSocketPort == other.WebSocketPort
-            && string.Equals(WebSocketPath, other.WebSocketPath, StringComparison.Ordinal);
+            && string.Equals(WebSocketPath, other.WebSocketPath, StringComparison.Ordinal)
+            && string.Equals(ProxyMeaning(), other.ProxyMeaning(), StringComparison.Ordinal)
+            && SettlesInbound(other);
+    }
+
+    public bool SettlesInbound(ServerOffer other) =>
+        string.Equals(InboundMeaning(), other.InboundMeaning(), StringComparison.Ordinal);
+
+    private string InboundMeaning() => !HasInboundAccess ? "absent"
+        : InboundAccess is { } access ? string.Join('\n', access.Sources.Order(StringComparer.Ordinal)) : "invalid";
+
+    private string ProxyMeaning()
+    {
+        if (!HasProxyCatalog)
+        {
+            return "absent";
+        }
+
+        if (ProxyCatalog is not { } catalog)
+        {
+            return "invalid";
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            catalog.Version, catalog.Source, catalog.Items,
+            PublicKey = catalog.Proof?.PublicKey, Issuer = catalog.Proof?.Issuer,
+        });
     }
 
     /// <summary>
@@ -828,7 +888,10 @@ public static class ServerOfferStore
                 ? DateTimeOffset.FromUnixTimeSeconds(at)
                 : DateTimeOffset.MinValue;
 
-            return new KeptOffer(offer, asked, heard, waits, Count(root, "misses"), Count(root, "foreign"), tried);
+            var servicesPort = (await store.GetConfigTransportAsync(config, ct).ConfigureAwait(false))?.ServicesPort ?? 0;
+            var changed = servicesPort != Count(root, "servicesPort");
+            return new KeptOffer(offer, changed ? DateTimeOffset.MinValue : asked, heard && !changed,
+                changed ? 0 : waits, Count(root, "misses"), Count(root, "foreign"), tried);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentOutOfRangeException)
         {
@@ -851,18 +914,20 @@ public static class ServerOfferStore
     /// <summary>
     /// Keeps an offer of a config with what came of the questions after it.
     /// </summary>
-    public static Task KeepAsync(IStateStore store, string config, ServiceTarget point, KeptOffer kept, CancellationToken ct = default)
+    public static async Task KeepAsync(IStateStore store, string config, ServiceTarget point, KeptOffer kept, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(point);
         ArgumentNullException.ThrowIfNull(kept);
 
         var offer = kept.Offer;
+        var servicesPort = (await store.GetConfigTransportAsync(config, ct).ConfigureAwait(false))?.ServicesPort ?? 0;
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
             writer.WriteString("mark", point.Mark());
+            writer.WriteNumber("servicesPort", servicesPort);
             writer.WriteNumber("asked", kept.Asked.ToUnixTimeSeconds());
             if (!kept.Heard)
             {
@@ -891,7 +956,7 @@ public static class ServerOfferStore
             writer.WriteEndObject();
         }
 
-        return store.SetSettingAsync(Key(config), Encoding.UTF8.GetString(buffer.ToArray()), ct);
+        await store.SetSettingAsync(Key(config), Encoding.UTF8.GetString(buffer.ToArray()), ct).ConfigureAwait(false);
     }
 
     /// <summary>

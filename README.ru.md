@@ -6,7 +6,7 @@
 ![engine](https://img.shields.io/badge/engine-AmneziaWG-2E7D32)
 ![license](https://img.shields.io/badge/license-GPL--3.0-blue)
 
-AmneziaGeo - кроссплатформенный VPN-клиент для Windows, Linux и Android на базе AmneziaWG, доработанного WireGuard. Раздельное туннелирование (split tunneling) направляет выбранный трафик через ваши серверы. На Windows можно подключить несколько VPN одновременно и выбрать сервер для каждого правила маршрутизации.
+AmneziaGeo - кроссплатформенный VPN-клиент для Windows, Linux и Android на базе AmneziaWG, доработанного WireGuard. Подключайтесь к домашней или рабочей сети и направляйте выбранный трафик через свои серверы с помощью раздельного туннелирования (split tunneling). На Windows можно подключить несколько VPN одновременно и выбрать сервер для каждого правила маршрутизации.
 
 **[Скачать](https://github.com/ytreeeeeeeeeeee/amneziageo/releases) · [Документация](https://bor-project.github.io/amneziageo/index.ru.html) · [Сервер](https://github.com/ytreeeeeeeeeeee/amneziageo_server/blob/master/README.ru.md)**
 
@@ -15,14 +15,27 @@ AmneziaGeo - кроссплатформенный VPN-клиент для Window
 - Несколько VPN одновременно на Windows: основной и резервные серверы, выбор сервера для каждого правила.
 - Полный и раздельный туннель по доменам, категориям сайтов, странам, диапазонам IP и приложениям; правила доменов и стран обновляются без переподключения.
 - Маршрутизация доменов по DNS и доступ к сетям за серверами. Маршрутизация приложений экспериментальная; подробности - в разделе маршрутизации для [Windows](https://bor-project.github.io/amneziageo/windows/menu/routing.ru.html#маршрутизация-приложений), [Linux](https://bor-project.github.io/amneziageo/linux/menu/routing.ru.html#маршрутизация-приложений) и [Android](https://bor-project.github.io/amneziageo/android/menu/routing.ru.html#маршрутизация-приложений).
-- WebSocket поверх TCP для сетей, блокирующих UDP.
+- Дополнительные транспорты VPN: WebSocket, HTTP GET/POST и QUIC с обязательным TLS. Возможности и ограничения - в [документации прокси](https://bor-project.github.io/amneziageo/windows/menu/proxies.ru.html).
 - SOCKS5- и HTTP-прокси для других устройств в локальной сети.
+- [Настройки VPN-конфигурации](https://bor-project.github.io/amneziageo/windows/menu/configurations.ru.html): порт сервисов, MTU, IPv6 и обновление конфигураций по подписке.
 - Диагностика маршрутов, проверка скорости и единый интерфейс командной строки.
 
 Windows 7, 10 и 11 (x64 и ARM64), Linux (пакеты deb для amd64 и arm64) и Android.
 
 Пакеты для установки доступны в [релизах форка](https://github.com/ytreeeeeeeeeeee/amneziageo/releases).
-Настройка, команды CLI и сборка из исходников описаны на **[сайте документации](https://bor-project.github.io/amneziageo/index.ru.html)**.
+
+Для Android публикуются два APK. Оба поддерживают телефоны, планшеты, телевизоры Android TV и ТВ-приставки:
+
+| Устройства | Окончание имени APK |
+| --- | --- |
+| Телефоны, планшеты и ТВ с 64-битной ARM | `android-arm64.apk` |
+| Телефоны, планшеты и ТВ с 32-битной ARM | `android-arm.apk` |
+
+Автообновление выбирает подходящий APK, в том числе после установки прежнего universal. Universal и x86-сборки остаются только для внутреннего тестирования.
+
+Установка, настройка, команды CLI и сборка из исходников - на **[сайте документации](https://bor-project.github.io/amneziageo/index.ru.html)**.
+
+Для сборки из исходников нужен .NET SDK из [global.json](global.json): 10.0.403 или более новый патч той же feature band.
 
 ## Сервер
 

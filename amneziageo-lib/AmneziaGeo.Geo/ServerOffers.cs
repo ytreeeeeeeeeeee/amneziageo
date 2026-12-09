@@ -46,12 +46,16 @@ public sealed class ServerOffers
     private readonly Action? _rerouted;
     private readonly Func<IReadOnlyList<long>, CancellationToken, Task>? _take;
     private readonly Func<ServiceTarget, CancellationToken, Task<HelloReply>> _ask;
+    private readonly Func<ServiceTarget, CancellationToken, Task<HelloReply>> _askManual;
     private readonly Func<ServiceTarget, CancellationToken, Task<HelloReply>> _askInside;
     private readonly Func<string, bool>? _carried;
+    private readonly Func<string, IPAddress, CancellationToken, Task<bool>>? _insidePath;
+    private readonly Func<string, ServiceTarget, CancellationToken, Task<HelloReply>>? _askConfined;
     private readonly Func<string, CancellationToken, Task<string?>>? _dialed;
     private readonly Action<string, Exception?>? _note;
     private readonly bool _assignDefault;
     private readonly TimeProvider _time;
+    private readonly TransportProxyCatalog _transportProxies;
     private readonly HashSet<string> _asking = new(StringComparer.Ordinal);
     private readonly object _lock = new();
 
@@ -70,13 +74,20 @@ public sealed class ServerOffers
         Func<string, bool>? carried = null,
         Func<ServiceTarget, CancellationToken, Task<HelloReply>>? askInside = null,
         Func<string, CancellationToken, Task<string?>>? dialed = null,
+        TransportProxyCatalog? transportProxies = null,
+        Func<string, IPAddress, CancellationToken, Task<bool>>? insidePath = null,
+        Func<string, ServiceTarget, CancellationToken, Task<HelloReply>>? askConfined = null,
+        Func<ServiceTarget, CancellationToken, Task<HelloReply>>? askManual = null,
         bool assignDefault = true)
     {
         _store = store;
         _note = note;
         _ask = ask ?? ServerHello.AskAsync;
+        _askManual = askManual ?? _ask;
         _askInside = askInside ?? ServerHello.AskAsync;
         _carried = carried;
+        _insidePath = insidePath;
+        _askConfined = askConfined;
         _dialed = dialed;
         _time = time ?? TimeProvider.System;
         _geo = geo;
@@ -84,6 +95,7 @@ public sealed class ServerOffers
         _rerouted = rerouted;
         _take = take;
         _assignDefault = assignDefault;
+        _transportProxies = transportProxies ?? TransportProxyCatalog.For(store);
     }
 
     /// <summary>
@@ -119,6 +131,12 @@ public sealed class ServerOffers
     public async Task<ServerOffer> BeforeConnectAsync(string config, string? text, Func<string, Task>? changed, CancellationToken ct)
     {
         var kept = await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false);
+        if (await _transportProxies.HasConfigurationAsync(config, ct).ConfigureAwait(false)
+            && await _transportProxies.FailoverAsync(config, ct).ConfigureAwait(false) is not null)
+        {
+            return kept?.Offer ?? ServerOffer.None;
+        }
+
         if (kept is not null && (kept.Heard || kept.Waits >= SilentWaits))
         {
             Warm([(config, text)], changed);
@@ -126,7 +144,20 @@ public sealed class ServerOffers
             return kept.Offer;
         }
 
-        return (await AskBindingAsync(config, text, true, false, ct).ConfigureAwait(false)).Offer;
+        try
+        {
+            return (await AskBindingAsync(config, text, true, false, ct).ConfigureAwait(false)).Offer;
+        }
+        catch (TransportProxyFault ex) when (ex.Code == "proxy-service-unavailable")
+        {
+            if (await _transportProxies.ResolveAsync(config, ct).ConfigureAwait(false) is null)
+            {
+                throw;
+            }
+
+            _note?.Invoke($"{config}: optional hello has no confined path; the selected proxy keeps its runtime validation", ex);
+            return kept?.Offer ?? ServerOffer.None;
+        }
     }
 
     /// <summary>
@@ -187,10 +218,65 @@ public sealed class ServerOffers
     }
 
     /// <summary>
+    /// Refreshes the proxy catalog from registered configuration servers.
+    /// </summary>
+    public async Task<ProxyCatalogRefreshResult> RefreshProxiesAsync(string owner,
+        IEnumerable<(string Config, string? Text)> targets, Func<string, Task>? changed, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        var configurations = targets.DistinctBy(target => target.Config, StringComparer.Ordinal).ToArray();
+        if (!configurations.Any(target => target.Config == owner)
+            || !await _transportProxies.HasConfigurationAsync(owner, ct).ConfigureAwait(false))
+        {
+            throw new TransportProxyFault("unknown-config");
+        }
+
+        var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, ProxyCatalogRefreshFailure>(StringComparer.Ordinal);
+        await Parallel.ForEachAsync(configurations, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
+            async (target, token) =>
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    var before = await OfferAsync(target.Config, target.Text, deadline.Token).ConfigureAwait(false);
+                    var (after, bound) = await AskBindingAsync(target.Config, target.Text, false, true, deadline.Token, manual: true).ConfigureAwait(false);
+                    if (changed is not null && (bound || !before.Settles(after)))
+                    {
+                        await changed(target.Config).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _note?.Invoke($"{target.Config}: the proxy catalog could not be refreshed", ex);
+                    failures[target.Config] = new(target.Config, ex switch
+                    {
+                        TransportProxyFault fault => fault.Code,
+                        OperationCanceledException => "hello-timeout",
+                        IOException or SocketException => "hello-no-answer",
+                        _ => "hello-refresh-failed",
+                    });
+                }
+            }).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return new(await _transportProxies.ListAsync(ct).ConfigureAwait(false),
+            [.. configurations.Where(target => failures.ContainsKey(target.Config)).Select(target => failures[target.Config])]);
+    }
+
+    /// <summary>
     /// Returns an offer whose pass for a speed run still stands, or null when the server does not measure.
     /// </summary>
     public async Task<ServerOffer?> SpeedAsync(string config, string? text, CancellationToken ct)
     {
+        if (await UsesProxyAsync(_store, config, ct).ConfigureAwait(false))
+        {
+            throw new TransportProxyFault("proxy-service-unavailable");
+        }
+
         var offer = await OfferAsync(config, text, ct).ConfigureAwait(false);
         if (offer.Speed(true) is not null && offer.SpeedExpires - _time.GetUtcNow() > PassMargin)
         {
@@ -224,21 +310,60 @@ public sealed class ServerOffers
     /// </summary>
     public static string Download(ServerOffer? offer, bool inside) => offer?.Speed(inside)?.Down ?? string.Empty;
 
+    public static async Task<bool> UsesProxyAsync(IStateStore store, string config, CancellationToken ct)
+    {
+        var state = await store.GetTransportProxyStateAsync(ct).ConfigureAwait(false);
+        var selected = state.Selections.FirstOrDefault(one => one.Config == config);
+        return selected is not null ? (selected.Reference is not null || selected.Automatic) && selected.Enabled
+            : (await store.GetConfigTransportAsync(config, ct).ConfigureAwait(false))?.UseWebSocket == true;
+    }
+
+    public static async Task<(string Host, int Port)> ProbeEndpointAsync(IStateStore store, string config,
+        (string Host, int Port) direct, CancellationToken ct)
+    {
+        if (!await UsesProxyAsync(store, config, ct).ConfigureAwait(false))
+        {
+            return direct;
+        }
+
+        var selected = await TransportProxyCatalog.For(store).ResolveAsync(config, ct).ConfigureAwait(false)
+            ?? throw new TransportProxyFault("proxy-service-unavailable");
+        return (selected.Record.Proxy.Host, selected.Record.Proxy.Port);
+    }
+
     // Asks the server of a config, keeps what it said and binds the config to the subscription it names. Services
     // that never answered are kept as silent, with the connects that waited for them counted; a question that gets
     // no answer, or an answer of another kind short of a series or a refresh, leaves an answer kept before.
-    private async Task<(ServerOffer Offer, bool Bound)> AskBindingAsync(string config, string? text, bool waited, bool refresh, CancellationToken ct)
+    private async Task<(ServerOffer Offer, bool Bound)> AskBindingAsync(string config, string? text, bool waited, bool refresh, CancellationToken ct, bool manual = false)
     {
         if (ConfigServices.Target(text) is not { } point)
         {
+            if (manual)
+            {
+                throw new TransportProxyFault("bad-endpoint");
+            }
+
             return (ServerOffer.None, false);
         }
 
         var kept = await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false);
         var transport = await _store.GetConfigTransportAsync(config, ct).ConfigureAwait(false);
         var asked = point with { TakesSignal = transport?.AllowSignal ?? true };
-        var reply = await InsideAsync(config, asked, kept, ct).ConfigureAwait(false)
-            ?? await OutsideAsync(config, asked, kept, text, ct).ConfigureAwait(false);
+        var state = await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false);
+        var selected = state.Selections.FirstOrDefault(one => one.Config == config);
+        var proxied = selected is not null ? (selected.Reference is not null || selected.Automatic) && selected.Enabled : transport?.UseWebSocket == true;
+        var inside = manual ? null : await InsideAsync(config, asked, kept, proxied, ct).ConfigureAwait(false);
+        if (!manual && proxied && inside is null && (selected?.Automatic == true || selected?.UserChosen != false))
+        {
+            throw new TransportProxyFault("proxy-service-unavailable");
+        }
+
+        var reply = inside ?? await OutsideAsync(config, asked, kept, text, ct, manual).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (manual && (!reply.Heard || reply.Offer is not { Ours: true }))
+        {
+            throw new TransportProxyFault(reply.Fault.Length > 0 ? reply.Fault : reply.Heard ? "hello-bad-answer" : "hello-no-answer");
+        }
         var now = _time.GetUtcNow();
         if (!reply.Heard)
         {
@@ -276,6 +401,13 @@ public sealed class ServerOffers
             return (kept.Offer, false);
         }
 
+        var proxies = offer.Ours && await KeepProxiesAsync(config, text, point, offer, ct).ConfigureAwait(false);
+        if (manual && (await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false)).Publications
+            .FirstOrDefault(one => one.Publisher == config && one.Slot == "catalog") is { Error.Length: > 0 } rejected)
+        {
+            throw new TransportProxyFault(rejected.Error);
+        }
+
         await ServerOfferStore.WriteAsync(_store, config, point, offer, now, ct).ConfigureAwait(false);
         if (offer.Ours != (kept?.Offer.Ours ?? false))
         {
@@ -294,12 +426,26 @@ public sealed class ServerOffers
                 : $"{config}: the server allows any routing list again", null);
         }
 
-        return (offer, bound || listed || limited);
+        return (offer, bound || listed || limited || proxies);
+    }
+
+    // Updates the verified proxy catalog.
+    private async Task<bool> KeepProxiesAsync(string config, string? text, ServiceTarget point, ServerOffer offer, CancellationToken ct)
+    {
+        if (!await _transportProxies.HasConfigurationAsync(config, ct).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        var before = (await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false)).Revision;
+        await _transportProxies.EnsureSelectionAsync(config, ct).ConfigureAwait(false);
+        var changed = await _transportProxies.SynchronizeAsync(config, point, offer, ConfigServices.EndpointPort(text), ct).ConfigureAwait(false);
+        return changed || before != (await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false)).Revision;
     }
 
     // Asks the server inside the tunnel, while the tunnel of the config carries and the server named where it answers
     // there; null when no server of ours answered there, so the question goes past the tunnel.
-    private async Task<HelloReply?> InsideAsync(string config, ServiceTarget point, KeptOffer? kept, CancellationToken ct)
+    private async Task<HelloReply?> InsideAsync(string config, ServiceTarget point, KeptOffer? kept, bool proxied, CancellationToken ct)
     {
         if (kept is null || _carried?.Invoke(config) != true)
         {
@@ -307,12 +453,18 @@ public sealed class ServerOffers
         }
 
         var origin = kept.Offer.Inside() is { Length: > 0 } plain ? plain : kept.Offer.ServicesInside();
-        if (origin.Length == 0)
+        if (origin.Length == 0 || proxied && (_insidePath is null || _askConfined is null
+            || !Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+            || !IPAddress.TryParse(uri.Host.Trim('[', ']'), out var address)
+            || !await _insidePath(config, address, ct).ConfigureAwait(false)))
         {
             return null;
         }
 
-        var reply = await _askInside(point with { Origin = origin }, ct).ConfigureAwait(false);
+        var inside = point with { Origin = origin, InsideTunnel = true };
+        var reply = proxied
+            ? await _askConfined!(config, inside, ct).ConfigureAwait(false)
+            : await _askInside(inside, ct).ConfigureAwait(false);
 
         return reply.Offer is { Ours: true } ? reply : null;
     }
@@ -320,21 +472,24 @@ public sealed class ServerOffers
     // Asks the services past the tunnel at the port the server last named, then at the one of the text, then at the
     // port of the Endpoint, and once inside the tunnel at the address it dials where none answered as a server of
     // ours. The first answer of a server of ours holds, else the first that told anything.
-    private async Task<HelloReply> OutsideAsync(string config, ServiceTarget point, KeptOffer? kept, string? text, CancellationToken ct)
+    private async Task<HelloReply> OutsideAsync(string config, ServiceTarget point, KeptOffer? kept, string? text, CancellationToken ct, bool manual = false)
     {
         var told = default(HelloReply);
-        foreach (var port in Ports(kept, point, text))
+        var failed = default(HelloReply);
+        var configured = (await _store.GetConfigTransportAsync(config, ct).ConfigureAwait(false))?.ServicesPort ?? 0;
+        foreach (var port in configured > 0 ? new[] { configured } : Ports(kept, point, text))
         {
-            var reply = await _ask(point with { Port = port }, ct).ConfigureAwait(false);
+            var reply = await (manual ? _askManual : _ask)(point with { Port = port }, ct).ConfigureAwait(false);
             if (reply.Offer is { Ours: true })
             {
                 return reply;
             }
 
             told ??= reply.Heard ? reply : null;
+            failed ??= reply.Fault.Length > 0 ? reply : null;
         }
 
-        return await DialedAsync(config, point, ct).ConfigureAwait(false) ?? told ?? new HelloReply(null, false);
+        return (manual || configured > 0 ? null : await DialedAsync(config, point, ct).ConfigureAwait(false)) ?? told ?? failed ?? new HelloReply(null, false);
     }
 
     // The ports the services are asked at past the tunnel, the one the server last named first.
@@ -354,7 +509,7 @@ public sealed class ServerOffers
         }
 
         var host = address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString();
-        var reply = await _askInside(point with { Origin = string.Create(CultureInfo.InvariantCulture, $"https://{host}:{point.Port}") }, ct)
+        var reply = await _askInside(point with { Origin = string.Create(CultureInfo.InvariantCulture, $"https://{host}:{point.Port}"), InsideTunnel = true }, ct)
             .ConfigureAwait(false);
 
         return reply.Offer is { Ours: true } ? reply : null;

@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.Json;
 using AmneziaGeo.Decl;
@@ -15,7 +16,7 @@ namespace AmneziaGeo.Ipc;
 /// <param name="Offer">The offer of a server of ours, null when none answered.</param>
 /// <param name="Heard">Whether the services told what the server is: they answered, or their port refused the
 /// connection; a timeout, a name or TLS that failed and an error of the server tell nothing.</param>
-public sealed record HelloReply(ServerOffer? Offer, bool Heard);
+public sealed record HelloReply(ServerOffer? Offer, bool Heard, string Fault = "");
 
 /// <summary>
 /// Asks the services of a server what it offers the client holding a config.
@@ -58,16 +59,45 @@ public static class ServerHello
 
         if (!Curve25519.IsKey(point.PrivateKey) || !Curve25519.IsKey(point.ServerKey))
         {
-            return new HelloReply(null, false);
+            return new HelloReply(null, false, "hello-auth");
         }
 
-        using var handler = new SocketsHttpHandler { ConnectTimeout = timeout, UseProxy = false };
-        if (connect is not null)
+        var origin = new Uri(Origin(point));
+        if (origin.Scheme != "https" && !(point.InsideTunnel && origin.Scheme == "http")
+            || origin.UserInfo.Length > 0 || origin.Query.Length > 0 || origin.Fragment.Length > 0)
         {
-            handler.ConnectCallback = connect;
+            throw new TransportProxyFault("proxy-service-unavailable");
         }
 
-        handler.SslOptions.RemoteCertificateValidationCallback = Presented;
+        var tlsOptions = ProxyTls.Options(point.TlsName.Length > 0 ? point.TlsName : origin.IdnHost, point.TlsPin);
+        var address = new UriBuilder("http", origin.IdnHost, origin.Port, Path).Uri;
+        using var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = timeout, UseProxy = false, AllowAutoRedirect = false,
+            ConnectCallback = async (context, token) =>
+            {
+                using var pending = CancellationTokenSource.CreateLinkedTokenSource(token, ct);
+                var connection = connect is null
+                    ? await ConnectAsync(context.DnsEndPoint, pending.Token).ConfigureAwait(false)
+                    : await connect(context, pending.Token).ConfigureAwait(false);
+                if (origin.Scheme == "http")
+                {
+                    return connection;
+                }
+
+                var tls = new SslStream(connection, leaveInnerStreamOpen: false);
+                try
+                {
+                    await tls.AuthenticateAsClientAsync(tlsOptions, pending.Token).ConfigureAwait(false);
+                    return tls;
+                }
+                catch
+                {
+                    await tls.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+            },
+        };
         using var client = new HttpClient(handler) { Timeout = timeout };
         var heard = false;
         try
@@ -77,32 +107,38 @@ public static class ServerHello
             {
                 var token = ServiceToken.Make(point.PrivateKey, point.ServerKey, time);
                 using var body = new StringContent(ServiceToken.Hello(token, point), Encoding.UTF8, "application/json");
-                using var response = await client.PostAsync(Origin(point) + Path, body, ct).ConfigureAwait(false);
+                using var response = await client.PostAsync(address, body, ct).ConfigureAwait(false);
                 if ((int)response.StatusCode >= 500)
                 {
-                    return new HelloReply(null, false);
+                    return new HelloReply(null, false, "hello-unavailable");
                 }
 
                 heard = true;
                 var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    return new HelloReply(Opened(point, token, bytes), true);
+                    var offer = Opened(point, token, bytes);
+                    return new HelloReply(offer, true, offer is { Ours: true } ? "" : "hello-bad-answer");
                 }
 
-                if (Clock(response.StatusCode, bytes) is not { } server)
+                if (ClockOrNone(response.StatusCode, bytes) is not { } server)
                 {
-                    break;
+                    return new HelloReply(null, true, response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                        ? "hello-auth" : "hello-bad-answer");
                 }
 
                 time = server;
             }
 
-            return new HelloReply(null, true);
+            return new HelloReply(null, true, "hello-auth");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex) when (Refused(ex))
         {
-            return new HelloReply(null, heard || Closed(ex));
+            return new HelloReply(null, heard || Closed(ex), Failure(ex));
         }
     }
 
@@ -123,9 +159,20 @@ public static class ServerHello
         return string.Create(CultureInfo.InvariantCulture, $"https://{host}:{point.Port}");
     }
 
-    // Takes any certificate the services present: the token proves the client and the answer is sealed for it.
-    private static bool Presented(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors) =>
-        certificate is not null;
+    private static async ValueTask<Stream> ConnectAsync(DnsEndPoint endpoint, CancellationToken ct)
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            await socket.ConnectAsync(endpoint, ct).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
 
     // Opens a sealed answer and reads the offer in it.
     private static ServerOffer? Opened(ServiceTarget point, ServiceProof token, byte[] bytes)
@@ -147,6 +194,19 @@ public static class ServerHello
     }
 
     // Reads the clock of a server that refused a token for its time.
+    private static long? ClockOrNone(HttpStatusCode status, byte[] bytes)
+    {
+        try
+        {
+            return Clock(status, bytes);
+        }
+        catch (JsonException ex)
+        {
+            System.Diagnostics.Trace.TraceError("{0}", ex);
+            return null;
+        }
+    }
+
     private static long? Clock(HttpStatusCode status, byte[] bytes)
     {
         if (status != HttpStatusCode.Forbidden)
@@ -183,7 +243,26 @@ public static class ServerHello
     // Tells whether a failure means the services answered nothing of ours.
     private static bool Refused(Exception ex) =>
         ex is HttpRequestException or IOException or SocketException or OperationCanceledException
-            or JsonException or FormatException or ArgumentException or InvalidOperationException or NotSupportedException or UriFormatException;
+            or JsonException or FormatException or ArgumentException or InvalidOperationException or NotSupportedException or UriFormatException or AuthenticationException;
+
+    // Names a failed hello stage.
+    private static string Failure(Exception ex)
+    {
+        for (var inner = ex; inner is not null; inner = inner.InnerException)
+        {
+            if (inner is AuthenticationException)
+            {
+                return "hello-tls";
+            }
+        }
+
+        return ex switch
+        {
+            OperationCanceledException => "hello-timeout",
+            JsonException or FormatException or ArgumentException or InvalidOperationException => "hello-bad-answer",
+            _ => "hello-no-answer",
+        };
+    }
 }
 
 /// <summary>

@@ -3,6 +3,7 @@ using System.Globalization;
 using AmneziaGeo.Decl;
 using AmneziaGeo.Ipc;
 using AmneziaGeo.Localization;
+using AmneziaGeo.Ui.Controls;
 using AmneziaGeo.Ui.Services;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -479,12 +480,6 @@ internal partial class RoutingViewModel : ViewModelBase
 
     // Идёт ли пересборка списка шаблонов.
     private bool _fillingTemplates;
-
-    /// <summary>
-    /// Добавлять ли к набору блокировку рекламы.
-    /// </summary>
-    [ObservableProperty]
-    private bool _presetAds;
 
     /// <summary>
     /// Whether a live camera QR scanner is available on this platform.
@@ -1484,6 +1479,8 @@ internal partial class RoutingViewModel : ViewModelBase
         }
 
         var present = entries.Select(e => e.Id).ToHashSet();
+        holdOrder |= ListReorder<RoutingListSummaryViewModel>.IsPreviewing(RoutingLists)
+            && present.Count == RoutingLists.Count && RoutingLists.All(row => present.Contains(row.Id));
         for (var i = RoutingLists.Count - 1; i >= 0; i--)
         {
             if (!present.Contains(RoutingLists[i].Id))
@@ -1879,7 +1876,6 @@ internal partial class RoutingViewModel : ViewModelBase
             editor.Name = UniqueName.Resolve(item.Name, RoutingLists.Select(row => row.Name));
             FillBucket(editor.ProxyRules, RoutingPresets.Rules(preset.Proxy, _presetRegions));
             FillBucket(editor.DirectRules, RoutingPresets.Rules(preset.Direct, _presetRegions));
-            FillBucket(editor.BlockRules, PresetAds ? [RoutingPresets.AdsRule] : []);
 
             if (preset.LocalSubnets)
             {

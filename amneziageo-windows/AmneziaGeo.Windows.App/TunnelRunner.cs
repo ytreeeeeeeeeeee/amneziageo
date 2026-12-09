@@ -121,7 +121,17 @@ internal sealed class TunnelRunner(
 
         try
         {
+            if (turn.Held)
+            {
+                routes.RestoreHostRoutes(name);
+                await RoutingCacheRepair.ApplyAsync(store, name).ConfigureAwait(false);
+            }
+
             await RunInnerAsync(name);
+        }
+        catch (OperationCanceledException ex)
+        {
+            logger.LogInformation(ex, "{Name}: tunnel startup was cancelled", name);
         }
         catch (Exception ex)
         {
@@ -140,6 +150,15 @@ internal sealed class TunnelRunner(
             }
 
             throw;
+        }
+        finally
+        {
+            if (turn.Held)
+            {
+                routes.RestoreHostRoutes(name);
+            }
+
+            await RunningTransportState.ClearAsync(store, name, logger).ConfigureAwait(false);
         }
     }
 
@@ -175,55 +194,33 @@ internal sealed class TunnelRunner(
         var duties = TunnelDuties.Parse(await store.GetSettingAsync(TunnelPaths.DutiesKey(name)));
         _duties = duties;
 
-        // Resolve the WS transport up front; start wstunnel last so a setup failure can't orphan it. The front is
-        // the one the server offered when the agent asked it before this connect, else the one the config names,
-        // else the one of the settings.
-        var transport = await store.GetConfigTransportAsync(name);
+        var transport = await store.GetConfigTransportAsync(name).ConfigureAwait(false);
         var offer = await ServerOfferStore.ReadAsync(store, name, config, CancellationToken.None).ConfigureAwait(false);
-        var front = transport?.UseWebSocket == true ? WsEndpoint.Of(config, offer, transport) : null;
-        var useWebSocket = front is not null;
-        if (transport?.UseWebSocket == true && front is null)
+        var selectedProxy = await ResolveProxyAsync(name).ConfigureAwait(false);
+        await RunningTransportState.WriteAsync(store, name, RunningTransportProxy.From(selectedProxy, original), logger).ConfigureAwait(false);
+        var useCarrier = selectedProxy is not null;
+        var front = selectedProxy?.Record.Proxy.Transport == "websocket" ? WsEndpoint.From(selectedProxy) : default(WsEndpoint?);
+        var legacyCarrier = front is not null && selectedProxy!.Record.Legacy && front.Value.Pin.Length == 0
+            && (front.Value.ServerName.Length == 0 || string.Equals(front.Value.ServerName, front.Value.Host, StringComparison.OrdinalIgnoreCase))
+            && File.Exists(TunnelPaths.WsTunnelExe());
+        var dialKey = TunnelPaths.DialEndpointKey(name);
+        var dial = await store.GetSettingAsync(dialKey).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(dial))
         {
-            logger.LogWarning("{Name} asks for the websocket carrier but its server offers no front; connecting over plain UDP instead, which a filtering provider may block", name);
+            await store.RemoveSettingAsync(dialKey).ConfigureAwait(false);
         }
 
+        var wsServerIp = useCarrier
+            ? await DialAddressAsync(selectedProxy!.Record.Proxy.Host, dial).ConfigureAwait(false)
+                ?? throw new ConnectFailureException(ConnectFailureReason.UnderlayUnreachable, "The selected proxy has no reachable address.")
+            : null;
         var effectiveMtu = MtuPlan.ResolveForLink(transport, config);
-        string? wsHost = null;
-        var wsPort = 0;
-        var wsTargetPort = 0;
-        var wsPathPrefix = string.Empty;
-        var wsCredentials = string.Empty;
-        var wsOffered = false;
-        IPAddress? wsServerIp = null;
-        if (useWebSocket)
+        if (selectedProxy is not null)
         {
-            var parsed = ParseEndpoint(WgConfigEditor.GetEndpoint(config));
-            if (parsed is null)
-            {
-                logger.LogWarning("{Name} asks for the websocket carrier but its Endpoint is missing or malformed; connecting over plain UDP instead, which a filtering provider may block", name);
-                useWebSocket = false;
-            }
-            else
-            {
-                var (_, endpointPort) = parsed.Value;
-                wsTargetPort = endpointPort;
-                wsHost = front!.Value.Host;
-                wsPort = front.Value.Port;
-                wsPathPrefix = front.Value.PathPrefix;
-                wsCredentials = front.Value.Credentials;
-                wsOffered = front.Value.Offered;
-                wsServerIp = ResolveHostV4(wsHost);
-            }
+            logger.LogDebug("{Name}: the tunnel uses {Transport} at {Host}:{Port} for {Target}:{TargetPort}",
+                name, selectedProxy.Record.Proxy.Transport, selectedProxy.Record.Proxy.Host, selectedProxy.Record.Proxy.Port,
+                selectedProxy.TargetHost, selectedProxy.TargetPort);
         }
-
-        if (useWebSocket)
-        {
-            // Log only that a path token is set, never its value - path/credentials are secrets.
-            logger.LogDebug("{Name}: the tunnel will be carried inside a websocket to {Host}:{Port} (path token set: {HasPath}) and handed to port {Target} on the server",
-                name, wsHost, wsPort, wsPathPrefix.Length > 0, wsTargetPort);
-        }
-
-        WsTunnelTransport? wsTransport = null;
 
         var geo = await store.GetActiveTunnelGeoAsync(name);
         // The ranges of this tunnel's share, cut around the networks this machine stands in.
@@ -298,19 +295,17 @@ internal sealed class TunnelRunner(
         // AAAA is answered NODATA so clients fall back to A, and the adapter carries no IPv6 address or routes.
         // A partial dual stack would open a v6 leak/blackhole, so the whole v6 path is gated on this one flag.
         // The config owns this because the server behind it may or may not have an IPv6 address.
-        var stripV6 = !(transport?.UseIpv6 ?? false);
+        var stripV6 = !Ipv6Plan.Enabled(transport, original);
 
         // Domain tracking in split mode, and on a tunnel of the set that carries only what names it: there the
         // full tunnel belongs to another one, and a name its own rule matched reaches it by route alone.
         var trackDomains = domains.Count > 0 && (geoSplit || !duties.CarriesDefault);
 
         // App tracking only in split mode.
-        var trackApps = geoSplit && (apps.Count > 0 || namesApps);
+        var trackApps = geoSplit;
 
         // The applications the list keeps direct leave past the tunnel that carries the machine.
-        IReadOnlyList<string> passApps = !geoSplit && duties.CarriesDefault ? activeList?.DirectApps ?? [] : [];
-        var passNames = !geoSplit && duties.CarriesDefault && namesApps;
-        _appRole = geoSplit ? RouteRole.Proxy : duties.CarriesDefault ? RouteRole.Direct : (RouteRole?)null;
+        var passApps = (geoSplit || duties.CarriesDefault ? activeList?.DirectApps : null) ?? Array.Empty<string>();
 
         var appSettings = await settings.LoadAsync();
 
@@ -324,8 +319,8 @@ internal sealed class TunnelRunner(
         var tunnelResolver = vpnDns.Network && lanResolvers.Count > 0 ? lanResolvers : echoes;
         // Resolvers take this tunnel only while it looks names up itself; the ones of the network never do.
         var routedResolvers = vpnDns.Network
-            ? RoutedResolvers(echoes, false, false, useWebSocket)
-            : RoutedResolvers(tunnelResolver, duties.HoldsResolver, trackDomains, useWebSocket);
+            ? RoutedResolvers(echoes, false, false, useCarrier)
+            : RoutedResolvers(tunnelResolver, duties.HoldsResolver, trackDomains, useCarrier);
         if (vpnDns.Network)
         {
             logger.LogInformation("{Name}: the names through the tunnel are asked of the network of this machine, {Resolvers}, past the tunnel", name, string.Join(", ", tunnelResolver));
@@ -373,9 +368,7 @@ internal sealed class TunnelRunner(
 
         // Inbound access: the ranges traffic may arrive from ride along with the resolver infrastructure, so the
         // tunnel accepts them and the answers go back the same way. Off by default, and never in the reconcilable set.
-        IReadOnlyList<string> inboundRoutes = transport?.AllowInbound == true
-            ? TunnelInbound.Ranges(WgConfigEditor.GetAddresses(config), WgConfigEditor.GetAllowedIps(config), transport.InboundNetwork)
-            : [];
+        var inboundRoutes = TunnelInbound.Of(config, transport, offer);
         IReadOnlyList<string> inboundAddresses = inboundRoutes.Count > 0
             ? TunnelInbound.Hosts(WgConfigEditor.GetAddresses(config))
             : [];
@@ -477,7 +470,7 @@ internal sealed class TunnelRunner(
             // v4-only tunnel: strip IPv6 routes and the IPv6 interface Address so the adapter is purely v4
             // (a dangling v6 adapter address with no v6 routes is exactly the blackhole this mode avoids).
             allowedIps = [.. allowedIps.Where(a => !a.Contains(':'))];
-            config = WgConfigEditor.StripIpv6Addresses(config);
+            config = Ipv6Plan.ForTunnel(config, false);
         }
 
         // Split /0 into /1 halves so the engine's blanket kill-switch isn't armed.
@@ -498,8 +491,8 @@ internal sealed class TunnelRunner(
         }
 
         config = WgConfigEditor.ApplyAllowedIps(config, allowedIps);
-        logger.LogDebug("{Name}: the tunnel will accept {Count} address range(s), packet size {Mtu}, carried in a websocket: {Ws} [{Elapsed} ms in]",
-            name, allowedIps.Count, effectiveMtu, useWebSocket, connectSw.ElapsedMilliseconds);
+        logger.LogDebug("{Name}: the tunnel will accept {Count} address range(s), packet size {Mtu}, carried by a transport proxy: {Carrier} [{Elapsed} ms in]",
+            name, allowedIps.Count, effectiveMtu, useCarrier, connectSw.ElapsedMilliseconds);
 
         // All-UDP catch-all (split-only); from the routing list or the global setting.
         var allUdp = TakesAllUdp(geoSplit, duties.CarriesDefault, routingSettings?.AllUdp, appSettings.TunnelAllUdp);
@@ -542,29 +535,31 @@ internal sealed class TunnelRunner(
         {
             logger.LogInformation("names ending in {Suffixes} belong to your own network, so they keep resolving there and never go through the tunnel", string.Join(", ", exclusionDomains.Skip(parsedExclusionDomains.Count)));
         }
-        // Resolve the wstunnel host via the LAN resolver - the tunnel isn't up yet.
-        if (useWebSocket && wsHost is not null && !IPAddress.TryParse(wsHost, out _))
+        // Keeps the proxy name on the physical resolver.
+        if (selectedProxy is not null && !IPAddress.TryParse(selectedProxy.Record.Proxy.Host, out _))
         {
-            exclusionDomains.Add(wsHost);
+            exclusionDomains.Add(selectedProxy.Record.Proxy.Host);
         }
 
         // Plain-UDP endpoint: pin it to an IP resolved via the still-clean LAN resolver so the engine does no
         // DNS at bring-up - full tunnel would otherwise resolve the host through the not-yet-up tunnel and die
         // with "No such host". The stored config keeps the hostname; only this in-memory copy carries the IP.
         // Keep the host on-LAN too, so if it stays a hostname the engine resolves it off-tunnel.
-        if (!useWebSocket && ParseEndpoint(WgConfigEditor.GetEndpoint(config)) is { } endpointParts
-            && !IPAddress.TryParse(endpointParts.Host, out _))
+        var directEndpoint = useCarrier ? null : TunnelEndpoint.Parse(WgConfigEditor.GetEndpoint(config));
+        var directAddress = directEndpoint is { } parsed
+            ? await PinEndpointAsync(name, parsed.Host, dial).ConfigureAwait(false)
+            : null;
+        if (directEndpoint is { } endpointParts && !IPAddress.TryParse(endpointParts.Host, out _))
         {
             if (!exclusionDomains.Contains(endpointParts.Host))
             {
                 exclusionDomains.Add(endpointParts.Host);
             }
 
-            var pinnedIp = await PinEndpointAsync(name, endpointParts.Host);
-            if (pinnedIp is not null)
+            if (directAddress is not null)
             {
-                config = WgConfigEditor.SetEndpoint(config, $"{pinnedIp}:{endpointParts.Port}");
-                logger.LogInformation("the server name {Host} was resolved to {Ip} before the tunnel came up and is held there, so it stays reachable once DNS moves into the tunnel", endpointParts.Host, pinnedIp);
+                config = WgConfigEditor.SetEndpoint(config, new IPEndPoint(directAddress, endpointParts.Port).ToString());
+                logger.LogInformation("the server name {Host} was resolved to {Ip} before the tunnel came up and is held there, so it stays reachable once DNS moves into the tunnel", endpointParts.Host, directAddress);
             }
             else
             {
@@ -574,7 +569,8 @@ internal sealed class TunnelRunner(
 
         // Probe for the underlay hop. Read from the endpoint because it keeps an explicit off-tunnel route, so the
         // lookup still answers with the physical gateway after the tunnel's default halves are installed.
-        var underlayProbe = useWebSocket ? wsServerIp : TunnelEndpoint.Resolve(config);
+        var underlayProbe = wsServerIp ?? directAddress;
+        var routingProbe = underlayProbe?.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.Parse("192.0.2.1") : underlayProbe;
 
         // Bypass floor = the connected subnets, always: a full tunnel with the kill-switch must never
         // blackhole the local LAN, and a split tunnel honours the same manual list. Stored exclusions add to
@@ -644,7 +640,7 @@ internal sealed class TunnelRunner(
             uapi,
             name,
             WgConfigEditor.GetPeerPublicKey(config),
-            () => underlayProbe is null ? (null, 0u) : RouteManager.UnderlayHop(underlayProbe),
+            () => routingProbe is null ? (null, 0u) : routes.EndpointHop(routingProbe),
             killSwitch,
             synReset);
         // The probe attributes each live connection to its process, so a matched app's destination is never taken
@@ -708,7 +704,18 @@ internal sealed class TunnelRunner(
             WgConfigEditor.GetAllowedIps(config));
         // The agent answers the UI from its own process, where these caches do not exist, and a rule change is
         // announced the same way instead of being polled for.
-        _ = Task.Run(() => RuntimeSnapshotPipe.ServeAsync(name, (op, ct) => ServeAsync(op, routing, name, ct), logger, sessionCts.Token));
+        Task<string> HandleRuntimeAsync(string op, CancellationToken ct)
+        {
+            if (op == RuntimeSnapshotPipe.OpCancelStartup)
+            {
+                sessionCts.Cancel();
+                return Task.FromResult("ok");
+            }
+
+            return ServeAsync(op, routing, name, ct);
+        }
+
+        _ = Task.Run(() => RuntimeSnapshotPipe.ServeAsync(name, HandleRuntimeAsync, logger, sessionCts.Token));
         _ = Task.Run(() => routing.RunAsync(sessionCts.Token));
         _ = Task.Run(() => routing.PumpAsync(sessionCts.Token));
         var ranges = routing.RangeCounts;
@@ -735,60 +742,32 @@ internal sealed class TunnelRunner(
             }
         }
 
-        // App matcher, built before the proxy so per-app DNS can consult it: resolves whether a PID belongs to
-        // the app rules. The DNS-Client tracker marks names queried by matched apps for tunnel resolution.
-        AppMatcher? matcher = null;
-        AppDnsTracker? appDns = null;
-        AppDnsTracker? passDns = null;
+        _processImages = new ProcessImages();
+        var matcher = default(AppMatcher);
+        var appDns = default(AppDnsTracker);
+        var passDns = default(AppDnsTracker);
         if (trackApps && tracker is not null)
         {
-            // The image of every program is held from its start, so one that ends before its traffic is decided is
-            // matched by the rules all the same.
-            _processImages = new ProcessImages();
-            var candidate = new AppMatcher(apps, loggerFactory.CreateLogger<AppMatcher>(), _processImages);
-            if (candidate.HasMatchers || namesApps)
-            {
-                matcher = candidate;
-                _appMatcher = candidate;
-                candidate.ReportRuleProblems();
-                appDns = new AppDnsTracker(matcher, loggerFactory.CreateLogger<AppDnsTracker>(), WatchSession.Name(WatchSession.Names, duties.CarriesDefault, TunnelDevice.NameOf(name)));
-                // A matched app's destination is dropped before anything observes it, so the drop itself is where
-                // the app rule has to be applied: its remotes take the tunnel instead of a permit.
-                routing.SetAppMatch(matcher.MatchesDevicePath);
-                // The same rule over the connection table: a half-open attempt is seen there whether or not the
-                // firewall reported its drop, and one already permitted outside is moved back onto the tunnel.
-                liveDestinations.SetAppMatch(matcher.MatchPids);
-            }
-            else
-            {
-                _processImages = null;
-            }
+            matcher = new AppMatcher(apps, loggerFactory.CreateLogger<AppMatcher>(), _processImages);
+            _appMatcher = matcher;
+            matcher.ReportRuleProblems();
+            appDns = new AppDnsTracker(matcher, loggerFactory.CreateLogger<AppDnsTracker>(), WatchSession.Name(WatchSession.Names, duties.CarriesDefault, TunnelDevice.NameOf(name)));
+            routing.SetAppMatch(matcher.MatchesDevicePath);
+            liveDestinations.SetAppMatch(matcher.MatchPids);
         }
-        else if (passApps.Count > 0 || passNames)
+
+        if (geoSplit || duties.CarriesDefault)
         {
-            _processImages = new ProcessImages();
-            var candidate = new AppMatcher(passApps, loggerFactory.CreateLogger<AppMatcher>(), _processImages, past: true);
-            if (candidate.HasMatchers || passNames)
-            {
-                matcher = candidate;
-                _appMatcher = candidate;
-                candidate.ReportRuleProblems();
-                // The cache takes the claim of such an application from a dropped packet, from the connection table
-                // and from the connection events alike, and what the application opened through the tunnel before
-                // its route stood is closed, so it opens again past the tunnel.
-                routing.SetAppMatch(matcher.MatchesDevicePath);
-                liveDestinations.SetAppMatch(matcher.MatchPids);
-                routing.AppDestination += address => synReset.AbortOwnedThroughTunnel([address], candidate.MatchPids);
-                // The ask of such an application is reported as it looks a name up, so the answer routes the name's
-                // addresses past the tunnel before the application opens them.
-                passDns = new AppDnsTracker(candidate, loggerFactory.CreateLogger<AppDnsTracker>(), WatchSession.Name(WatchSession.Names, duties.CarriesDefault, TunnelDevice.NameOf(name)), past: true);
-                logger.LogInformation("{Name}: {Count} rule(s) keep applications past the tunnel: each address one of them opens takes a route of its own while it is in use, and that route holds for every program of this machine", name, passApps.Count);
-            }
-            else
-            {
-                _processImages = null;
-            }
+            var directMatcher = new AppMatcher(passApps, loggerFactory.CreateLogger<AppMatcher>(), _processImages, past: true);
+            _directAppMatcher = directMatcher;
+            directMatcher.ReportRuleProblems();
+            routing.SetDirectAppMatch(directMatcher.MatchesDevicePath);
+            liveDestinations.SetDirectAppMatch(directMatcher.MatchPids);
+            routing.AppDestination += address => synReset.AbortOwnedThroughTunnel([address], directMatcher.MatchPids);
+            passDns = new AppDnsTracker(directMatcher, loggerFactory.CreateLogger<AppDnsTracker>(), WatchSession.Name(WatchSession.Names + "-direct", duties.CarriesDefault, TunnelDevice.NameOf(name)), past: true);
         }
+
+        _blockAppMatcher = new AppMatcher(ApplicationRules(activeList, RouteRole.Block), loggerFactory.CreateLogger<AppMatcher>(), _processImages);
 
         // Sessions of the named applications are taken onto an adapter of their own, where each is decided knowing
         // which program opened it. A routing table names no program, so this is the only place the rule can hold
@@ -812,7 +791,7 @@ internal sealed class TunnelRunner(
                 keptOut,
                 effectiveMtu,
                 loggerFactory.CreateLogger<AppGateway>());
-            if (_appGateway is not null && WgConfigEditor.GetPeerPublicKey(config) is { } carrier)
+            if (_appGateway is not null && WgConfigEditor.GetPeerPublicKey(config) is { } peerKey)
             {
                 // A session taken onto the adapter leaves through the tunnel without the cache having decided its
                 // address first, so the peer has to accept what was never advertised for it. The engine answers only
@@ -823,7 +802,7 @@ internal sealed class TunnelRunner(
                     {
                         try
                         {
-                            uapi.AddAllowedIps(TunnelDevice.NameOf(name), carrier, ["0.0.0.0/0"]);
+                            uapi.AddAllowedIps(TunnelDevice.NameOf(name), peerKey, ["0.0.0.0/0"]);
                             logger.LogInformation("{Name}: the peer carries every destination while the applications ride their own adapter", name);
                             return;
                         }
@@ -939,11 +918,11 @@ internal sealed class TunnelRunner(
         if (proxy is not null && duties.CarriesDefault)
         {
             var outbound = new NamedProxyOutbound(proxy, substituted, TunnelInterface,
-                () => underlayProbe is null ? 0u : RouteManager.UnderlayHop(underlayProbe).InterfaceIndex,
+                () => routingProbe is null ? 0u : routes.EndpointHop(routingProbe).InterfaceIndex,
                 loggerFactory.CreateLogger<NamedProxyOutbound>());
             substituted.Added += Admit;
             proxy.SetSubstituted(substituted);
-            var gateway = new HotspotGateway(proxy, routes, firewall, outbound, effectiveMtu, routing.Note, loggerFactory.CreateLogger<HotspotGateway>(), substituted);
+            var gateway = new HotspotGateway(name, proxy, routes, firewall, outbound, effectiveMtu, routing.Note, loggerFactory.CreateLogger<HotspotGateway>(), substituted);
             sessionCts.Token.Register(gateway.Dispose);
             _ = Task.Run(() => gateway.RunAsync(sessionCts.Token));
         }
@@ -1074,7 +1053,7 @@ internal sealed class TunnelRunner(
             name, endpoint?.ToString() ?? "none", excluded, lanExcluded, connectSw.ElapsedMilliseconds);
 
         // The servers of the other VPNs stay reachable past this tunnel, like its own.
-        otherVpns?.Probe(underlayProbe);
+        otherVpns?.Probe(routingProbe);
         otherVpns?.Square();
 
         // The rule takes the ranges the tunnel carries, so the address of the machine is open to them alone.
@@ -1084,9 +1063,10 @@ internal sealed class TunnelRunner(
         // The signal of the server reaches the port the agent listens on, from the server alone.
         var signalOpened = signal is not null && InboundFirewall.AllowSignal(name, signal, logger);
 
-        // Whitelist wstunnel under the kill-switch.
-        var underlayAppPath = useWebSocket ? TunnelPaths.WsTunnelExe() : null;
-        _ = Task.Run(() => ArmFirewallAsync(name, killSwitch, !stripV6, underlayAppPath, bypassCidrs, peers, endpoint, routing, transport?.AllowInbound != true, signal, otherVpns, sessionCts.Token));
+        // Permits the selected carrier executable.
+        var underlayAppPath = selectedProxy?.Record.Proxy.Transport is "http" or "xhttp" or "quic" ? XHttpProcess.ExecutablePath
+            : legacyCarrier ? TunnelPaths.WsTunnelExe() : useCarrier ? Environment.ProcessPath : null;
+        _ = Task.Run(() => ArmFirewallAsync(name, killSwitch, !stripV6, underlayAppPath, bypassCidrs, peers, endpoint, routing, inboundRoutes.Count == 0, signal, otherVpns, sessionCts.Token));
 
         // Re-flush after the adapter appears to drop bring-up-window poison.
         if (applied)
@@ -1108,7 +1088,8 @@ internal sealed class TunnelRunner(
                 address => substituted.Contains(address) || routes.HeldByAnother(address, TunnelInterface()),
                 Addresses([.. localResolver, .. lanResolvers]),
                 WatchSession.Name(WatchSession.Flows, duties.CarriesDefault, TunnelDevice.NameOf(name)),
-                address => routes.HolderOf(address, TunnelInterface()) is { } holder ? peers.FirstOrDefault(peer => routes.FindTunnelIndex(peer) == holder) : null);
+                address => routes.HolderOf(address, TunnelInterface()) is { } holder ? peers.FirstOrDefault(peer => routes.FindTunnelIndex(peer) == holder) : null,
+                _directAppMatcher, routing is null ? null : routing.NoteDirectApplication);
             flows = flowTracker;
             // A released destination must lose its dedupe record too, or the next packet to it is skipped and the
             // route never comes back.
@@ -1116,60 +1097,73 @@ internal sealed class TunnelRunner(
             _ = Task.Run(() => flowTracker.RunAsync(sessionCts.Token));
         }
 
-        // Start wstunnel last so a failure can't orphan it.
-        if (useWebSocket)
-        {
-            wsTransport = await WsTunnelTransport.StartAsync(wsHost!, wsPort, wsTargetPort, wsPathPrefix, wsCredentials,
-                wsOffered ? ServiceToken.HeaderOf(config) : null, TunnelPaths.WsHeadersFile(name),
-                line => RecordRejection(name, line), (dialed, stop) => MovedFrontAsync(name, original, dialed, stop),
-                loggerFactory.CreateLogger<WsTunnelTransport>(), CancellationToken.None);
-            if (wsTransport is null)
-            {
-                throw new ConnectFailureException(ConnectFailureReason.UnderlayUnreachable, $"WebSocket transport (wstunnel) failed to start for {name}");
-            }
-
-            config = WgConfigEditor.SetEndpoint(config, $"127.0.0.1:{wsTransport.LocalPort}");
-            logger.LogInformation("{Name}: the websocket carrier is up and the tunnel now dials it locally on port {Port}, so to the provider this looks like ordinary web traffic", name, wsTransport.LocalPort);
-        }
-
-        config = WgConfigEditor.SetMtu(config, effectiveMtu);
-        // Keep the peer handshake/NAT state warm so a lossy underlay doesn't let the session age out into a
-        // forced re-dial; only injected when the imported config didn't already specify its own keepalive.
-        config = WgConfigEditor.EnsurePersistentKeepalive(config, DefaultKeepaliveSeconds);
-        logger.LogInformation("{Name}: packet size set to {Mtu} and a keepalive every {Keepalive}s, so a quiet link is not dropped by the provider", name, effectiveMtu, DefaultKeepaliveSeconds);
-
-        // Leaves out the fields the engine has no parser for.
-        config = WgConfigEditor.RemoveInterfaceFields(config, WireGuardEngine.UnknownFields, out var unknown);
-        if (unknown.Count > 0)
-        {
-            logger.LogWarning("{Name}: the tunnel engine of this build does not know {Fields}, so they were left out of the config it is given; a server that requires them will not answer", name, string.Join(", ", unknown));
-        }
-
-        // A carrier that stops carrying leaves the session standing, so the link is measured from inside the tunnel
-        // and the carrier re-dialled on what the echoes say - the tunnel, its routes and its DNS all stay up.
-        if (wsTransport is not null)
-        {
-            // The config's own DNS is gone from it by now, so the resolvers come from what was read out of it
-            // earlier: those are the addresses the tunnel is given routes to, and an echo needs one of them.
-            var probe = new LinkLossProbe(LinkLossProbe.Targets(WgConfigEditor.GetAddresses(config), echoes), CarrierWatchdog.EchoIntervalMs, echo: TunnelEcho.From(WgConfigEditor.GetAddresses(config)));
-            var watchdog = new CarrierWatchdog(wsTransport, uapi, probe, name, loggerFactory.CreateLogger<CarrierWatchdog>());
-            _ = Task.Run(() => probe.RunAsync(sessionCts.Token));
-            _ = Task.Run(() => watchdog.RunAsync(sessionCts.Token));
-        }
-
-        logger.LogInformation("{Name}: everything is prepared in {Elapsed} ms, starting the tunnel", name, connectSw.ElapsedMilliseconds);
-        var adapterAddresses = TunnelAddressCheck.Expected(WgConfigEditor.GetAddresses(config));
-        routes.LeaveToSystem(adapterAddresses);
-        _ = Task.Run(() => TunnelAddressCheck.RunAsync(name, TunnelDevice.NameOf(name), adapterAddresses, logger, sessionCts.Token), CancellationToken.None);
-
+        var carrier = default(TransportCarrier);
+        var blockRefresh = Task.CompletedTask;
         try
         {
-            WireGuardEngine.RunTunnelService(config, TunnelDevice.NameOf(name));
-            await ReportEngineExitAsync(name).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not ConnectFailureException)
-        {
-            throw new ConnectFailureException(ConnectFailureReason.AdapterStartFailed, ex.Message, ex);
+            if (endpoint?.AddressFamily == AddressFamily.InterNetworkV6 && !excluded)
+            {
+                throw new ConnectFailureException(ConnectFailureReason.UnderlayUnreachable, "The IPv6 endpoint has no route beside the tunnel.");
+            }
+
+            if (!firewall.BlockApplications(_blockAppMatcher.FilterTargets()))
+            {
+                throw new InvalidOperationException("Application blocking rules could not be applied");
+            }
+
+            blockRefresh = RefreshApplicationBlocksAsync(_blockAppMatcher, sessionCts.Token);
+            carrier = await StartCarrierAsync(name, selectedProxy, front, wsServerIp, legacyCarrier, config, original, sessionCts.Token).ConfigureAwait(false);
+            var wsTransport = carrier?.Legacy;
+            if (carrier is not null)
+            {
+                config = WgConfigEditor.SetEndpoint(config, $"127.0.0.1:{carrier.LocalPort}");
+                logger.LogInformation("{Name}: the transport carrier listens locally on port {Port}", name, carrier.LocalPort);
+                if (carrier.XHttp is { } xhttp)
+                {
+                    _ = WatchXHttpAsync(name, xhttp, sessionCts.Token);
+                }
+            }
+
+            config = WgConfigEditor.SetMtu(config, effectiveMtu);
+            // Keep the peer handshake/NAT state warm so a lossy underlay doesn't let the session age out into a
+            // forced re-dial; only injected when the imported config didn't already specify its own keepalive.
+            config = WgConfigEditor.EnsurePersistentKeepalive(config, DefaultKeepaliveSeconds);
+            logger.LogInformation("{Name}: packet size set to {Mtu} and a keepalive every {Keepalive}s, so a quiet link is not dropped by the provider", name, effectiveMtu, DefaultKeepaliveSeconds);
+
+            // Leaves out the fields the engine has no parser for.
+            config = WgConfigEditor.RemoveInterfaceFields(config, WireGuardEngine.UnknownFields, out var unknown);
+            if (unknown.Count > 0)
+            {
+                logger.LogWarning("{Name}: the tunnel engine of this build does not know {Fields}, so they were left out of the config it is given; a server that requires them will not answer", name, string.Join(", ", unknown));
+            }
+
+            // A carrier that stops carrying leaves the session standing, so the link is measured from inside the tunnel
+            // and the carrier re-dialled on what the echoes say - the tunnel, its routes and its DNS all stay up.
+            if (wsTransport is not null)
+            {
+                // The config's own DNS is gone from it by now, so the resolvers come from what was read out of it
+                // earlier: those are the addresses the tunnel is given routes to, and an echo needs one of them.
+                var probe = new LinkLossProbe(LinkLossProbe.Targets(WgConfigEditor.GetAddresses(config), echoes), CarrierWatchdog.EchoIntervalMs, echo: TunnelEcho.From(WgConfigEditor.GetAddresses(config)));
+                var watchdog = new CarrierWatchdog(wsTransport, uapi, probe, name, loggerFactory.CreateLogger<CarrierWatchdog>());
+                _ = Task.Run(() => probe.RunAsync(sessionCts.Token));
+                _ = Task.Run(() => watchdog.RunAsync(sessionCts.Token));
+            }
+
+            logger.LogInformation("{Name}: everything is prepared in {Elapsed} ms, starting the tunnel", name, connectSw.ElapsedMilliseconds);
+            var adapterAddresses = TunnelAddressCheck.Expected(WgConfigEditor.GetAddresses(config));
+            routes.LeaveToSystem(adapterAddresses);
+            _ = Task.Run(() => TunnelAddressCheck.RunAsync(name, TunnelDevice.NameOf(name), adapterAddresses, logger, sessionCts.Token), CancellationToken.None);
+
+            try
+            {
+                sessionCts.Token.ThrowIfCancellationRequested();
+                WireGuardEngine.RunTunnelService(config, TunnelDevice.NameOf(name));
+                await ReportEngineExitAsync(name).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not (ConnectFailureException or OperationCanceledException))
+            {
+                throw new ConnectFailureException(ConnectFailureReason.AdapterStartFailed, ex.Message, ex);
+            }
         }
         finally
         {
@@ -1185,6 +1179,8 @@ internal sealed class TunnelRunner(
                 _appGateway?.Dispose();
                 _appGateway = null;
                 _appMatcher = null;
+                _directAppMatcher = null;
+                _blockAppMatcher = null;
                 _processImages = null;
             });
             if (routing is not null)
@@ -1200,11 +1196,12 @@ internal sealed class TunnelRunner(
                 // The queued withdrawals go with the device, which closed with the service.
                 uapi.DropWithdrawals();
             });
+            await cleanup.RunAsync("the application block refresh", () => blockRefresh).ConfigureAwait(false);
             cleanup.Run("the firewall protection", firewall.Disable);
 
-            if (wsTransport is not null)
+            if (carrier is not null)
             {
-                await cleanup.RunAsync("the websocket carrier", async () => await wsTransport.DisposeAsync());
+                await cleanup.RunAsync("the transport carrier", () => carrier.DisposeAsync().AsTask()).ConfigureAwait(false);
             }
 
             if (applied)
@@ -1253,6 +1250,190 @@ internal sealed class TunnelRunner(
             }
 
             cleanup.Done();
+        }
+    }
+
+    private async Task<ResolvedTransportProxy?> ResolveProxyAsync(string name)
+    {
+        try
+        {
+            var catalog = TransportProxyCatalog.For(store);
+            var payload = await store.GetSettingAsync(TunnelPaths.ProxyAttemptKey(name)).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(payload) && System.Text.Json.JsonSerializer.Deserialize<ProxyReference>(payload) is { } reference)
+            {
+                return await catalog.ResolveCandidateAsync(name, reference).ConfigureAwait(false);
+            }
+
+            return await catalog.ResolveAsync(name).ConfigureAwait(false);
+        }
+        catch (TransportProxyFault ex)
+        {
+            throw new ConnectFailureException(ProxyFailureReason(ex.Code), ex.Message, ex);
+        }
+    }
+
+    private async Task<TransportCarrier?> StartCarrierAsync(string name, ResolvedTransportProxy? selected, WsEndpoint? front,
+        IPAddress? address, bool legacy, string config, string original, CancellationToken ct)
+    {
+        if (selected is null)
+        {
+            return null;
+        }
+
+        if (address is null)
+        {
+            throw new ConnectFailureException(ConnectFailureReason.UnderlayUnreachable, "The proxy address is missing.");
+        }
+
+        if (!WsCarrier.LoopbackCarries())
+        {
+            throw new ConnectFailureException(ConnectFailureReason.LoopbackBlocked, "The local UDP carrier is blocked.");
+        }
+
+        if (selected.Record.Proxy.Transport is not ("websocket" or "http" or "xhttp" or "quic"))
+        {
+            throw new ConnectFailureException(ConnectFailureReason.TransportRejected, "proxy-platform-unsupported");
+        }
+
+        try
+        {
+            await TransportProxyProbes.EnsureTargetAsync(selected, address, ct).ConfigureAwait(false);
+        }
+        catch (TransportProxyFault ex)
+        {
+            throw new ConnectFailureException(ProxyFailureReason(ex.Code), ex.Message, ex);
+        }
+
+        if (selected.Record.Proxy.Transport is "http" or "xhttp" or "quic")
+        {
+            try
+            {
+                var process = await XHttpProcess.StartTransportAsync(selected, address, ct, Note, Pressure).ConfigureAwait(false);
+                return new TransportCarrier(xhttp: process);
+            }
+            catch (TransportProxyFault ex)
+            {
+                throw new ConnectFailureException(ProxyFailureReason(ex.Code), ex.Message, ex);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
+            {
+                throw new ConnectFailureException(ConnectFailureReason.UnderlayUnreachable, "The transport proxy carrier did not start.", ex);
+            }
+        }
+
+        if (front is not { } named)
+        {
+            throw new ConnectFailureException(ConnectFailureReason.TransportRejected, "The selected proxy transport is unsupported.");
+        }
+
+        var token = named.Offered ? ServiceToken.HeaderOf(config) : null;
+        if (legacy)
+        {
+            var carried = await WsTunnelTransport.StartAsync(named.Host, named.Port, selected.TargetPort, named.PathPrefix, named.Credentials,
+                token, TunnelPaths.WsHeadersFile(name), line => RecordRejection(name, line),
+                (dialed, stop) => MovedFrontAsync(name, original, dialed, stop), loggerFactory.CreateLogger<WsTunnelTransport>(), ct, address).ConfigureAwait(false);
+            return carried is null
+                ? throw new ConnectFailureException(ConnectFailureReason.UnderlayUnreachable, "The WebSocket carrier did not start.")
+                : new TransportCarrier(legacy: carried);
+        }
+
+        var probe = await WsCarrier.ProbeAsync(named, address, selected.TargetPort, token, null, ct).ConfigureAwait(false);
+        if (probe.Outcome != WsFrontOutcome.Ok)
+        {
+            var reason = probe.Outcome == WsFrontOutcome.Tls ? ConnectFailureReason.TransportRejected
+                : probe.Outcome == WsFrontOutcome.Refused ? ProxyFailureReason(WsCarrier.RefusalFault(probe.Detail))
+                : ConnectFailureReason.UnderlayUnreachable;
+            throw new ConnectFailureException(reason, $"The WebSocket carrier did not connect: {probe.Outcome}.");
+        }
+
+        return new TransportCarrier(websocket: WsCarrier.Start(named, address, selected.TargetPort, token, null, Note));
+
+        void Note(string message, Exception? error)
+        {
+            if (error is not null)
+            {
+                logger.LogWarning(error, "{Name}: {Message}", name, message);
+            }
+            else
+            {
+                logger.LogDebug("{Name}: {Message}", name, message);
+            }
+        }
+
+        void Pressure(XHttpPressure value)
+        {
+            logger.LogWarning("{Name}: Transport proxy UDP {Stage} queue discarded {Packets} packets ({Bytes} bytes); totals {TotalPackets} packets ({TotalBytes} bytes).",
+                name, value.Stage, value.DroppedPackets, value.DroppedBytes, value.TotalPackets, value.TotalBytes);
+        }
+    }
+
+    internal static ConnectFailureReason ProxyFailureReason(string code) => TransportProxyProbes.FailureReason(code);
+
+    private async Task WatchXHttpAsync(string name, XHttpProcess process, CancellationToken ct)
+    {
+        try
+        {
+            var code = await process.Completion.WaitAsync(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            await store.SetSettingAsync(TunnelPaths.ConnectMessageKey(name), $"The transport proxy carrier stopped with exit code {code}.", ct).ConfigureAwait(false);
+            await store.SetSettingAsync(TunnelPaths.ConnectReasonKey(name), ProxyFailureReason(process.FailureCode).ToString(), ct).ConfigureAwait(false);
+            var manager = new ServiceManager();
+            for (var attempt = 0; attempt < 10 && manager.QueryState(name) is not ("STOPPED" or "ABSENT"); attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                manager.StopQuiet(name);
+                await Task.Delay(500, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "{Name}: the stopped transport proxy could not end its tunnel", name);
+        }
+    }
+
+    private sealed class TransportCarrier : IAsyncDisposable
+    {
+        private readonly WsCarrier? _websocket;
+        private readonly object _gate = new();
+        private Task? _stopping;
+        public WsTunnelTransport? Legacy { get; }
+        public XHttpProcess? XHttp { get; }
+        public int LocalPort => Legacy?.LocalPort ?? _websocket?.LocalPort ?? XHttp!.LocalPort;
+
+        /// <summary>
+        /// ctor
+        /// </summary>
+        public TransportCarrier(WsTunnelTransport? legacy = null, WsCarrier? websocket = null, XHttpProcess? xhttp = null)
+        {
+            Legacy = legacy;
+            _websocket = websocket;
+            XHttp = xhttp;
+        }
+
+        /// <inheritdoc/>
+        public ValueTask DisposeAsync()
+        {
+            lock (_gate)
+            {
+                return new ValueTask(_stopping ??= StopAsync());
+            }
+        }
+
+        private async Task StopAsync()
+        {
+            _websocket?.Dispose();
+            if (Legacy is not null)
+            {
+                await Legacy.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (XHttp is not null)
+            {
+                await XHttp.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
@@ -1440,81 +1621,19 @@ internal sealed class TunnelRunner(
         return (cidrs, domains);
     }
 
-    private static (string Host, int Port)? ParseEndpoint(string? endpoint)
-    {
-        if (string.IsNullOrWhiteSpace(endpoint))
-        {
-            return null;
-        }
-
-        var colon = endpoint.LastIndexOf(':');
-        if (colon <= 0 || colon == endpoint.Length - 1)
-        {
-            return null;
-        }
-
-        var host = endpoint[..colon].Trim();
-        if (host.Length == 0
-            || !int.TryParse(endpoint[(colon + 1)..].Trim(), System.Globalization.CultureInfo.InvariantCulture, out var port)
-            || port is < 1 or > 65535)
-        {
-            return null;
-        }
-
-        return (host, port);
-    }
-
-    private static IPAddress? ResolveHostV4(string host)
-    {
-        if (IPAddress.TryParse(host, out var literal))
-        {
-            return literal.AddressFamily == AddressFamily.InterNetwork ? literal : null;
-        }
-
-        try
-        {
-            foreach (var address in Dns.GetHostAddresses(host))
-            {
-                if (address.AddressFamily == AddressFamily.InterNetwork)
-                {
-                    return address;
-                }
-            }
-        }
-        catch (SocketException)
-        {
-        }
-
-        return null;
-    }
-
     // The lookup runs before the process reports itself running, so it is held inside the service manager's
     // patience: a set coming up points the machine's names at a tunnel that has not answered yet, and there an
     // unbounded lookup costs the whole start window.
-    private static readonly TimeSpan _resolveAttempt = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan _resolveBudget = TimeSpan.FromSeconds(6);
 
-    /// <summary>
-    /// Resolves the endpoint host to an IPv4 in the clean pre-tunnel context, retrying a cold flap within a
-    /// bounded budget, and falls back to the last-known-good IP; persists a fresh resolve as the new
-    /// last-known-good.
-    /// </summary>
-    private async Task<IPAddress?> PinEndpointAsync(string name, string host)
+    private async Task<IPAddress?> PinEndpointAsync(string name, string host, string? dial)
     {
         var deadline = DateTimeOffset.UtcNow + _resolveBudget;
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            var live = await ResolveHostV4Async(host);
+            var live = await DialAddressAsync(host, dial).ConfigureAwait(false);
             if (live is not null)
             {
-                try
-                {
-                    await store.SetSettingAsync(TunnelPaths.EndpointIpKey(name), live.ToString());
-                }
-                catch
-                {
-                }
-
                 return live;
             }
 
@@ -1523,10 +1642,11 @@ internal sealed class TunnelRunner(
                 break;
             }
 
-            await Task.Delay(400);
+            await Task.Delay(400).ConfigureAwait(false);
         }
 
-        var cached = await ReadCachedEndpointAsync(name);
+        var stored = await store.GetSettingAsync(TunnelPaths.EndpointIpKey(name)).ConfigureAwait(false);
+        var cached = TunnelEndpoint.Read(stored, host) ?? (IPAddress.TryParse(stored, out var legacy) ? legacy : null);
         if (cached is not null)
         {
             logger.LogInformation("the server name {Host} did not resolve now, so the address {Ip} that worked last time is used", host, cached);
@@ -1535,45 +1655,9 @@ internal sealed class TunnelRunner(
         return cached;
     }
 
-    private static async Task<IPAddress?> ResolveHostV4Async(string host)
-    {
-        try
-        {
-            foreach (var address in await Dns.GetHostAddressesAsync(host).WaitAsync(_resolveAttempt))
-            {
-                if (address.AddressFamily == AddressFamily.InterNetwork)
-                {
-                    return address;
-                }
-            }
-        }
-        catch (SocketException)
-        {
-        }
-        catch (TimeoutException)
-        {
-        }
-
-        return null;
-    }
-
-    private async Task<IPAddress?> ReadCachedEndpointAsync(string name)
-    {
-        try
-        {
-            var stored = await store.GetSettingAsync(TunnelPaths.EndpointIpKey(name));
-            if (stored is not null && IPAddress.TryParse(stored, out var ip)
-                && ip.AddressFamily == AddressFamily.InterNetwork)
-            {
-                return ip;
-            }
-        }
-        catch
-        {
-        }
-
-        return null;
-    }
+    private async Task<IPAddress?> DialAddressAsync(string host, string? dial) =>
+        TunnelEndpoint.Read(dial, host)
+        ?? TunnelEndpoint.Ordered(await TunnelEndpoint.ResolveAsync(host, CancellationToken.None).ConfigureAwait(false)).FirstOrDefault(routes.ReachesBeside);
 
     /// <summary>
     /// Splits /0 into /1 halves so the engine's blanket kill-switch isn't armed. A tunnel that does not carry
@@ -1722,7 +1806,7 @@ internal sealed class TunnelRunner(
         // Reads the answers the system gets past the proxy while the adapters keep their own resolvers.
         var learning = default(CancellationTokenSource);
         var proxyAddress = proxy?.BoundV4;
-        using var doh = new LocalDohGuard(localDoh, proxyAddress ?? IPAddress.Loopback, loggerFactory.CreateLogger<LocalDohGuard>());
+        using var doh = new LocalDohGuard(name, localDoh, proxyAddress ?? IPAddress.Loopback, loggerFactory.CreateLogger<LocalDohGuard>());
         try
         {
             await WaitForHandshakeAsync(name, ct);
@@ -2022,10 +2106,8 @@ internal sealed class TunnelRunner(
     private AppGateway? _appGateway;
     // The matcher the running session routes applications by, so an edited rule reaches it without a reconnect.
     private AppMatcher? _appMatcher;
-
-    // The bucket whose applications this tunnel acts on: the tunnel one in a split, the direct one where it
-    // carries the machine, none where the default belongs to another tunnel.
-    private RouteRole? _appRole;
+    private AppMatcher? _directAppMatcher;
+    private AppMatcher? _blockAppMatcher;
 
     // The ranges that stay open on the tunnel adapter to the programs the list keeps direct: the ones the
     // connection itself holds there, and those with what the rules send through the tunnel.
@@ -2260,7 +2342,7 @@ internal sealed class TunnelRunner(
     // itself sends through the tunnel.
     private void KeepOffTunnel(string tunnelName)
     {
-        if (_appRole != RouteRole.Direct || _appMatcher is not { } matcher)
+        if (_directAppMatcher is not { } matcher)
         {
             return;
         }
@@ -2288,42 +2370,47 @@ internal sealed class TunnelRunner(
         return true;
     }
 
-    // Puts the edited rules by application in force on the running tunnel; true when the programs they name have
-    // changed. The trackers they drive are raised at bring-up only, so rules added to a tunnel that connected
-    // without any wait for a reconnect and are named here.
+    private static IReadOnlyList<string> ApplicationRules(RoutingList? list, RouteRole role)
+    {
+        return list?.Rules.Where(rule => rule.Kind == GeoRuleKind.App && rule.Role == role).Select(rule => rule.Value).ToList() ?? [];
+    }
+
     private bool ApplyAppRules(RoutingCache routing, RoutingList? list, string tunnelName)
     {
-        if (_appRole is not { } role)
+        var changed = _appMatcher?.Reload(ApplicationRules(list, RouteRole.Proxy)) == true;
+        changed |= _directAppMatcher?.Reload(ApplicationRules(list, RouteRole.Direct)) == true;
+        changed |= _blockAppMatcher?.Reload(ApplicationRules(list, RouteRole.Block)) == true;
+        if (!changed)
         {
             return false;
         }
 
-        var apps = list?.Rules.Where(rule => rule.Kind == GeoRuleKind.App && rule.Role == role).Select(rule => rule.Value).ToList() ?? [];
-        if (_appMatcher is not { } matcher)
+        if (_blockAppMatcher is { } blocked && !firewall.BlockApplications(blocked.FilterTargets()))
         {
-            if (apps.Count > 0)
-            {
-                logger.LogWarning("{Tunnel}: rules by application were added to a tunnel that connected without any, so they start working only after it is reconnected", tunnelName);
-            }
-
-            return false;
+            throw new InvalidOperationException("Application blocking rules could not be applied");
         }
 
-        if (!matcher.Reload(apps))
-        {
-            return false;
-        }
-
-        // A name the applications asked for before the edit may be answered from a cache that the rules no longer agree with.
+        routing.ReleaseApplicationClaims();
         dns.FlushCache();
-        if (role == RouteRole.Direct)
-        {
-            var released = routing.ReleasePassed();
-            logger.LogDebug("{Tunnel}: {Released} address(es) the applications kept direct had taken past the tunnel are decided again", tunnelName, released);
-        }
-
-        logger.LogInformation("{Tunnel}: {Count} rule(s) by application are in force without reconnecting", tunnelName, apps.Count);
+        logger.LogInformation("{Tunnel}: application rules are in force without reconnecting", tunnelName);
         return true;
+    }
+
+    private async Task RefreshApplicationBlocksAsync(AppMatcher matcher, CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                firewall.BlockApplications(matcher.FilterTargets());
+            }
+        }
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
+        {
+            logger.LogDebug(ex, "application block refresh ended");
+        }
     }
 
     // The bring-up facts the standing ranges are worked out from: the mode, the configuration's own networks, the

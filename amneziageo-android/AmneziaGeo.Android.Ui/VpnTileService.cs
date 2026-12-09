@@ -82,7 +82,7 @@ public sealed class VpnTileService : TileService
                 }
             }
 
-            var agent = AndroidAgentConnection.Current ?? new AndroidAgentConnection();
+            var agent = AndroidAgentConnection.GetOrCreate();
             agent.Start();
             await agent.ReadyAsync();
             if (version != _toggleVersion || (connect && agent.Latest?.Active == true))

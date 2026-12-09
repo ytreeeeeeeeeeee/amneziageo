@@ -29,7 +29,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     private string _baseWebSocketToken = string.Empty;
     private string _baseMtu = string.Empty;
     private int _baseMtuMode;
-    private bool _baseUseIpv6;
+    private int _baseIpv6Mode;
     private bool _baseUseRouter;
     private bool _baseAllowInbound;
     private bool _baseUseRouting;
@@ -107,10 +107,49 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     // Where the size comes from: 0 the link, 1 the config text, 2 this field.
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsMtuReadOnly))]
+    [NotifyPropertyChangedFor(nameof(ShowResolvedMtu))]
+    [NotifyPropertyChangedFor(nameof(ResolvedMtuText))]
     private int _mtuMode;
 
     [ObservableProperty]
     private bool _useIpv6;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Ipv6Status))]
+    [NotifyPropertyChangedFor(nameof(ShowResolvedMtu))]
+    [NotifyPropertyChangedFor(nameof(ResolvedMtuText))]
+    private int _ipv6Mode;
+
+    private bool? _ipv6Available;
+    private int _resolvedMtu;
+    public string Ipv6Status => Loc.Instance.Get(_ipv6Available is null && Ipv6Mode != (int)Decl.Ipv6Mode.Off
+        ? "Transport_Ipv6Unknown"
+        : Ipv6Mode != (int)Decl.Ipv6Mode.Off && _ipv6Available == true ? "Transport_Ipv6On" : "Transport_Ipv6Off");
+    public string ResolvedMtuText
+    {
+        get
+        {
+            var size = IsMtuReadOnly ? _resolvedMtu : ConfiguredMtuMinimum ?? 0;
+            return size > 0 ? Loc.Instance.Get("Transport_MtuResolved", size) : Loc.Instance.Get("Transport_MtuPending");
+        }
+    }
+
+    public bool ShowResolvedMtu => IsMtuReadOnly
+        || int.TryParse(Mtu, NumberStyles.Integer, CultureInfo.InvariantCulture, out var size)
+            && size >= MtuModes.MinMtu && size < (ConfiguredMtuMinimum ?? MtuModes.Ipv6MinMtu);
+
+    private int? ConfiguredMtuMinimum => Ipv6Mode == (int)Decl.Ipv6Mode.Auto && _ipv6Available is null
+        ? null
+        : MtuModes.LinkMinimum(UsesIpv6(Ipv6Mode));
+
+    public void RefreshNetworkValues(int resolvedMtu, bool? ipv6Available)
+    {
+        _resolvedMtu = resolvedMtu;
+        _ipv6Available = ipv6Available;
+        OnPropertyChanged(nameof(ResolvedMtuText));
+        OnPropertyChanged(nameof(ShowResolvedMtu));
+        OnPropertyChanged(nameof(Ipv6Status));
+    }
 
     [ObservableProperty]
     private bool _useRouter = true;
@@ -310,7 +349,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// <summary>
     /// ctor
     /// </summary>
-    public ConfigTransportViewModel(IAgentConnection connection, string name, bool useWebSocket, int mtu, bool useIpv6, MtuMode mtuMode = AmneziaGeo.Decl.MtuMode.Auto, int resolvedMtu = 0, bool useRouter = true, bool allowInbound = false, bool inboundNetwork = false, string address = "", bool webSocketOpen = false, bool useRouting = true, bool webSocketManual = false, string endpoint = "", string webSocketHost = "", int webSocketPort = 0, bool allowSignal = true, bool signalOffered = false, bool holdTraffic = true, VpnDnsMode vpnDnsMode = Decl.VpnDnsMode.Default, string vpnDns = "", string vpnDnsShown = "", bool vpnDnsNetwork = false, string serverDns = "", string defaultDns = "", bool defaultDnsNetwork = false)
+    public ConfigTransportViewModel(IAgentConnection connection, string name, bool useWebSocket, int mtu, bool useIpv6, MtuMode mtuMode = AmneziaGeo.Decl.MtuMode.Auto, int resolvedMtu = 0, bool useRouter = true, bool allowInbound = false, bool inboundNetwork = false, string address = "", bool webSocketOpen = false, bool useRouting = true, bool webSocketManual = false, string endpoint = "", string webSocketHost = "", int webSocketPort = 0, bool allowSignal = true, bool signalOffered = false, bool holdTraffic = true, VpnDnsMode vpnDnsMode = Decl.VpnDnsMode.Default, string vpnDns = "", string vpnDnsShown = "", bool vpnDnsNetwork = false, string serverDns = "", string defaultDns = "", bool defaultDnsNetwork = false, Decl.Ipv6Mode? ipv6Mode = null, bool? ipv6Available = null)
     {
         _connection = connection;
         ConfigName = name;
@@ -319,6 +358,9 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         _webSocketOpen = webSocketOpen;
         _webSocketManual = webSocketManual;
         _useIpv6 = useIpv6;
+        _ipv6Mode = (int)(ipv6Mode ?? (useIpv6 ? Decl.Ipv6Mode.On : Decl.Ipv6Mode.Off));
+        _ipv6Available = ipv6Available;
+        _resolvedMtu = resolvedMtu;
         _useRouter = useRouter;
         _allowInbound = allowInbound;
         _inboundNetwork = inboundNetwork;
@@ -351,6 +393,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         _webSocketPort = shownPort > 0 ? shownPort.ToString(CultureInfo.InvariantCulture) : string.Empty;
 
         // Seeded (backing fields set, no OnChanged fired): this state is the clean baseline (#143).
+        ApplyProxyCatalog([], null, false);
         CaptureBaseline();
     }
 
@@ -412,7 +455,12 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
 
     partial void OnProbeFailedChanged(bool value) => ProbeChanged?.Invoke(this, EventArgs.Empty);
 
-    partial void OnMtuChanged(string value) => MarkDirty();
+    partial void OnMtuChanged(string value)
+    {
+        OnPropertyChanged(nameof(ShowResolvedMtu));
+        OnPropertyChanged(nameof(ResolvedMtuText));
+        MarkDirty();
+    }
 
     partial void OnMtuModeChanged(int value)
     {
@@ -425,8 +473,11 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// </summary>
     public bool IsMtuReadOnly => MtuModes.IsReadOnly(MtuModes.From(MtuMode));
 
-    partial void OnUseIpv6Changed(bool value)
+    partial void OnUseIpv6Changed(bool value) => Ipv6Mode = (int)(value ? Decl.Ipv6Mode.On : Decl.Ipv6Mode.Off);
+
+    partial void OnIpv6ModeChanged(int value)
     {
+        SetProperty(ref _useIpv6, UsesIpv6(value), nameof(UseIpv6));
         MarkDirty();
         FireAutoSave();
     }
@@ -489,6 +540,36 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// <inheritdoc />
     public bool IsDirty { get; private set; }
 
+    public bool ConnectionChanged => ProxyConnectionChanged
+        || UseWebSocket != _baseUseWebSocket
+        || MtuMode != _baseMtuMode
+        || MtuMode == (int)Decl.MtuMode.Custom && !string.Equals(Mtu.Trim(), _baseMtu.Trim(), StringComparison.Ordinal)
+        || Ipv6Mode != _baseIpv6Mode && (_ipv6Available is null || UsesIpv6(Ipv6Mode) != UsesIpv6(_baseIpv6Mode))
+        || UseRouter != _baseUseRouter
+        || AllowInbound != _baseAllowInbound
+        || UseRouting != _baseUseRouting
+        || AllowSignal != _baseAllowSignal
+        || HoldTraffic != _baseHoldTraffic
+        || VpnDnsMode != _baseVpnDnsMode
+        || VpnDnsMode == (int)Decl.VpnDnsMode.Own && !string.Equals(VpnDns.Trim(), _baseVpnDns.Trim(), StringComparison.Ordinal)
+        || !_baseProxyChosen && UseWebSocket && WebSocketManual
+            && (!string.Equals(WebSocketHost, _baseWebSocketHost, StringComparison.Ordinal)
+                || !string.Equals(WebSocketPort, _baseWebSocketPort, StringComparison.Ordinal)
+                || AuthMode != _baseAuthMode
+                || !string.Equals(WebSocketUser, _baseWebSocketUser, StringComparison.Ordinal)
+                || !string.Equals(WebSocketPassword, _baseWebSocketPassword, StringComparison.Ordinal)
+                || !string.Equals(WebSocketToken, _baseWebSocketToken, StringComparison.Ordinal));
+
+    private bool WebSocketAddressChanged => !string.Equals(WebSocketHost, _baseWebSocketHost, StringComparison.Ordinal)
+        || !string.Equals(WebSocketPort, _baseWebSocketPort, StringComparison.Ordinal)
+        || AuthMode != _baseAuthMode
+        || !string.Equals(WebSocketUser, _baseWebSocketUser, StringComparison.Ordinal)
+        || !string.Equals(WebSocketPassword, _baseWebSocketPassword, StringComparison.Ordinal)
+        || !string.Equals(WebSocketToken, _baseWebSocketToken, StringComparison.Ordinal);
+
+    private bool UsesIpv6(int mode) => mode == (int)Decl.Ipv6Mode.On
+        || mode == (int)Decl.Ipv6Mode.Auto && _ipv6Available == true;
+
     /// <inheritdoc />
     public event EventHandler? DirtyChanged;
 
@@ -502,7 +583,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         // Any edit clears a stale validation / status line (#3).
         StatusMessage = string.Empty;
 
-        var dirty = UseWebSocket != _baseUseWebSocket
+        var dirty = ServicePortDirty || ProxySelectionDirty || UseWebSocket != _baseUseWebSocket
             || !string.Equals(WebSocketHost, _baseWebSocketHost, StringComparison.Ordinal)
             || !string.Equals(WebSocketPort, _baseWebSocketPort, StringComparison.Ordinal)
             || AuthMode != _baseAuthMode
@@ -511,7 +592,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
             || !string.Equals(WebSocketToken, _baseWebSocketToken, StringComparison.Ordinal)
             || !string.Equals(Mtu, _baseMtu, StringComparison.Ordinal)
             || MtuMode != _baseMtuMode
-            || UseIpv6 != _baseUseIpv6
+            || Ipv6Mode != _baseIpv6Mode
             || UseRouter != _baseUseRouter
             || AllowInbound != _baseAllowInbound
             || UseRouting != _baseUseRouting
@@ -529,6 +610,8 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// <inheritdoc />
     public void CaptureBaseline()
     {
+        CaptureProxyBaseline();
+        _baseServicesPort = ServicesPort;
         _baseUseWebSocket = UseWebSocket;
         _baseWebSocketHost = WebSocketHost ?? string.Empty;
         _baseWebSocketPort = WebSocketPort ?? string.Empty;
@@ -538,7 +621,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         _baseWebSocketToken = WebSocketToken ?? string.Empty;
         _baseMtu = Mtu ?? string.Empty;
         _baseMtuMode = MtuMode;
-        _baseUseIpv6 = UseIpv6;
+        _baseIpv6Mode = Ipv6Mode;
         _baseUseRouter = UseRouter;
         _baseAllowInbound = AllowInbound;
         _baseUseRouting = UseRouting;
@@ -559,6 +642,8 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         _applying = true;
         try
         {
+            RevertProxyChoice();
+            ServicesPort = _baseServicesPort;
             UseWebSocket = _baseUseWebSocket;
             WebSocketHost = _baseWebSocketHost;
             WebSocketPort = _baseWebSocketPort;
@@ -568,7 +653,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
             WebSocketToken = _baseWebSocketToken;
             Mtu = _baseMtu;
             MtuMode = _baseMtuMode;
-            UseIpv6 = _baseUseIpv6;
+            Ipv6Mode = _baseIpv6Mode;
             UseRouter = _baseUseRouter;
             AllowInbound = _baseAllowInbound;
             UseRouting = _baseUseRouting;
@@ -605,6 +690,9 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     public void SeedEndpoint(string endpoint, string front = "")
     {
         _endpoint = endpoint;
+        _draftProxyTarget = null;
+        _draftProxyServerKey = string.Empty;
+        OnPropertyChanged(nameof(ProxyTargetIdentity));
         WebSocketOpen = true;
         WebSocketManual = front.Length == 0;
         OnPropertyChanged(nameof(WebSocketHostDefault));
@@ -639,18 +727,23 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// <inheritdoc />
     public bool CanCommit()
     {
+        if (ConfigTransport.PortOf(ServicesPort) < 0)
+        {
+            StatusMessage = Loc.Instance.Get("Transport_InvalidPort");
+            return false;
+        }
+
         if (UseWebSocket && WebSocketManual && ConfigTransport.PortOf(WebSocketPort) < 0)
         {
             StatusMessage = Loc.Instance.Get("Transport_InvalidPort");
             return false;
         }
 
-        // MTU: empty = default; validate 1280-1500. The other modes pick the size themselves, so the field is theirs.
         var mtuVal = Mtu.Trim();
         if (!IsMtuReadOnly && mtuVal.Length > 0
             && (!int.TryParse(mtuVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu) || mtu is < MtuModes.MinMtu or > MtuModes.MaxMtu))
         {
-            StatusMessage = Loc.Instance.Get("Transport_InvalidMtu");
+            StatusMessage = Loc.Instance.Get("Transport_InvalidMtu", MtuModes.MinMtu, MtuModes.MaxMtu);
             return false;
         }
 
@@ -692,14 +785,14 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
                 ConfigName,
                 UseWebSocket ? "on" : "off",
                 mtuVal,
-                UseIpv6 ? "on" : "off",
+                Ipv6Modes.Text((Decl.Ipv6Mode)Ipv6Mode),
                 MtuModes.Text(MtuModes.From(MtuMode)),
                 UseRouter ? "on" : "off",
                 AllowInbound ? "on" : "off",
                 network ? "on" : "off",
                 UseRouting ? "on" : "off",
             };
-            if (WebSocketManual)
+            if (WebSocketManual && WebSocketAddressChanged)
             {
                 // Fold the host + auth mode / inputs into the stored address string.
                 var wsPort = Math.Max(ConfigTransport.PortOf(WebSocketPort), 0);
@@ -732,7 +825,22 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
                 ack = await _connection.SendCommandAsync(new IpcCommand(IpcContract.OpSetConfigVpnDns, [ConfigName, Decl.VpnDns.NameOf(mode), mode == Decl.VpnDnsMode.Own ? VpnDns.Trim() : string.Empty]));
             }
 
+            if (ack.Ok && ProxySelectionDirty)
+            {
+                await SaveProxySelectionAsync();
+                if (ProxySelectionDirty)
+                {
+                    return false;
+                }
+            }
+
             // Only a failure reason stays inline; a reconnect need shows as the mark by the connect control (RestartRequired).
+            if (ack.Ok && ServicePortDirty)
+            {
+                ack = await _connection.SendCommandAsync(new IpcCommand(IpcContract.OpSetServicesPort,
+                    [ConfigName, ConfigTransport.PortOf(ServicesPort).ToString(CultureInfo.InvariantCulture)]));
+            }
+
             StatusMessage = ack.Ok ? string.Empty : ack.Message;
             return ack.Ok;
         }

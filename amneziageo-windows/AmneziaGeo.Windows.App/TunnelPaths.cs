@@ -48,6 +48,11 @@ internal static class TunnelPaths
     }
 
     /// <summary>
+    /// Carries the endpoint address for the current dial.
+    /// </summary>
+    public static string DialEndpointKey(string name) => $"dial-endpoint:{name}";
+
+    /// <summary>
     /// Settings key carrying what a tunnel is on the hook for while several of them are up.
     /// </summary>
     public static string DutiesKey(string name)
@@ -56,7 +61,12 @@ internal static class TunnelPaths
     }
 
     /// <summary>
-    /// Settings key naming the tunnels standing alongside one, empty on a machine running a single tunnel.
+    /// Names the proxy candidate of the current dial.
+    /// </summary>
+    public static string ProxyAttemptKey(string name) => $"tunnel-proxy-attempt:{name}";
+
+    /// <summary>
+    /// Names the tunnels standing alongside one.
     /// </summary>
     public static string PeersKey(string name)
     {
@@ -191,6 +201,11 @@ internal static class TunnelPaths
         return Path.Combine(MachineRoot(), "routes-turn.lock");
     }
 
+    public static string LocalDohDirectory()
+    {
+        return Path.Combine(MachineRoot(), "local-doh");
+    }
+
     /// <summary>
     /// Path to a tunnel's persisted LAN-bypass exclusion routes.
     /// </summary>
@@ -205,6 +220,16 @@ internal static class TunnelPaths
     public static IEnumerable<string> LanStateFiles()
     {
         return EnumerateState("lan-state*.txt");
+    }
+
+    private static string HostRoutesRoot() => Path.Combine(MachineRoot(), "host-routes");
+
+    public static string HostRouteDirectory(string tunnel) => Path.Combine(HostRoutesRoot(), $"tunnel-{Sanitize(tunnel)}");
+
+    public static IEnumerable<string> HostRouteDirectories()
+    {
+        var root = HostRoutesRoot();
+        return Directory.Exists(root) ? Directory.EnumerateDirectories(root, "tunnel-*") : [];
     }
 
     /// <summary>

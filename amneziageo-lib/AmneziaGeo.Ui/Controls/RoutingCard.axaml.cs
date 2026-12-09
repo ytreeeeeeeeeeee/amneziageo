@@ -11,9 +11,7 @@ using AmneziaGeo.Ui.ViewModels;
 namespace AmneziaGeo.Ui.Controls;
 
 /// <summary>
-/// Карточка каталога маршрутизации: имя, состав списка, флаг применения и кнопка настроек. На телевизоре
-/// пульт входит в карточку, ходит по её контролам сверху вниз и выходит «назад»; перетаскивание
-/// переставляет карточку.
+/// Карточка маршрутизации.
 /// </summary>
 internal sealed partial class RoutingCard : UserControl
 {
@@ -51,24 +49,22 @@ internal sealed partial class RoutingCard : UserControl
     public RoutingCard()
     {
         InitializeComponent();
-        _reorder = new ListReorder<RoutingListSummaryViewModel>(this, vertical: false);
         _press = new DispatcherTimer { Interval = MenuHold };
         _press.Tick += OnPressHeld;
 
         // Тело карточки берёт фокус там, где по ней ходят клавишами: оно - вход в её контролы.
         FacePart.Focusable = UiPlatform.WalksFocus;
+        _reorder = new ListReorder<RoutingListSummaryViewModel>(this, FacePart, MovePart, FooterPart, MoveFramePart, ReorderPart,
+            () => (DataContext as RoutingListSummaryViewModel)?.Name ?? string.Empty, () => Sheet, ActivePart);
         ApplyStopFocus();
 
         // Тоннельно: жест читается раньше, чем его возьмут контролы карточки.
         AddHandler(PointerPressedEvent, OnCardPressed, RoutingStrategies.Tunnel);
-        AddHandler(PointerMovedEvent, OnCardMoved, RoutingStrategies.Tunnel);
-        AddHandler(PointerReleasedEvent, OnCardReleased, RoutingStrategies.Tunnel);
-        AddHandler(PointerCaptureLostEvent, OnCardCaptureLost, RoutingStrategies.Tunnel);
         GotFocus += OnCardGotFocus;
 
+        AddHandler(KeyDownEvent, OnCardKeyDown, RoutingStrategies.Tunnel);
         if (UiPlatform.WalksFocus)
         {
-            AddHandler(KeyDownEvent, OnCardKeyDown, RoutingStrategies.Tunnel);
             AddHandler(KeyUpEvent, OnCardKeyUp, RoutingStrategies.Tunnel);
             LostFocus += OnCardLostFocus;
         }
@@ -110,14 +106,6 @@ internal sealed partial class RoutingCard : UserControl
         set => SetValue(SheetProperty, value);
     }
 
-    // Место в карточке, откуда пульт ушёл на перестановку.
-    private enum Stop
-    {
-        Face,
-        Action,
-        Settings,
-    }
-
     /// <summary>
     /// Команда, принимающая новый порядок карточек.
     /// </summary>
@@ -131,13 +119,32 @@ internal sealed partial class RoutingCard : UserControl
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        ApplyOrderLook();
+        _reorder.Attach();
+    }
+
+    /// <inheritdoc/>
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _press.Stop();
+        _holding = false;
+        _reorder.Detach();
+        base.OnDetachedFromVisualTree(e);
     }
 
     /// <inheritdoc/>
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
+        if (_reorder is null)
+        {
+            return;
+        }
+
+        if (change.Property == DataContextProperty)
+        {
+            _reorder.Refresh();
+        }
+
         if (change.Property == DropCommandProperty)
         {
             _reorder.Dropped = DropCommand;
@@ -147,37 +154,6 @@ internal sealed partial class RoutingCard : UserControl
     private void OnCardPressed(object? sender, PointerPressedEventArgs e)
     {
         Pick();
-        _reorder.Press(e);
-    }
-
-    private void OnCardMoved(object? sender, PointerEventArgs e)
-    {
-        if (_reorder.Move(e))
-        {
-            e.Handled = true;
-        }
-    }
-
-    private void OnCardReleased(object? sender, PointerReleasedEventArgs e)
-    {
-        if (_reorder.Release())
-        {
-            e.Handled = true;
-        }
-    }
-
-    private void OnCardCaptureLost(object? sender, PointerCaptureLostEventArgs e)
-    {
-        _reorder.Cancel();
-    }
-
-    // Открывает настройки карточки - то же, что кнопка в подвале.
-    private void Open()
-    {
-        if (DataContext is { } item && OpenCommand?.CanExecute(item) == true)
-        {
-            OpenCommand.Execute(item);
-        }
     }
 
     private void OnCardGotFocus(object? sender, FocusChangedEventArgs e)
@@ -198,16 +174,20 @@ internal sealed partial class RoutingCard : UserControl
     // внутри, стрелка не уходит на соседнюю карточку.
     private void OnCardKeyDown(object? sender, KeyEventArgs e)
     {
-        if (_reorder.Ordering)
+        if (_reorder.HandleKey(e))
         {
-            OnOrderKey(e);
             return;
         }
 
         // Клавиша меню выносит те же действия, что и удержание.
         if (e.Key is Key.Apps || (e.Key is Key.F10 && e.KeyModifiers.HasFlag(KeyModifiers.Shift)))
         {
-            e.Handled = ShowMenu();
+            e.Handled = _reorder.ShowMenu();
+            return;
+        }
+
+        if (!UiPlatform.WalksFocus)
+        {
             return;
         }
 
@@ -272,114 +252,8 @@ internal sealed partial class RoutingCard : UserControl
         _press.Stop();
         if (_holding)
         {
-            _menued = ShowMenu();
+            _menued = _reorder.ShowMenu();
         }
-    }
-
-    // Действия карточки: настройки и перестановка.
-    private bool ShowMenu()
-    {
-        if (DataContext is not RoutingListSummaryViewModel item)
-        {
-            return false;
-        }
-
-        CardMenu.Present(FacePart, Sheet, item.Name, Open, Take);
-        return true;
-    }
-
-    // Берёт карточку в перестановку: дальше её водят стрелки, а пульт остаётся на теле.
-    private void Take()
-    {
-        if (_reorder.Hold())
-        {
-            ApplyOrderLook();
-            FacePart.Focus(NavigationMethod.Directional);
-        }
-    }
-
-    // Пока карточка взята: стрелки её двигают, центральная кнопка фиксирует, «назад» возвращает порядок.
-    private void OnOrderKey(KeyEventArgs e)
-    {
-        var step = CardGesture.Step(e.Key, _reorder.Columns());
-        if (step != 0)
-        {
-            Carry(step);
-            e.Handled = true;
-            return;
-        }
-
-        if (e.Key is Key.Enter or Key.Space)
-        {
-            Settle(undo: false);
-            e.Handled = true;
-        }
-        else if (e.Key is Key.Escape)
-        {
-            Settle(undo: true);
-            e.Handled = true;
-        }
-    }
-
-    // Двигает карточку и возвращает на неё фокус: перестановка пересобирает её контейнер.
-    private void Carry(int delta)
-    {
-        var list = _reorder.List;
-        var stop = Focused();
-        Land(list, _reorder.Nudge(delta), stop);
-    }
-
-    // Отпускает взятую карточку, записав порядок или вернув прежний.
-    private void Settle(bool undo)
-    {
-        var list = _reorder.List;
-        var at = undo ? _reorder.Undo() : _reorder.Fix();
-        Opacity = 1;
-        Land(list, at, Stop.Face);
-    }
-
-    private Stop Focused()
-    {
-        if (ActivePart.IsKeyboardFocusWithin)
-        {
-            return Stop.Action;
-        }
-
-        return SettingsPart.IsKeyboardFocusWithin ? Stop.Settings : Stop.Face;
-    }
-
-    // Взятая в перестановку карточка гаснет так же, как перетаскиваемая.
-    private void ApplyOrderLook()
-    {
-        Opacity = _reorder.Ordering ? 0.6 : 1;
-    }
-
-    // Сажает пульт на то же место карточки, вставшей на новое место каталога.
-    private static void Land(ItemsControl? list, int index, Stop stop)
-    {
-        if (list is null || index < 0)
-        {
-            return;
-        }
-
-        Dispatcher.UIThread.Post(
-            () =>
-            {
-                if (list.ContainerFromIndex(index) is not Visual slot
-                    || slot.GetSelfAndVisualDescendants().OfType<RoutingCard>().FirstOrDefault() is not { } card)
-                {
-                    return;
-                }
-
-                var part = stop switch
-                {
-                    Stop.Action => (Control)card.ActivePart,
-                    Stop.Settings => card.SettingsPart,
-                    _ => card.FacePart,
-                };
-                part.Focus(NavigationMethod.Directional);
-            },
-            DispatcherPriority.Loaded);
     }
 
     // Фокус ушёл на сторону: карточка перестаёт держать пульт внутри себя.
@@ -414,7 +288,7 @@ internal sealed partial class RoutingCard : UserControl
     // Водит по контролам карточки, останавливаясь на краях.
     private void Step(int delta)
     {
-        Control[] stops = [ActivePart, .. TagsPart.Presses(), SettingsPart];
+        Control[] stops = [ActivePart, .. TagsPart.Presses(), MovePart, SettingsPart];
         var at = Array.FindIndex(stops, stop => stop.IsKeyboardFocusWithin);
         var next = at < 0 ? 0 : at + delta;
         if (next >= 0 && next < stops.Length)
@@ -428,6 +302,7 @@ internal sealed partial class RoutingCard : UserControl
     {
         var stop = _entered || !UiPlatform.WalksFocus;
         ActivePart.Focusable = stop;
+        MovePart.Focusable = stop;
         SettingsPart.Focusable = stop;
         TagsPart.Stops = stop;
     }

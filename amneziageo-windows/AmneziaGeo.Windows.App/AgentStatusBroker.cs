@@ -53,7 +53,10 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
                 fetch: sources => EnqueueGeoRefresh(sources, forceResolve: false),
                 rerouted: () => MarkRestartRequired(),
                 take: (ids, ct) => TakeVersionsAsync(made!, ids, ct),
-                carried: IsRunningMember);
+                carried: IsRunningMember,
+                insidePath: (config, address, _) => Task.FromResult(IsRunningMember(config) && TunnelHello.Reaches(routes, config, address)),
+                askConfined: (config, point, ct) => IsRunningMember(config) ? TunnelHello.AskAsync(routes, config, point, ct)
+                    : Task.FromResult(new HelloReply(null, false)));
             made = new BrokerScope(root, scopeStore, new ConfigRepository(scopeStore, serviceManager), scopeGeo, offers);
             return made;
         });
@@ -251,13 +254,28 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     {
         try
         {
+            if (await TransportProxyCommands.TryExecuteAsync(store, command, ct,
+                probe: (record, token) => WindowsTransportProxyProbe.CheckAsync(record, store, token), running: RunningMembers(), changed: config =>
+                {
+                    if (IsRunningMember(config))
+                    {
+                        MarkRestartRequired(config);
+                    }
+                }, actual: command.Op is IpcContract.OpSaveTransportProxy or IpcContract.OpRemoveTransportProxy
+                    ? await RunningTransportProxiesAsync(ct).ConfigureAwait(false) : null).ConfigureAwait(false) is { } proxyAck)
+            {
+                return proxyAck;
+            }
+
             return command.Op switch
             {
                 IpcContract.OpAddConfig => await AskServersAsync(await AddConfigAsync(command.Args, ct), ct),
                 IpcContract.OpServerOffer => await ServerOfferAsync(ct),
-                IpcContract.OpAskServers => await AskServersAsync(new IpcAck(true, string.Empty), ct),
+                IpcContract.OpAskServers => await RefreshProxyCatalogAsync(command.Args, ct).ConfigureAwait(false),
                 IpcContract.OpSetGeo => await SetGeoAsync(command.Args, ct),
                 IpcContract.OpSetWebSocket => await SetWebSocketAsync(command.Args, ct),
+                IpcContract.OpSetServicesPort => await ConfigServicePortCommands.SetAsync(store, command.Args,
+                    command.Args.Count > 0 && await configRepo.ExistsAsync(command.Args[0], ct).ConfigureAwait(false), ct).ConfigureAwait(false),
                 IpcContract.OpSetSignal => await SetSignalAsync(command.Args, ct),
                 IpcContract.OpSetHoldTraffic => await SetHoldTrafficAsync(command.Args, ct),
                 IpcContract.OpSetConfigDns => await SetConfigDnsAsync(command.Args, ct),
@@ -283,6 +301,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
                 IpcContract.OpSelectConfig => await SelectConfigAsync(command.Args, ct),
                 IpcContract.OpAddSubscription => await AskNewServersAsync(await AddSubscriptionAsync(command.Args, ct), ct),
                 IpcContract.OpListSubscriptions => await ListSubscriptionsAsync(ct),
+                IpcContract.OpApplyConfigUpdate => await ApplyConfigurationUpdateAsync(command.Args, ct),
                 IpcContract.OpRefreshSubscription => await AskNewServersAsync(await RefreshSubscriptionAsync(command.Args, ct), ct),
                 IpcContract.OpRemoveSubscription => await RemoveSubscriptionAsync(command.Args, ct),
                 IpcContract.OpConfigSubscription => await ConfigSubscriptionAsync(command.Args, ct),
@@ -323,6 +342,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
                 IpcContract.OpCheckTarget => await CheckTargetAsync(command.Args, ct),
                 IpcContract.OpProbeTarget => await ProbeTargetAsync(command.Args, ct),
                 IpcContract.OpLogClient => LogClient(command.Args),
+                IpcContract.OpRepairNetwork => await RepairNetworkAsync(ct).ConfigureAwait(false),
                 _ => await UnknownAsync(command, ct),
             };
         }
@@ -339,6 +359,36 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     protected virtual Task<IpcAck> UnknownAsync(IpcCommand command, CancellationToken ct)
     {
         return Task.FromResult(new IpcAck(false, $"unknown command: {command.Op}"));
+    }
+
+    private async Task<IpcAck> RepairNetworkAsync(CancellationToken ct)
+    {
+        await RoutingCacheRepair.RequestAsync(store, ct).ConfigureAwait(false);
+        var scope = CurrentScope;
+        var active = RunningMembers();
+        if (active.Count > 0 && !activeScope.IsOwnedBy(scope.UserRoot, scope.Sid))
+        {
+            return new IpcAck(false, IpcMessage.Key("Agent_TunnelOwnedByOther"));
+        }
+
+        if (active.Count > 0)
+        {
+            ReconnectForNetworkRepair(active);
+        }
+        else if (InstallerMaintenance.TransientTunnels().Count == 0)
+        {
+            InstallerMaintenance.RestoreDnsRedirect();
+        }
+
+        return new IpcAck(true, IpcMessage.Key("General_RoutingRepairRequested"));
+    }
+
+    /// <summary>
+    /// Reconnects active configurations.
+    /// </summary>
+    protected virtual void ReconnectForNetworkRepair(IReadOnlyCollection<string> active)
+    {
+        Control.Invalidate();
     }
 
     // Records a line from the tray or the app window in the agent log.
@@ -476,38 +526,67 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     }
 
     /// <summary>
-    /// Обновляет подписки, которым пора, у каждой открытой библиотеки, и поднимает туннель заново, если
-    /// переписана работающая конфигурация. Подписки живут у пользователя, поэтому обходятся все известные корни.
+    /// Refreshes configurations in the known user libraries.
     /// </summary>
-    public async Task<int> RefreshDueSubscriptionsAsync(int fallbackHours, CancellationToken ct)
+    public async Task AutoRefreshConfigurationsAsync(int fallbackHours, bool initial, CancellationToken ct)
     {
-        var roots = registry.OpenedRoots().Append(AppDataRoot.Base()).Distinct(StringComparer.OrdinalIgnoreCase);
-        var refreshed = 0;
-        foreach (var root in roots)
+        var roots = registry.OpenedRoots().Append(AppDataRoot.Base()).Append(activeScope.OwnerRoot)
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        var previous = _connectionScope.Value;
+        try
         {
-            var scope = ScopeFor(root);
-            // Removing a config of this library acts on this library.
-            _connectionScope.Value = scope;
-            var service = new SubscriptionService(geoHttp, scope.Store, new ScopeLibrary(this, scope));
-            var before = refreshed;
-            foreach (var subscription in await service.DueAsync(fallbackHours, DateTimeOffset.UtcNow, ct))
+            foreach (var root in roots)
             {
-                var outcome = await service.RefreshAsync([subscription.Name], ct);
-                TakeRefreshed(outcome);
+                var scope = ScopeFor(root);
+                _connectionScope.Value = scope;
+                var service = new SubscriptionService(geoHttp, scope.Store, new ScopeLibrary(this, scope));
+                var targets = await OfferTargetsAsync(scope, ct).ConfigureAwait(false);
+                await service.AutoRefreshAsync(fallbackHours, initial, scope.Offers, targets, OfferSettingsChangedAsync, outcome =>
+                {
+                    if (activeScope.IsOwnedBy(scope.UserRoot, scope.Sid))
+                    {
+                        TakeRefreshed(outcome);
+                    }
 
-                refreshed++;
-            }
+                    if (!outcome.Ack.Ok)
+                    {
+                        logger.LogWarning("subscription {Name} could not be refreshed", outcome.Name);
+                    }
 
-            if (refreshed > before)
-            {
-                await WarmUnaskedAsync(scope, ct).ConfigureAwait(false);
+                    return BroadcastIfChangedAsync(ct);
+                }, ct).ConfigureAwait(false);
             }
         }
-
-        return refreshed;
+        finally
+        {
+            _connectionScope.Value = previous;
+        }
     }
 
     // Подписки того пользователя, чьё соединение обслуживается.
+    private async Task<IpcAck> ApplyConfigurationUpdateAsync(IReadOnlyList<string> args, CancellationToken ct)
+    {
+        var outcome = await Subscriptions().ApplyAsync(args, ct).ConfigureAwait(false);
+        TakeRefreshed(outcome);
+        await BroadcastIfChangedAsync(ct).ConfigureAwait(false);
+        return outcome.Ack;
+    }
+
+    private async Task CheckConfigurationUpdatesAsync(string config)
+    {
+        try
+        {
+            var scope = CurrentScope;
+            var outcome = await new SubscriptionService(geoHttp, scope.Store, new ScopeLibrary(this, scope)).CheckForConfigAsync(config, CancellationToken.None).ConfigureAwait(false);
+            TakeRefreshed(outcome);
+            await BroadcastIfChangedAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "configuration updates could not be checked");
+        }
+    }
+
     private SubscriptionService Subscriptions()
     {
         var scope = CurrentScope;
@@ -680,6 +759,8 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         }
 
         await configRepo.CopyAsync(source, destination, ct);
+        await TransportProxyPortability.ApplyAsync(store, destination,
+            await TransportProxyPortability.ExportAsync(store, source, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
         logger.LogInformation("copied config {Source} -> {Dest}", source, destination);
         return new IpcAck(true, IpcMessage.Key("Agent_ConfigCopied", destination));
     }
@@ -792,7 +873,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             var tr = await store.GetConfigTransportAsync(name, ct);
             if (tr is not null)
             {
-                transport = new PortableBundle.TransportBlock(tr.UseWebSocket, tr.WebSocketHost, tr.WebSocketPort, tr.Mtu, tr.UseIpv6, tr.MtuMode, tr.UseRouter, tr.AllowInbound, tr.InboundNetwork, tr.UseRouting, tr.AllowSignal, tr.HoldTraffic);
+                transport = new PortableBundle.TransportBlock(tr.UseWebSocket, tr.WebSocketHost, tr.WebSocketPort, tr.Mtu, Ipv6Plan.Enabled(tr, configText), tr.MtuMode, tr.UseRouter, tr.AllowInbound, tr.InboundNetwork, tr.UseRouting, tr.AllowSignal, tr.HoldTraffic, tr.ServicesPort, tr.Ipv6Mode);
             }
 
             PortableBundle.GeoBlock? geoBlock = null;
@@ -804,7 +885,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
 
             var dns = await store.GetConfigDnsAsync(name, ct);
             var exclusions = await store.GetConfigExclusionsAsync(name, ct);
-            configBlocks.Add(new PortableBundle.ConfigBlock(name, configText, transport, geoBlock, dns?.Servers, exclusions?.Exclusions).WithVpnDns(dns));
+            configBlocks.Add(await new PortableBundle.ConfigBlock(name, configText, transport, geoBlock, dns?.Servers, exclusions?.Exclusions).WithVpnDns(dns).WithTransportProxyAsync(store, name, ct).ConfigureAwait(false));
         }
 
         var routingBlocks = new List<PortableBundle.RoutingBlock>();
@@ -912,7 +993,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
                 await configRepo.EditFromTextAsync(incoming, block.ConfigText, ct);
                 if (block.Transport is { } trE)
                 {
-                    await store.SetConfigTransportAsync(new ConfigTransport(incoming, trE.UseWebSocket, trE.Mtu, trE.UseIpv6, trE.MtuMode, trE.UseRouter, trE.AllowInbound, trE.InboundNetwork, trE.UseRouting, trE.Host, trE.Port, trE.AllowSignal, trE.HoldTraffic), ct);
+                    await store.SetConfigTransportAsync(new ConfigTransport(incoming, trE.UseWebSocket, trE.Mtu, trE.UseIpv6, trE.MtuMode, trE.UseRouter, trE.AllowInbound, trE.InboundNetwork, trE.UseRouting, trE.Host, trE.Port, trE.AllowSignal, trE.HoldTraffic) { ServicesPort = trE.ServicesPort, Ipv6Mode = trE.Ipv6Mode }, ct);
                 }
 
                 await ApplyConfigDataAsync(incoming, block, ct);
@@ -947,7 +1028,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
 
             if (block.Transport is { } tr)
             {
-                await store.SetConfigTransportAsync(new ConfigTransport(finalName, tr.UseWebSocket, tr.Mtu, tr.UseIpv6, tr.MtuMode, tr.UseRouter, tr.AllowInbound, tr.InboundNetwork, tr.UseRouting, tr.Host, tr.Port, tr.AllowSignal, tr.HoldTraffic), ct);
+                await store.SetConfigTransportAsync(new ConfigTransport(finalName, tr.UseWebSocket, tr.Mtu, tr.UseIpv6, tr.MtuMode, tr.UseRouter, tr.AllowInbound, tr.InboundNetwork, tr.UseRouting, tr.Host, tr.Port, tr.AllowSignal, tr.HoldTraffic) { ServicesPort = tr.ServicesPort, Ipv6Mode = tr.Ipv6Mode }, ct);
             }
 
             await ApplyConfigDataAsync(finalName, block, ct);
@@ -1037,6 +1118,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     private async Task ApplyConfigDataAsync(string name, PortableBundle.ConfigBlock block, CancellationToken ct)
     {
         await block.ApplyDnsAsync(store, name, ct);
+        await block.ApplyTransportProxyAsync(store, name, ct).ConfigureAwait(false);
 
         if (block.Exclusions is { } exclusions)
         {
@@ -1147,9 +1229,13 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         var previous = await store.GetConfigTransportAsync(args[0], ct);
 
         // Optional 4th arg: route IPv6 for this config; absent keeps the stored value.
-        var useIpv6 = args.Count > 3
-            ? args[3].Trim().ToLowerInvariant() is "on" or "1" or "true" or "yes"
-            : previous?.UseIpv6 ?? false;
+        var ipv6Mode = args.Count > 3 ? Ipv6Modes.Read(args[3]) : Ipv6Modes.Of(previous);
+        if (ipv6Mode is null)
+        {
+            return new IpcAck(false, "invalid IPv6 mode (auto/on/off)");
+        }
+        var ipv6Available = Ipv6Plan.Available(await store.GetConfigTextAsync(args[0], ct).ConfigureAwait(false));
+        var useIpv6 = ipv6Mode == Ipv6Mode.On || ipv6Mode == Ipv6Mode.Auto && ipv6Available;
 
         // Optional 5th arg: how the MTU is picked; a size sent without it stands for a choice of its own.
         var mtuMode = args.Count > 4
@@ -1193,12 +1279,17 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             return new IpcAck(false, "invalid websocket host");
         }
 
-        var updated = new ConfigTransport(args[0], on, mtu, useIpv6, mtuMode, useRouter, allowInbound, inboundNetwork, useRouting, host, port, previous?.AllowSignal ?? true, previous?.HoldTraffic ?? true);
+        var updated = new ConfigTransport(args[0], on, mtu, useIpv6, mtuMode, useRouter, allowInbound, inboundNetwork, useRouting, host, port, previous?.AllowSignal ?? true, previous?.HoldTraffic ?? true) { ServicesPort = previous?.ServicesPort ?? 0, Ipv6Mode = ipv6Mode };
+        var proxies = TransportProxyCatalog.For(store);
+        await proxies.EnsureSelectionAsync(args[0], ct).ConfigureAwait(false);
+        var proxyChanges = await TransportProxyChanges.CaptureAsync(store, IsRunningMember(args[0]) ? [args[0]] : [], ct).ConfigureAwait(false);
         await store.SetConfigTransportAsync(updated, ct);
+        await proxies.LegacySettingsAsync(args[0], previous, updated, args.Count > 11 && args[11] == "legacy", ct).ConfigureAwait(false);
 
         // Transport applies on a fresh tunnel; flag a reconnect when the running target is affected and something
         // actually changed - IPv6 also swaps the adapter address, so a real edit here always needs a fresh tunnel.
-        if ((previous is null || previous != updated) && IsRunningMember(args[0]))
+        if (IsRunningMember(args[0]) && (ConfigTransportChanges.RequiresRestart(previous, updated, ipv6Available: ipv6Available)
+            || (await proxyChanges.ChangedAsync(ct).ConfigureAwait(false)).Count > 0))
         {
             MarkRestartRequired(args[0]);
         }
@@ -1228,7 +1319,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         }
 
         var on = args[1].Trim().ToLowerInvariant() is "on" or "1" or "true" or "yes";
-        var previous = await store.GetConfigTransportAsync(args[0], ct).ConfigureAwait(false) ?? new ConfigTransport(args[0], false, 0);
+        var previous = await store.GetConfigTransportAsync(args[0], ct).ConfigureAwait(false) ?? new ConfigTransport(args[0], false, 0) { Ipv6Mode = Ipv6Mode.Auto };
         await store.SetConfigTransportAsync(previous with { AllowSignal = on }, ct).ConfigureAwait(false);
         if (previous.AllowSignal != on && IsRunningMember(args[0]))
         {
@@ -1252,7 +1343,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         }
 
         var on = args[1].Trim().ToLowerInvariant() is "on" or "1" or "true" or "yes";
-        var previous = await store.GetConfigTransportAsync(args[0], ct).ConfigureAwait(false) ?? new ConfigTransport(args[0], false, 0);
+        var previous = await store.GetConfigTransportAsync(args[0], ct).ConfigureAwait(false) ?? new ConfigTransport(args[0], false, 0) { Ipv6Mode = Ipv6Mode.Auto };
         await store.SetConfigTransportAsync(previous with { HoldTraffic = on }, ct).ConfigureAwait(false);
         logger.LogInformation("{Name}: a tunnel that has stood is taken down by the user alone: {On}", args[0], on);
         return new IpcAck(true, string.Empty);
@@ -1382,6 +1473,20 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     protected virtual IReadOnlyCollection<string> RunningMembers()
     {
         return control.Running && BoundTarget is { Length: > 0 } target ? [target] : [];
+    }
+
+    private async Task<IReadOnlyDictionary<string, RunningTransportProxy>> RunningTransportProxiesAsync(CancellationToken ct)
+    {
+        var actual = new Dictionary<string, RunningTransportProxy>(StringComparer.Ordinal);
+        foreach (var name in RunningMembers())
+        {
+            if (await RunningTransportState.ReadAsync(store, name, serviceManager, logger, ct).ConfigureAwait(false) is { } transport)
+            {
+                actual[name] = transport;
+            }
+        }
+
+        return actual;
     }
 
     /// <summary>
@@ -1569,6 +1674,33 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         return targets;
     }
 
+    // Refreshes the proxy catalog from server offers.
+    private async Task<IpcAck> RefreshProxyCatalogAsync(IReadOnlyList<string> args, CancellationToken ct)
+    {
+        if (args.Count == 0)
+        {
+            return await AskServersAsync(new IpcAck(true, string.Empty), ct).ConfigureAwait(false);
+        }
+
+        if (args.Count != 1)
+        {
+            return new IpcAck(false, "bad-proxy-command");
+        }
+
+        var scope = CurrentScope;
+        try
+        {
+            var proxies = await scope.Offers.RefreshProxiesAsync(args[0], await OfferTargetsAsync(scope, ct).ConfigureAwait(false),
+                OfferChangedAsync, ct).ConfigureAwait(false);
+            return new IpcAck(proxies.Failures.Count == 0, JsonSerializer.Serialize(
+                proxies.Failures.Count == 0 ? (object)proxies.Items : proxies, IpcJson.Options));
+        }
+        catch (TransportProxyFault ex)
+        {
+            return new IpcAck(false, ex.Code);
+        }
+    }
+
     // Asks the servers again behind a configuration that was stored.
     private async Task<IpcAck> AskServersAsync(IpcAck ack, CancellationToken ct)
     {
@@ -1594,12 +1726,27 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         await scope.Offers.WarmUnaskedAsync(await OfferTargetsAsync(scope, ct).ConfigureAwait(false), OfferChangedAsync, ct).ConfigureAwait(false);
     }
 
-    // A server that offers the tunnel something else now shows it in the next snapshot; a tunnel up whose server
-    // allows none but its own routing lists is put on one of them.
-    private async Task OfferChangedAsync(string config)
+    // A server that offers the tunnel something else now shows it in the next snapshot; a config whose server allows
+    // none but its own routing lists takes one of them, and a tunnel up on it takes the next connect.
+    private Task OfferChangedAsync(string config)
     {
-        FindAppsLater();
-        if (IsRunningMember(config) && await KeepServerListsAsync(activeScope.Store, config, CancellationToken.None).ConfigureAwait(false))
+        _ = CheckConfigurationUpdatesAsync(config);
+        return OfferSettingsChangedAsync(config);
+    }
+
+    private async Task OfferSettingsChangedAsync(string config)
+    {
+        var scope = CurrentScope;
+        FindAppsLater(scope);
+        if (IsRunningMember(config)
+            && (await scope.Store.GetConfigTransportAsync(config, CancellationToken.None).ConfigureAwait(false))?.AllowInbound == true
+            && activeScope.IsOwnedBy(scope.UserRoot, scope.Sid) && IsRunningMember(config))
+        {
+            MarkRestartRequired();
+        }
+
+        if (await KeepServerListsAsync(scope.Store, config, CancellationToken.None).ConfigureAwait(false)
+            && activeScope.IsOwnedBy(scope.UserRoot, scope.Sid) && IsRunningMember(config))
         {
             MarkRestartRequired();
         }
@@ -1886,6 +2033,19 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
                 }
             }
         }
+    }
+
+    private async Task<bool> RunningListAsync(long listId, CancellationToken ct)
+    {
+        foreach (var member in RunningMembers())
+        {
+            if (await store.GetActiveRoutingListIdAsync(member, ct).ConfigureAwait(false) == listId)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // The tunnel runs in its own process and polls for nothing: a rule change is announced to it here, and it
@@ -2193,7 +2353,9 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             listId = id;
         }
 
-        if (ServerListsOnly.Refusal(await ServerListsLimitAsync(ct).ConfigureAwait(false), listId) is { } refusal)
+        var selectedConfig = await store.GetSettingAsync(StateKeys.SelectedTarget, ct).ConfigureAwait(false);
+        var limit = string.IsNullOrEmpty(selectedConfig) ? null : await ServerListsOnly.OfAsync(store, selectedConfig, ct).ConfigureAwait(false);
+        if (ServerListsOnly.Refusal(limit, listId) is { } refusal)
         {
             return refusal;
         }
@@ -2217,7 +2379,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             _editingSelection.Release();
         }
 
-        logger.LogInformation("routing list {List} now applies to every configuration; with none picked, all traffic goes through the tunnel", listId);
+        logger.LogInformation("routing list {List} selected for {Config}", listId, selectedConfig);
         return new IpcAck(true, $"routing: {listId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"} (applies on reconnect)");
     }
 
@@ -3056,18 +3218,12 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             return new IpcAck(false, IpcMessage.Key("Agent_UpdateUrlNotSet"));
         }
 
-        // A manual check drives a checking state on the snapshot, so the tray shows "Checking…" and, once done,
-        // announces the up-to-date result (#15). Silent (#22) and background (UpdateCheckService) checks never
-        // set it, so the notice fires only for a user-initiated check.
-        if (!silent)
+        lock (_updateStateGate)
         {
-            lock (_updateStateGate)
+            if (!updateState.TryBeginCheck(silent))
             {
-                updateState.Checking = true;
-                updateState.CheckFailed = false;
+                return new IpcAck(false, IpcMessage.Key("Agent_UpdateOperationRunning"));
             }
-
-            await BroadcastIfChangedAsync(ct);
         }
 
         // The checking flag is always cleared, even if the check is cancelled (agent shutdown), so the tray
@@ -3075,18 +3231,19 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         var result = (Info: (UpdateInfo?)null, Faulted: true);
         try
         {
-            result = await TryCheckUpdateAsync(ct);
+            if (!silent)
+            {
+                await BroadcastIfChangedAsync(ct).ConfigureAwait(false);
+            }
+
+            result = await TryCheckUpdateAsync(ct).ConfigureAwait(false);
         }
         finally
         {
             var faulted = result.Faulted || result.Info is null;
             lock (_updateStateGate)
             {
-                if (!silent)
-                {
-                    updateState.Checking = false;
-                    updateState.CheckFailed = faulted;
-                }
+                updateState.EndCheck(faulted);
 
                 if (!faulted)
                 {
@@ -3133,19 +3290,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
     /// </summary>
     public async Task CheckUpdateOnTimerAsync(CancellationToken ct)
     {
-        var settings = await settingsStore.LoadAsync(ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(settings.UpdateUrl))
-        {
-            return;
-        }
-
-        var info = await FindUpdateAsync(settings, CurrentScope, ct).ConfigureAwait(false);
-        lock (_updateStateGate)
-        {
-            updateState.Latest = info;
-        }
-
-        await BroadcastIfChangedAsync(ct).ConfigureAwait(false);
+        await CheckUpdateAsync(["silent"], ct).ConfigureAwait(false);
     }
 
     // Reads the release the picked source offers on the channel and keeps what kept a server from answering.
@@ -3265,7 +3410,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         {
             "downloading" => UpdateDownloadPhase.Downloading,
             "downloaded" => UpdateDownloadPhase.Downloaded,
-            "installing" => UpdateDownloadPhase.Installing,
+            "installing" or "preparing" => UpdateDownloadPhase.Installing,
             _ => UpdateDownloadPhase.Idle,
         };
         var newFailed = phase == "failed";
@@ -3279,6 +3424,18 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         bool hadCancel;
         lock (_updateStateGate)
         {
+            if (updateState.CheckRunning && newPhase is UpdateDownloadPhase.Downloading or UpdateDownloadPhase.Installing)
+            {
+                return new IpcAck(false, IpcMessage.Key("Agent_UpdateOperationRunning"));
+            }
+
+            if (newPhase is UpdateDownloadPhase.Downloading or UpdateDownloadPhase.Installing
+                && updateState.Latest is { } current
+                && !string.Equals(version, current.Version, StringComparison.Ordinal))
+            {
+                return new IpcAck(false, IpcMessage.Key("Agent_UpdateOfferChanged"));
+            }
+
             hadCancel = updateState.CancelRequested;
             phaseChanged = updateState.DownloadPhase != newPhase || updateState.DownloadFailed != newFailed;
             percentChanged = updateState.DownloadPercent != percent;
@@ -3507,6 +3664,8 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         var link = boundState is not null ? control.Link : LinkReading.Empty;
         var now = boundState is not null ? control.Now : LinkNow.Unknown;
 
+        var transportProxies = await TransportProxyCatalog.For(store).ListAsync(ct).ConfigureAwait(false);
+        var proxyState = await store.GetTransportProxyStateAsync(ct).ConfigureAwait(false);
         var configs = new List<ConfigEntry>();
         // Computed at most once per snapshot, and only for a config that has no saved exclusions.
         var defaultExclusions = default(string);
@@ -3540,7 +3699,11 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             var vpnDns = VpnDns.Showing(configDns, offer.Dns(), WgConfigEditor.GetDns(configText), PrivateNetworks.Beside(routes.LocalSubnets()));
             offered.Add((name, offer));
             var offeredSubscription = member is null ? null : offer.Subscription();
-            configs.Add(new ConfigEntry(name, ReadEndpoint(configText), geoSettings?.GeoSplit ?? false, status, rules, transport?.UseWebSocket ?? false, configDns?.Servers ?? string.Empty, exclusions, transport?.Mtu ?? 0, transport?.UseIpv6 ?? false, handshake, reading.RxBitsPerSecond, reading.TxBitsPerSecond, reading.HandshakesPerMinute, shown.LossPercent, shown.RttMs, member?.Subscription ?? string.Empty, member is { Present: false }, WgConfigEditor.GetMtu(configText), transport?.MtuMode ?? MtuMode.Auto, MtuPlan.ResolveForLearnedLink(transport, configText), transport?.UseRouter ?? true, transport?.AllowInbound ?? false, transport?.InboundNetwork ?? false, string.Join(", ", WgConfigEditor.GetAddresses(configText)), WsEndpoint.Of(configText, offer, transport)?.Display() ?? string.Empty, transport?.UseRouting ?? true, transport?.WebSocketHost ?? string.Empty, transport?.WebSocketPort ?? 0, WsEndpoint.SourceOf(configText, offer) == WsSource.Settings, member is not null && stale.Contains(member.Subscription), reading.Churning, shown.LossStreak, transport?.AllowSignal ?? true, offer.SignalAllowed, transport?.HoldTraffic ?? true, configDns?.VpnMode ?? VpnDnsMode.Default, configDns?.VpnServers ?? string.Empty, vpnDns.Shown, vpnDns.Network, vpnDns.Server, vpnDns.Default, vpnDns.DefaultNetwork, offer.PresetsOnly, offer.Ours, offeredSubscription?.Fault ?? string.Empty, offeredSubscription?.Detail ?? string.Empty));
+            var runningTransport = IsRunningMember(name)
+                ? await RunningTransportState.ReadAsync(store, name, serviceManager, logger, ct).ConfigureAwait(false) : null;
+            configs.Add(new ConfigEntry(name, ReadEndpoint(configText), geoSettings?.GeoSplit ?? false, status, rules, transport?.UseWebSocket ?? false, configDns?.Servers ?? string.Empty, exclusions, transport?.Mtu ?? 0, Ipv6Plan.Enabled(transport, configText), handshake, reading.RxBitsPerSecond, reading.TxBitsPerSecond, reading.HandshakesPerMinute, shown.LossPercent, shown.RttMs, member?.Subscription ?? string.Empty, member is { Present: false }, WgConfigEditor.GetMtu(configText), transport?.MtuMode ?? MtuMode.Auto, MtuPlan.ResolveForLearnedLink(transport, configText), transport?.UseRouter ?? true, transport?.AllowInbound ?? false, transport?.InboundNetwork ?? false, string.Join(", ", WgConfigEditor.GetAddresses(configText)), WsEndpoint.Of(configText, offer, transport)?.Display() ?? string.Empty, transport?.UseRouting ?? true, transport?.WebSocketHost ?? string.Empty, transport?.WebSocketPort ?? 0, WsEndpoint.SourceOf(configText, offer) == WsSource.Settings, member is not null && stale.Contains(member.Subscription), reading.Churning, shown.LossStreak, transport?.AllowSignal ?? true, offer.SignalAllowed, transport?.HoldTraffic ?? true, configDns?.VpnMode ?? VpnDnsMode.Default, configDns?.VpnServers ?? string.Empty, vpnDns.Shown, vpnDns.Network, vpnDns.Server, vpnDns.Default, vpnDns.DefaultNetwork, offer.PresetsOnly, offer.Ours, offeredSubscription?.Fault ?? string.Empty, offeredSubscription?.Detail ?? string.Empty, proxyState.Selections.Single(one => one.Config == name).Reference, proxyState.Selections.Single(one => one.Config == name).UserChosen, runningTransport, proxyState.Selections.Single(one => one.Config == name).Enabled,
+                ServicesPort: transport?.ServicesPort ?? 0, DefaultServicesPort: offer.ServicesPort() > 0 ? offer.ServicesPort() : ConfigServices.Port(configText), Ipv6Mode: Ipv6Modes.Of(transport), Ipv6Available: Ipv6Plan.Available(configText),
+                TransportProxyAutomatic: proxyState.Selections.Single(one => one.Config == name).Automatic));
         }
 
         var routingLists = new List<RoutingListEntry>();
@@ -3580,7 +3743,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
         var installing = downloadedForCurrent && updateState.DownloadPhase == UpdateDownloadPhase.Installing;
         var connectFailed = owned && control.ConnectFailed;
         var disconnectFailed = owned && control.DisconnectFailed;
-        return Describe(new StatusSnapshot(Version(), boundTarget, configs, routingLists, owned && control.Running, boundStatus, owned && control.RestartRequired, selectedTarget, selectedRouting, sources,
+        return Describe(new StatusSnapshot(Version(), boundTarget, await ConfigurationUpdates.DescribeAsync(store, configs, ct).ConfigureAwait(false), routingLists, owned && control.Running, boundStatus, owned && control.RestartRequired, selectedTarget, selectedRouting, sources,
             settings.UpdateUrl,
             update?.Available ?? false,
             update?.Version ?? string.Empty,
@@ -3660,6 +3823,7 @@ internal class AgentStatusBroker(GeoFileUpdater geoFileUpdater, GeoUpdateChecker
             UpdateSourceErrorSince: updateFault.Since,
             UpdateSetupPin: update?.Route?.Pin ?? string.Empty, RoutingSelection: selection,
             AutomaticRoutingLists: automatic, RequiredRoutingLists: required,
+            TransportProxies: transportProxies,
             RoutingApplyErrors: RoutingProjection.Errors(registry.GetOrOpen(scope.UserRoot))), scope, states);
     }
 

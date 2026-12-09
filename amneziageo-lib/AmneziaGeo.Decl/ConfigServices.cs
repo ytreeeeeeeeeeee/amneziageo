@@ -18,6 +18,10 @@ public sealed record ServiceTarget(string Host, int Port, string PrivateKey, str
     /// </summary>
     public bool TakesSignal { get; init; } = true;
 
+    public string TlsName { get; init; } = string.Empty;
+    public string TlsPin { get; init; } = string.Empty;
+    public bool InsideTunnel { get; init; }
+
     /// <summary>
     /// Where the services answer plain inside the tunnel; empty for the address of the Endpoint.
     /// </summary>
@@ -77,9 +81,15 @@ public static class ConfigServices
         var serverKey = Value(text, "PublicKey");
 
         return host.Length > 0 && port > 0 && privateKey.Length > 0 && serverKey.Length > 0
-            ? new ServiceTarget(host, port, privateKey, serverKey)
+            ? new ServiceTarget(host, port, privateKey, serverKey) { TlsName = TlsName(text), TlsPin = TlsPin(text) }
             : null;
     }
+
+    internal static string ProxyList(string? text) => Comment(text, "AmneziaGeo Proxy List");
+
+    public static string TlsName(string? text) => Comment(text, "AmneziaGeo Services TLS Name");
+
+    public static string TlsPin(string? text) => Comment(text, "AmneziaGeo Services TLS Pin");
 
     // Reads the value of the first "Key = value" line under that key.
     private static string Value(string? text, string key)
@@ -122,7 +132,7 @@ public static class ConfigServices
     // Splits an Endpoint into its host, brackets aside, and its port.
     private static (string Host, int Port) Split(string endpoint)
     {
-        var value = endpoint.Trim();
+        var value = endpoint.Split('#', 2)[0].Trim();
         var colon = value.LastIndexOf(':');
         var bracketed = value.StartsWith('[') && colon > value.LastIndexOf(']');
         if (colon <= 0 || (!bracketed && value.IndexOf(':') != colon))

@@ -1,4 +1,3 @@
-using System;
 using System.Collections.ObjectModel;
 using System.Windows.Input;
 using Avalonia;
@@ -8,415 +7,391 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using AmneziaGeo.Ui.Services;
+using AmneziaGeo.Ui.ViewModels;
 
 namespace AmneziaGeo.Ui.Controls;
 
-/// <summary>
-/// Перетаскивание элемента списка на новое место: мышь тянет сразу, палец - после удержания, а там, где
-/// жест делит ось со свайпом, удержания ждут оба. Список перестраивается под указателем, сложенный порядок
-/// уходит команде.
-/// </summary>
 internal sealed class ListReorder<TRow>
     where TRow : class
 {
-    // Travel that turns a press into a drag.
-    private const double Threshold = 10;
-
-    private const RoutingStrategies Both = RoutingStrategies.Tunnel | RoutingStrategies.Bubble;
-
-    // Hold that arms a drag, leaving shorter presses to the list's own scrolling and swiping.
-    private static readonly TimeSpan HoldTime = TimeSpan.FromMilliseconds(450);
-
-    // Перестановка с пульта переживает карточку: перемещение пересобирает её контейнер.
-    private static TRow? _held;
-
-    private static List<TRow>? _before;
-
-    private static ICommand? _heldDrop;
-
+    private static readonly ReorderSession<TRow> Session = new();
+    private static readonly HashSet<ListReorder<TRow>> Attached = [];
+    private static readonly HashSet<Visual> Watched = [];
+    private static ItemsControl? _watched;
+    private static bool _checking;
     private readonly Control _item;
-    private readonly bool _vertical;
-    private readonly DispatcherTimer _hold;
-    private ItemsControl? _list;
-    private Panel? _panel;
-    private ObservableCollection<TRow>? _rows;
-    private TRow? _dragged;
-    private ICommand? _drop;
+    private readonly Button _face;
+    private readonly Button _entry;
+    private readonly Control _footer;
+    private readonly Control _frame;
+    private readonly ReorderBar _bar;
+    private readonly Func<string> _title;
+    private readonly Func<ActionSheetViewModel?> _sheet;
+    private readonly Control[] _actions;
+    private readonly bool _faceFocusable;
+    private readonly DispatcherTimer _hold = new() { Interval = TimeSpan.FromMilliseconds(550) };
+    private TopLevel? _pressRoot;
+    private IPointer? _pointer;
     private Point _origin;
-    private bool _pressed;
-    private bool _armed;
-    private bool _moved;
+    private bool _consumed;
+
+    static ListReorder()
+    {
+        Session.Changed += UpdateSession;
+    }
 
     /// <summary>
     /// ctor
     /// </summary>
-    public ListReorder(Control item, bool vertical)
+    public ListReorder(Control item, Button face, Button entry, Control footer, Control frame, ReorderBar bar,
+        Func<string> title, Func<ActionSheetViewModel?> sheet, params Control[] actions)
     {
         _item = item;
-        _vertical = vertical;
-        _hold = new DispatcherTimer { Interval = HoldTime };
+        _face = face;
+        _entry = entry;
+        _footer = footer;
+        _frame = frame;
+        _bar = bar;
+        _title = title;
+        _sheet = sheet;
+        _actions = actions;
+        _faceFocusable = face.Focusable;
         _hold.Tick += OnHeld;
+        entry.Click += (_, _) => Start();
+        bar.MoveRequested += Move;
+        bar.Completed += () => Finish(cancel: false);
+        bar.Canceled += () => Finish(cancel: true);
+        item.AddHandler(InputElement.PointerPressedEvent, OnPressed, RoutingStrategies.Tunnel);
+        item.AddHandler(InputElement.PointerCaptureLostEvent, OnCaptureLost, RoutingStrategies.Tunnel, handledEventsToo: true);
     }
 
-    /// <summary>
-    /// Идёт ли перетаскивание.
-    /// </summary>
-    public bool Dragging { get; private set; }
-
-    /// <summary>
-    /// Ждать ли удержания и от мыши: на элементе со свайпом жесты делят ось.
-    /// </summary>
-    public bool HoldFirst { get; set; }
-
-    /// <summary>
-    /// Взят ли этот элемент в перестановку с пульта.
-    /// </summary>
-    public bool Ordering => _held is not null && ReferenceEquals(_held, _item.DataContext);
-
-    /// <summary>
-    /// Список, в котором стоит элемент.
-    /// </summary>
-    public ItemsControl? List => _item.FindAncestorOfType<ItemsControl>();
-
-    /// <summary>
-    /// Команда, принимающая сложенный порядок после броска. Берётся в начале жеста: перестановка
-    /// пересобирает контейнер элемента и снимает с него привязки.
-    /// </summary>
     public ICommand? Dropped { get; set; }
 
-    /// <summary>
-    /// Сколько элементов стоит в строке списка.
-    /// </summary>
-    public int Columns()
-    {
-        return List?.ItemsPanelRoot is UniformGrid { Columns: > 0 } grid ? grid.Columns : 1;
-    }
+    private ItemsControl? List => _item.FindAncestorOfType<ItemsControl>();
 
-    /// <summary>
-    /// Берёт элемент в перестановку с пульта, запоминая порядок до неё.
-    /// </summary>
-    public bool Hold()
+    private bool Ordering => Session.Row is not null && ReferenceEquals(Session.Row, _item.DataContext)
+        && ReferenceEquals(Session.Rows, List?.ItemsSource);
+
+    private int Columns => List?.ItemsPanelRoot is UniformGrid { Columns: > 0 } grid ? grid.Columns : 1;
+
+    private bool CanStart => List is { ItemsSource: ObservableCollection<TRow> { Count: > 1 } }
+        && _item.DataContext is TRow && Dropped?.CanExecute(null) == true;
+
+    public static bool IsPreviewing(ObservableCollection<TRow> rows) => ReferenceEquals(Session.Rows, rows);
+
+    public static bool CancelPreview(Visual scope)
     {
-        if (!Bind(out var rows, out var row))
+        var active = Attached.FirstOrDefault(item => item.Ordering && item._item.IsEffectivelyVisible
+            && item._item.GetSelfAndVisualAncestors().Contains(scope));
+        if (active is null)
         {
             return false;
         }
 
-        _held = row;
-        _before = [.. rows];
-        _heldDrop = Dropped;
+        active.Finish(cancel: true);
         return true;
     }
 
-    /// <summary>
-    /// Двигает взятый элемент на шаг, не записывая порядок. Возвращает новое место или -1.
-    /// </summary>
-    public int Nudge(int delta)
+    public void Attach()
     {
-        return Ordering ? Shift(delta) : -1;
+        Attached.Add(this);
+        Refresh();
     }
 
-    /// <summary>
-    /// Записывает порядок и отпускает элемент. Возвращает место элемента.
-    /// </summary>
-    public int Fix()
+    public void Detach()
     {
-        var drop = _heldDrop;
-        var moved = Moved();
-        var at = Place();
-        Free();
-        if (moved && drop?.CanExecute(null) == true)
-        {
-            drop.Execute(null);
-        }
-
-        return at;
+        ClearPress();
+        Attached.Remove(this);
+        CheckVisibility();
     }
 
-    /// <summary>
-    /// Возвращает порядок, что был до взятия, и отпускает элемент. Возвращает место элемента.
-    /// </summary>
-    public int Undo()
+    public void Refresh()
     {
-        var before = _before;
-        if (before is not null && Bind(out var rows, out _))
+        var ordering = Ordering;
+        _footer.IsVisible = !ordering;
+        _frame.IsVisible = ordering;
+        _face.Focusable = ordering || _faceFocusable;
+        foreach (var action in _actions)
         {
-            for (var i = 0; i < before.Count; i++)
-            {
-                var at = rows.IndexOf(before[i]);
-                if (at >= 0 && at != i)
-                {
-                    rows.Move(at, i);
-                }
-            }
+            action.IsHitTestVisible = !ordering;
         }
 
-        var place = Place();
-        Free();
-        return place;
+        var columns = Columns;
+        _bar.Update(ordering, columns, delta => ordering && Session.CanMove(delta, columns));
     }
 
-    /// <summary>
-    /// Принимает нажатие: мышь ждёт смещения, палец - удержания.
-    /// </summary>
-    public void Press(PointerPressedEventArgs e)
+    public bool ShowMenu()
     {
-        Cancel();
-        _pressed = true;
-        _origin = e.GetPosition(_item);
-        _armed = !HoldFirst && e.Pointer.Type == PointerType.Mouse;
-        if (!_armed)
-        {
-            _hold.Start();
-        }
-    }
-
-    /// <summary>
-    /// Ведёт элемент за указателем, пока список не взял жест на себя. Возвращает, взято ли движение.
-    /// </summary>
-    public bool Move(PointerEventArgs e)
-    {
-        if (Dragging)
-        {
-            return true;
-        }
-
-        if (!_pressed)
+        if (!CanStart || _sheet() is not { } sheet)
         {
             return false;
         }
 
-        var point = e.GetPosition(_item);
-        var travel = _vertical
-            ? Math.Abs(point.Y - _origin.Y)
-            : Math.Max(Math.Abs(point.X - _origin.X), Math.Abs(point.Y - _origin.Y));
-
-        // A pointer that travels before the hold is scrolling or swiping: the drag never starts.
-        if (!_armed)
+        var row = _item.DataContext;
+        CardMenu.Present(sheet, _title(), () =>
         {
-            if (travel >= Threshold)
+            if (ReferenceEquals(row, _item.DataContext))
             {
-                Cancel();
+                Start();
             }
+        });
+        return true;
+    }
 
+    public bool HandleKey(KeyEventArgs e)
+    {
+        if (!Ordering)
+        {
             return false;
         }
 
-        return travel >= Threshold && Start(e);
-    }
-
-    /// <summary>
-    /// Завершает жест на элементе. Возвращает, было ли перетаскивание.
-    /// </summary>
-    public bool Release()
-    {
-        if (Dragging)
+        if (e.Key is Key.Left or Key.Right or Key.Up or Key.Down)
         {
-            Finish();
-            return true;
+            var step = CardGesture.Step(e.Key, Columns);
+            if (step != 0)
+            {
+                Move(step);
+            }
+
+            e.Handled = true;
+        }
+        else if (e.Key is Key.Enter or Key.Space && !_bar.IsKeyboardFocusWithin)
+        {
+            Finish(cancel: false);
+            e.Handled = true;
+        }
+        else if (e.Key is Key.Escape or Key.BrowserBack)
+        {
+            Finish(cancel: true);
+            e.Handled = true;
         }
 
-        Cancel();
-        return false;
+        return true;
     }
 
-    /// <summary>
-    /// Бросает жест, оставляя список там, где он уже стоит.
-    /// </summary>
-    public void Cancel()
+    private void Start()
+    {
+        if (!_item.IsEffectivelyVisible || !CanStart || List?.ItemsSource is not ObservableCollection<TRow> rows
+            || _item.DataContext is not TRow row || Dropped is not { } drop)
+        {
+            return;
+        }
+
+        Session.Begin(rows, row, () => drop.Execute(null));
+        Land(List, row, focusEntry: false);
+    }
+
+    private void Move(int delta)
+    {
+        var list = List;
+        var row = Session.Row;
+        if (Ordering && Session.Move(delta, Columns) >= 0)
+        {
+            Land(list, row, focusEntry: false);
+        }
+    }
+
+    private void Finish(bool cancel)
+    {
+        if (!Ordering)
+        {
+            return;
+        }
+
+        var list = List;
+        var row = Session.Row;
+        if (cancel)
+        {
+            Session.Cancel();
+        }
+        else
+        {
+            Session.Commit();
+        }
+
+        Land(list, row, focusEntry: true);
+    }
+
+    private static void Land(ItemsControl? list, TRow? row, bool focusEntry)
+    {
+        if (list is null || row is null)
+        {
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            var card = Attached.FirstOrDefault(item => ReferenceEquals(item.List, list)
+                && ReferenceEquals(item._item.DataContext, row) && item._item.IsEffectivelyVisible)
+                ?? Attached.FirstOrDefault(item => ReferenceEquals(item._item.DataContext, row) && item._item.IsEffectivelyVisible);
+            if (card is null)
+            {
+                return;
+            }
+
+            if (UiPlatform.WalksFocus)
+            {
+                var target = focusEntry && card._entry.Focusable ? card._entry : card._face;
+                target.Focus(NavigationMethod.Directional);
+            }
+
+            if (card.List?.ContainerFromItem(row) is Control container
+                && container.GetVisualParent() is Control panel)
+            {
+                panel.BringIntoView(container.Bounds);
+            }
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void OnPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (e.Pointer.Type != PointerType.Touch || UiPlatform.IsTelevision || Session.Row is not null
+            || !CanStart || TopLevel.GetTopLevel(_item) is not { } root || e.Source is not Visual source
+            || source.GetSelfAndVisualAncestors().OfType<Button>().FirstOrDefault() != _face)
+        {
+            return;
+        }
+
+        ClearPress();
+        _pressRoot = root;
+        _pointer = e.Pointer;
+        _origin = e.GetPosition(root);
+        root.AddHandler(InputElement.PointerMovedEvent, OnMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
+        root.AddHandler(InputElement.PointerReleasedEvent, OnReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+        _hold.Start();
+    }
+
+    private void OnMoved(object? sender, PointerEventArgs e)
+    {
+        if (_hold.IsEnabled && e.Pointer == _pointer && _pressRoot is { } root)
+        {
+            var delta = e.GetPosition(root) - _origin;
+            if (Math.Max(Math.Abs(delta.X), Math.Abs(delta.Y)) >= 5)
+            {
+                ClearPress();
+            }
+        }
+    }
+
+    private void OnReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (e.Pointer == _pointer)
+        {
+            e.Handled |= _consumed;
+            ClearPress();
+        }
+    }
+
+    private void OnCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        if (e.Pointer == _pointer && _hold.IsEnabled)
+        {
+            ClearPress();
+        }
+    }
+
+    private void ClearPress()
     {
         _hold.Stop();
-        _pressed = false;
-        _armed = false;
-        if (Dragging)
-        {
-            Stop();
-        }
+        _pressRoot?.RemoveHandler(InputElement.PointerMovedEvent, OnMoved);
+        _pressRoot?.RemoveHandler(InputElement.PointerReleasedEvent, OnReleased);
+        _pressRoot = null;
+        _pointer = null;
+        _consumed = false;
     }
 
-    // Место элемента в списке.
-    private int Place()
-    {
-        return Bind(out var rows, out var row) ? rows.IndexOf(row) : -1;
-    }
-
-    // Порядок разошёлся с тем, что был снят при взятии.
-    private bool Moved()
-    {
-        if (_before is not { } before || !Bind(out var rows, out _))
-        {
-            return false;
-        }
-
-        if (rows.Count != before.Count)
-        {
-            return true;
-        }
-
-        for (var i = 0; i < rows.Count; i++)
-        {
-            if (!ReferenceEquals(rows[i], before[i]))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static void Free()
-    {
-        _held = null;
-        _before = null;
-        _heldDrop = null;
-    }
-
-    // Переставляет элемент на шаг по списку, упираясь в его края.
-    private int Shift(int delta)
-    {
-        if (delta == 0 || !Bind(out var rows, out var row))
-        {
-            return -1;
-        }
-
-        var from = rows.IndexOf(row);
-        var to = from + delta;
-        if (from < 0 || to < 0 || to >= rows.Count)
-        {
-            return -1;
-        }
-
-        rows.Move(from, to);
-        return to;
-    }
-
-    // Список и строка, за которую держится элемент.
-    private bool Bind(out ObservableCollection<TRow> rows, out TRow row)
-    {
-        if (List is { ItemsSource: ObservableCollection<TRow> found } && _item.DataContext is TRow item)
-        {
-            rows = found;
-            row = item;
-            return true;
-        }
-
-        rows = default!;
-        row = default!;
-        return false;
-    }
-
-    // The hold arms what a finger's press alone leaves to the list.
     private void OnHeld(object? sender, EventArgs e)
     {
         _hold.Stop();
-        _armed = _pressed;
-    }
-
-    // The list carries the drag, and the row it started on is remembered: a move rebuilds the element's
-    // container, and a rebuilt container holds neither the gesture nor the row it stood for.
-    private bool Start(PointerEventArgs e)
-    {
-        if (_item.FindAncestorOfType<ItemsControl>() is not { ItemsPanelRoot: { } panel } list
-            || list.ItemsSource is not ObservableCollection<TRow> rows
-            || _item.DataContext is not TRow dragged)
+        if (_item.IsEffectivelyVisible && _pointer is not null)
         {
-            return false;
-        }
-
-        _list = list;
-        _panel = panel;
-        _rows = rows;
-        _dragged = dragged;
-        _drop = Dropped;
-        _moved = false;
-        Dragging = true;
-        _item.Opacity = 0.6;
-        e.Pointer.Capture(list);
-        // Both phases: the captured list is the event's own target, and a target is not tunnelled through.
-        list.AddHandler(InputElement.PointerMovedEvent, OnListMoved, Both);
-        list.AddHandler(InputElement.PointerReleasedEvent, OnListReleased, Both);
-        list.AddHandler(InputElement.PointerCaptureLostEvent, OnListCaptureLost, RoutingStrategies.Direct);
-        Carry(e);
-        return true;
-    }
-
-    private void OnListMoved(object? sender, PointerEventArgs e)
-    {
-        if (Dragging)
-        {
-            Carry(e);
-            e.Handled = true;
+            _consumed = ShowMenu();
         }
     }
 
-    private void OnListReleased(object? sender, PointerReleasedEventArgs e)
+    private static void UpdateSession()
     {
-        if (Dragging)
+        foreach (var item in Attached.ToArray())
         {
-            e.Handled = true;
-            Finish();
+            item.Refresh();
         }
+
+        Watch(VisibleItem()?.List);
+        CheckVisibility();
     }
 
-    // The pointer is freed before the release is delivered, so this, not the release, is where a drag usually
-    // ends; the order it left the list in is stored either way.
-    private void OnListCaptureLost(object? sender, PointerCaptureLostEventArgs e)
-    {
-        Finish();
-    }
+    private static ListReorder<TRow>? VisibleItem() =>
+        Attached.FirstOrDefault(item => item.Ordering && item._item.IsEffectivelyVisible);
 
-    // The drop stores the order the list now stands in; a drag that moved nothing stores nothing.
-    private void Finish()
+    private static void Watch(ItemsControl? list)
     {
-        var moved = _moved;
-        var drop = _drop;
-        _hold.Stop();
-        _pressed = false;
-        _armed = false;
-        Stop();
-        if (moved && drop?.CanExecute(null) == true)
-        {
-            drop.Execute(null);
-        }
-    }
-
-    private void Stop()
-    {
-        Dragging = false;
-        _item.Opacity = 1;
-        _list?.RemoveHandler(InputElement.PointerMovedEvent, OnListMoved);
-        _list?.RemoveHandler(InputElement.PointerReleasedEvent, OnListReleased);
-        _list?.RemoveHandler(InputElement.PointerCaptureLostEvent, OnListCaptureLost);
-        _list = null;
-        _panel = null;
-        _rows = null;
-        _dragged = null;
-        _drop = null;
-    }
-
-    // Puts the dragged element in the slot the pointer stands over.
-    private void Carry(PointerEventArgs e)
-    {
-        if (_panel is null || _rows is null || _dragged is null)
+        if (ReferenceEquals(_watched, list))
         {
             return;
         }
 
-        var from = _rows.IndexOf(_dragged);
-        if (from < 0)
+        foreach (var visual in Watched)
         {
-            return;
+            visual.PropertyChanged -= OnVisibilityChanged;
         }
 
-        var point = e.GetPosition(_panel);
-        for (var i = 0; i < _panel.Children.Count; i++)
+        Watched.Clear();
+        if (_watched is not null)
         {
-            if (_panel.Children[i].Bounds.Contains(point) && i != from)
+            _watched.LayoutUpdated -= OnLayout;
+        }
+
+        _watched = list;
+        if (list is not null)
+        {
+            list.LayoutUpdated += OnLayout;
+            foreach (var visual in list.GetSelfAndVisualAncestors())
             {
-                _rows.Move(from, i);
-                _moved = true;
-                return;
+                Watched.Add(visual);
+                visual.PropertyChanged += OnVisibilityChanged;
             }
         }
+    }
+
+    private static void OnVisibilityChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Visual.IsVisibleProperty || e.Property == ItemsControl.ItemsSourceProperty)
+        {
+            CheckVisibility();
+        }
+    }
+
+    private static void OnLayout(object? sender, EventArgs e)
+    {
+        foreach (var item in Attached.Where(item => item.Ordering))
+        {
+            item.Refresh();
+        }
+
+        CheckVisibility();
+    }
+
+    private static void CheckVisibility()
+    {
+        if (_checking || Session.Row is null)
+        {
+            return;
+        }
+
+        _checking = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _checking = false;
+            var item = VisibleItem();
+            if (Session.Row is not null && item is null)
+            {
+                Session.Cancel();
+            }
+            else
+            {
+                Watch(item?.List);
+            }
+        }, DispatcherPriority.Loaded);
     }
 }

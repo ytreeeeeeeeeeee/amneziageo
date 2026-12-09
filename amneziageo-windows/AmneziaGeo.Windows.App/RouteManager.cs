@@ -3,13 +3,14 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 
 namespace AmneziaGeo.Windows.App;
 
 /// <summary>
 /// Manages tunnel route-table entries via iphlpapi.
 /// </summary>
-internal sealed partial class RouteManager
+internal sealed partial class RouteManager(ILogger<RouteManager> logger)
 {
     private const ushort AfInet = 2;
     private const ushort AfInet6 = 23;
@@ -70,11 +71,10 @@ internal sealed partial class RouteManager
         }
     }
 
-    // Deletes the remembered route for this exact (dest, prefix, interface). Returns false when we did not install
-    // it (caller falls back to the table scan) or when the remembered row no longer matches the OS entry.
+    // Deletes a recorded route.
     private bool TryDeleteRemembered(IPAddress ip, byte prefix, uint ifIndex)
     {
-        MIB_IPFORWARD_ROW2 row;
+        var row = default(MIB_IPFORWARD_ROW2);
         lock (_addedLock)
         {
             if (!_added.Remove(KeyOf(ip, prefix, ifIndex), out row))
@@ -92,19 +92,22 @@ internal sealed partial class RouteManager
     public bool AddEndpointExclusion(string name, IPAddress endpoint)
     {
         using var turn = TakeRoutesTurn();
-        var (gateway, interfaceIndex) = FindPhysicalGateway(endpoint);
-        if (gateway is null)
+        var (hop, interfaceIndex) = EndpointHop(endpoint);
+        var six = endpoint.AddressFamily == AddressFamily.InterNetworkV6;
+        var prefix = (byte)(six ? 128 : 32);
+        if (interfaceIndex == 0 || !six && hop is null)
         {
-            RouteLog.Write("endpoint-excl", $"{endpoint}/32", "physical gw", ok: false, "no gateway found");
+            RouteLog.Write("endpoint-excl", $"{endpoint}/{prefix}", "physical gw", ok: false, "no gateway found");
             return false;
         }
 
-        var row = NewRow(endpoint, 32, interfaceIndex, gateway);
+        var gateway = hop ?? IPAddress.IPv6Any;
+        var row = six ? NewRowV6(endpoint, prefix, interfaceIndex, ToHop(gateway)) : NewRow(endpoint, prefix, interfaceIndex, gateway);
         var result = CreateIpForwardEntry2(ref row);
         var ok = result is NoError or ErrorObjectAlreadyExists;
         var record = RouteStateFile.Through(endpoint.ToString(), interfaceIndex, gateway.ToString());
         var ours = Ours(result, new Lazy<RouteStateFile.Held>(() => RouteStateFile.Recorded(TunnelPaths.RouteStateFiles())), record);
-        RouteLog.Write("endpoint-excl", $"{endpoint}/32", $"{gateway} if{interfaceIndex}", ok, ok && !ours ? StoodBefore : null);
+        RouteLog.Write("endpoint-excl", $"{endpoint}/{prefix}", $"{gateway} if{interfaceIndex}", ok, ok && !ours ? StoodBefore : null);
         if (ours)
         {
             PersistStateAdds(TunnelPaths.RouteStateFile(name), [record]);
@@ -122,16 +125,17 @@ internal sealed partial class RouteManager
         var path = TunnelPaths.RouteStateFile(name);
         var held = RouteStateFile.HeldElsewhere(path, TunnelPaths.RouteStateFiles());
         var entry = endpoint.ToString();
+        var prefix = endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32;
         foreach (var record in RouteStateFile.Read(path).Where(line => RouteStateFile.Entry(line) == entry))
         {
             if (held.Holds(record))
             {
-                RouteLog.Write("keep endpoint", $"{endpoint}/32", HopOf(record), ok: true, "another tunnel stands on it");
+                RouteLog.Write("keep endpoint", $"{endpoint}/{prefix}", HopOf(record), ok: true, "another tunnel stands on it");
             }
             else
             {
                 var result = DeleteRecorded(record);
-                RouteLog.Write("rm endpoint", $"{endpoint}/32", HopOf(record), result is NoError or ErrorNotFound, Said(result));
+                RouteLog.Write("rm endpoint", $"{endpoint}/{prefix}", HopOf(record), result is NoError or ErrorNotFound, Said(result));
             }
 
             UpdateState(name, record, add: false);
@@ -263,54 +267,25 @@ internal sealed partial class RouteManager
     /// <summary>
     /// Adds a host route for one address through the given physical hop.
     /// </summary>
-    public bool AddDirectHost(IPAddress address, IPAddress? gateway, uint interfaceIndex)
+    public bool AddDirectHost(string tunnel, IPAddress address, IPAddress? gateway, uint interfaceIndex)
     {
-        if (address.AddressFamily != AddressFamily.InterNetwork || interfaceIndex == 0)
-        {
-            return false;
-        }
-
-        var row = NewRow(address, 32, interfaceIndex, gateway);
-        var result = CreateIpForwardEntry2(ref row);
-        var ok = result is NoError or ErrorObjectAlreadyExists;
-        if (ok)
-        {
-            Remember(address, 32, interfaceIndex, row);
-        }
-
-        return ok;
+        return AddOwnedHostRoute(tunnel, address, gateway, interfaceIndex, metric: 1);
     }
 
     /// <summary>
     /// Removes a host route added by <see cref="AddDirectHost"/>.
     /// </summary>
-    public void RemoveDirectHost(IPAddress address, uint interfaceIndex)
+    public void RemoveDirectHost(string tunnel, IPAddress address, uint interfaceIndex)
     {
-        if (!TryDeleteRemembered(address, 32, interfaceIndex))
-        {
-            DeleteManagedRoutes(address, interfaceIndex, 32);
-        }
+        RemoveOwnedHostRoutes(tunnel, address, interfaceIndex, metric: 1);
     }
 
     /// <summary>
     /// Adds a host route for one address into the gateway adapter.
     /// </summary>
-    public bool AddGatewayHost(IPAddress address, uint interfaceIndex, IPAddress hop)
+    public bool AddGatewayHost(string tunnel, IPAddress address, uint interfaceIndex, IPAddress hop)
     {
-        if (address.AddressFamily != AddressFamily.InterNetwork || interfaceIndex == 0)
-        {
-            return false;
-        }
-
-        var row = NewRow(address, 32, interfaceIndex, hop);
-        row.Metric = 0;
-        var result = CreateIpForwardEntry2(ref row);
-        var ok = result is NoError or ErrorObjectAlreadyExists;
-        if (ok)
-        {
-            Remember(address, 32, interfaceIndex, row);
-        }
-
+        var ok = AddOwnedHostRoute(tunnel, address, hop, interfaceIndex, metric: 0);
         RouteLog.Write("gateway +host", $"{address}/32", $"{hop} if{interfaceIndex}", ok);
         return ok;
     }
@@ -318,9 +293,9 @@ internal sealed partial class RouteManager
     /// <summary>
     /// Removes a host route added by <see cref="AddGatewayHost"/>.
     /// </summary>
-    public void RemoveGatewayHost(IPAddress address, uint interfaceIndex)
+    public void RemoveGatewayHost(string tunnel, IPAddress address, uint interfaceIndex)
     {
-        RemoveDirectHost(address, interfaceIndex);
+        RemoveOwnedHostRoutes(tunnel, address, interfaceIndex, metric: 0);
     }
 
     /// <summary>
@@ -488,16 +463,17 @@ internal sealed partial class RouteManager
     /// <summary>
     /// Whether an adapter that is not ours has a route to the address.
     /// </summary>
-    public bool ReachesBeside(IPAddress address)
-    {
-        if (BestRouteIndex(address, 0) is not { } best)
-        {
-            return false;
-        }
+    public bool ReachesBeside(IPAddress address) => EndpointHop(address).InterfaceIndex != 0;
 
-        if (!IsOwnAdapter(best))
+    /// <summary>
+    /// Finds the route beside the client's adapters.
+    /// </summary>
+    public (IPAddress? Gateway, uint InterfaceIndex) EndpointHop(IPAddress address)
+    {
+        var best = FindPhysicalGateway(address);
+        if (best.InterfaceIndex == 0 || !IsOwnAdapter(best.InterfaceIndex))
         {
-            return true;
+            return best;
         }
 
         foreach (var nic in NetworkAdapters.All())
@@ -510,27 +486,14 @@ internal sealed partial class RouteManager
                 continue;
             }
 
-            if (BestRouteIndex(address, index) == index)
+            var beside = FindPhysicalGateway(address, index);
+            if (beside.InterfaceIndex == index)
             {
-                return true;
+                return beside;
             }
         }
 
-        return false;
-    }
-
-    // The interface of the best route to the address, kept to the named interface when one is given.
-    private static uint? BestRouteIndex(IPAddress address, uint interfaceIndex)
-    {
-        var dest = ToSockaddr(address);
-        var best = new MIB_IPFORWARD_ROW2();
-        var source = new SOCKADDR_INET();
-        if (GetBestRoute2(IntPtr.Zero, interfaceIndex, IntPtr.Zero, ref dest, 0, ref best, ref source) != NoError)
-        {
-            return null;
-        }
-
-        return best.InterfaceIndex;
+        return (null, 0);
     }
 
     // The address as the routing calls take it.
@@ -549,6 +512,7 @@ internal sealed partial class RouteManager
             sin6_addr_1 = BitConverter.ToUInt32(bytes, 4),
             sin6_addr_2 = BitConverter.ToUInt32(bytes, 8),
             sin6_addr_3 = BitConverter.ToUInt32(bytes, 12),
+            sin6_scope_id = (uint)address.ScopeId,
         };
     }
 
@@ -1011,6 +975,29 @@ internal sealed partial class RouteManager
         return BestOn(interfaceIndex, IPAddress.Parse("192.0.2.1")) is { } best && best.DestinationPrefix.PrefixLength == 0;
     }
 
+    public static bool ReachesOn(uint interfaceIndex, IPAddress address)
+    {
+        if (interfaceIndex == 0)
+        {
+            return false;
+        }
+
+        var destination = new SOCKADDR_INET { si_family = address.AddressFamily == AddressFamily.InterNetworkV6 ? AfInet6 : AfInet };
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            WriteV6(ref destination, address);
+        }
+        else
+        {
+            destination.sin_addr = ToRouteAddress(address);
+        }
+
+        var route = new MIB_IPFORWARD_ROW2();
+        var source = new SOCKADDR_INET();
+        return GetBestRoute2(IntPtr.Zero, interfaceIndex, IntPtr.Zero, ref destination, 0, ref route, ref source) == NoError
+            && route.InterfaceIndex == interfaceIndex;
+    }
+
     // The best route the adapter has toward the address, null when it has none.
     private static MIB_IPFORWARD_ROW2? BestOn(uint interfaceIndex, IPAddress address)
     {
@@ -1459,6 +1446,9 @@ internal sealed partial class RouteManager
         return FindInterfaceIndex(TunnelDevice.NameOf(tunnelName));
     }
 
+    public uint? FindTunnelIndex(string tunnelName, AddressFamily family) =>
+        FindInterfaceIndex(TunnelDevice.NameOf(tunnelName), family);
+
     /// <summary>
     /// Returns whether the tunnel adapter has addresses and none of them is still in duplicate address detection.
     /// </summary>
@@ -1490,7 +1480,9 @@ internal sealed partial class RouteManager
     /// <summary>
     /// Returns the IPv4 interface index of a network adapter by name.
     /// </summary>
-    public uint? FindInterfaceIndex(string adapterName)
+    public uint? FindInterfaceIndex(string adapterName) => FindInterfaceIndex(adapterName, AddressFamily.InterNetwork);
+
+    public uint? FindInterfaceIndex(string adapterName, AddressFamily family)
     {
         foreach (var nic in NetworkAdapters.All())
         {
@@ -1499,14 +1491,21 @@ internal sealed partial class RouteManager
                 continue;
             }
 
-            var index = Ipv4Index(nic);
-            if (index is not null)
-            {
-                return (uint)index.Value;
-            }
+            return FamilyIndex(family, Ipv4Index(nic), Ipv6Index(nic));
         }
 
         return null;
+    }
+
+    internal static uint? FamilyIndex(AddressFamily family, int? ipv4, int? ipv6)
+    {
+        var index = family switch
+        {
+            AddressFamily.InterNetwork => ipv4,
+            AddressFamily.InterNetworkV6 => ipv6,
+            _ => null,
+        };
+        return index is > 0 ? (uint)index.Value : null;
     }
 
     private static MIB_IPFORWARD_ROW2 NewRow(IPAddress destination, byte prefixLength, uint interfaceIndex, IPAddress? nextHop)
@@ -1650,6 +1649,18 @@ internal sealed partial class RouteManager
         }
     }
 
+    private static int? Ipv6Index(NetworkInterface nic)
+    {
+        try
+        {
+            return nic.GetIPProperties().GetIPv6Properties()?.Index;
+        }
+        catch (NetworkInformationException)
+        {
+            return null;
+        }
+    }
+
     // Adapter unicast addresses, empty when the adapter can't be queried.
     private static IReadOnlyList<UnicastIPAddressInformation> UnicastAddresses(NetworkInterface nic)
     {
@@ -1665,23 +1676,28 @@ internal sealed partial class RouteManager
 
     // Physical next hop for a destination read straight from the OS routing table in one native lookup, skipping
     // the GetAllNetworkInterfaces + per-adapter GetIPProperties enumeration that stalls on adapter-heavy hosts.
-    private static (IPAddress? Gateway, uint InterfaceIndex) FindPhysicalGateway(IPAddress endpoint)
+    private static (IPAddress? Gateway, uint InterfaceIndex) FindPhysicalGateway(IPAddress endpoint, uint interfaceIndex = 0)
     {
-        var dest = new SOCKADDR_INET { si_family = AfInet, sin_addr = ToRouteAddress(endpoint) };
+        var dest = ToSockaddr(endpoint);
         var best = new MIB_IPFORWARD_ROW2();
         var bestSource = new SOCKADDR_INET();
-        if (GetBestRoute2(IntPtr.Zero, 0, IntPtr.Zero, ref dest, 0, ref best, ref bestSource) != NoError)
+        if (GetBestRoute2(IntPtr.Zero, interfaceIndex, IntPtr.Zero, ref dest, 0, ref best, ref bestSource) != NoError)
         {
             return (null, 0);
         }
 
-        // NextHop 0.0.0.0 = on-link: the destination is directly reachable and needs no gateway route.
-        if (best.NextHop.si_family != AfInet || best.NextHop.sin_addr == 0)
+        if (best.NextHop.si_family != dest.si_family)
         {
             return (null, best.InterfaceIndex);
         }
 
-        return (new IPAddress(BitConverter.GetBytes(best.NextHop.sin_addr)), best.InterfaceIndex);
+        var hop = ToAddress(best.NextHop);
+        if (hop.IsIPv6LinkLocal && hop.ScopeId == 0)
+        {
+            hop.ScopeId = best.InterfaceIndex;
+        }
+
+        return (hop.Equals(IPAddress.Any) || hop.Equals(IPAddress.IPv6Any) ? null : hop, best.InterfaceIndex);
     }
 
     private static void UpdateState(string name, string endpoint, bool add)

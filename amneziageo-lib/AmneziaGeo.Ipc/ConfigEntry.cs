@@ -85,7 +85,11 @@ public sealed record ConfigEntry(
     // Why the server of the config keeps the subscription of the config off, and what the fault is about; empty while
     // it does not.
     string SubscriptionFault = "",
-    string SubscriptionDetail = "");
+    string SubscriptionDetail = "",
+    ProxyReference? TransportProxy = null,
+    bool TransportProxyChosen = false,
+    RunningTransportProxy? RunningTransport = null, bool TransportProxyEnabled = true,
+    int ServicesPort = 0, int DefaultServicesPort = 0, Ipv6Mode? Ipv6Mode = null, bool? Ipv6Available = null, ConfigurationUpdate? Update = null, bool TransportProxyAutomatic = false);
 
 /// <summary>
 /// Terms both sides read the handshake age by.

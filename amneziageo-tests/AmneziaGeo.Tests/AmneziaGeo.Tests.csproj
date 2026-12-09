@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\..\amneziageo-android\AmneziaGeo.Android.Ui\Services\AndroidAgentConnection.cs" LogicalName="AndroidAgentConnection.cs" />
     <EmbeddedResource Include="..\..\amneziageo-android\AmneziaGeo.Android.Ui\VpnTileService.cs" LogicalName="VpnTileService.cs" />
     <Compile Include="..\..\amneziageo-android\AmneziaGeo.Android.Ui\Services\VpnConnectPreparation.cs" Link="VpnConnectPreparation.cs" />
     <Compile Include="..\..\amneziageo-android\AmneziaGeo.Android.Engine\GeoRoutingPlan.cs" Link="GeoRoutingPlan.cs" />

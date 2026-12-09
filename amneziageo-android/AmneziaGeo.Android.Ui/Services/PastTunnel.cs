@@ -48,20 +48,67 @@ internal static class PastTunnel
     /// Returns the first address of a host as the network under the tunnel resolves it, IPv4 first, the usual way
     /// where the device sits on no such network; null where it resolves to none.
     /// </summary>
-    public static async Task<IPAddress?> AddressAsync(string host, CancellationToken ct)
+    public static async Task<IPAddress?> AddressAsync(string host, CancellationToken ct) =>
+        (await AddressesAsync(host, ct).ConfigureAwait(false)).FirstOrDefault();
+
+    /// <summary>
+    /// Resolves the addresses of a host on the physical network.
+    /// </summary>
+    public static async Task<IReadOnlyList<IPAddress>> AddressesAsync(string host, CancellationToken ct)
     {
         try
         {
-            var found = await ResolveAsync(host, AndroidNetworks.Under(Application.Context), ct).ConfigureAwait(false);
-
-            return found.Count > 0 ? found[0] : null;
+            return await ResolveAsync(host, AndroidNetworks.Under(Application.Context), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or SocketException or OperationCanceledException)
         {
-            global::Android.Util.Log.Info(Tag, $"{host} does not resolve under the tunnel: {ex.Message}");
-
-            return null;
+            using var error = global::Java.Lang.Throwable.FromException(ex);
+            global::Android.Util.Log.Warn(Tag, error, $"{host} does not resolve under the tunnel");
+            return [];
         }
+    }
+
+    /// <summary>
+    /// Connects a proxy check through the physical network.
+    /// </summary>
+    public static async ValueTask<Stream> ConnectProxyAsync(DnsEndPoint point, CancellationToken ct)
+    {
+        var network = AndroidNetworks.Under(Application.Context) ?? throw new IOException("The physical network is unavailable.");
+        return await DialAsync(point, network, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Binds a proxy socket to the physical network.
+    /// </summary>
+    public static bool BypassProxy(Socket socket)
+    {
+        if (AndroidNetworks.Under(Application.Context) is not { } network)
+        {
+            return false;
+        }
+
+        Bind(network, socket);
+        return true;
+    }
+
+    /// <summary>
+    /// Binds a native proxy descriptor to the physical network.
+    /// </summary>
+    public static bool BypassProxyDescriptor(int fd)
+    {
+        if (AndroidNetworks.Under(Application.Context) is not { } network)
+        {
+            return false;
+        }
+
+        using var copy = ParcelFileDescriptor.FromFd(fd);
+        if (copy?.FileDescriptor is not { } descriptor)
+        {
+            return false;
+        }
+
+        network.BindSocket(descriptor);
+        return true;
     }
 
     // Connects to the first address of a host that takes the connection, on the network given or the usual way.

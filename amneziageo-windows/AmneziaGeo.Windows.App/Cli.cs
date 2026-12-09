@@ -488,7 +488,7 @@ internal sealed class Cli(
     private int StopTunnel(string name)
     {
         var code = serviceManager.Stop(name);
-        reconciler.Reconcile();
+        reconciler.Reconcile(name);
         return code;
     }
 
@@ -627,7 +627,7 @@ internal sealed class Cli(
             listId = routingList.Id;
         }
 
-        await store.SetSelectedRoutingListAsync(listId);
+        await ConfigRouting.SelectCurrentListAsync(store, listId).ConfigureAwait(false);
         Console.WriteLine($"routing: {(listId is null ? "off" : list)}");
         return 0;
     }
@@ -658,7 +658,7 @@ internal sealed class Cli(
         }
 
         var on = toggle.Equals("on", StringComparison.OrdinalIgnoreCase);
-        await store.SetConfigTransportAsync(new ConfigTransport(name, on, current?.Mtu ?? 1420, current?.UseIpv6 ?? false, current?.MtuMode ?? MtuMode.Auto, current?.UseRouter ?? true, current?.AllowInbound ?? false, current?.InboundNetwork ?? false, current?.UseRouting ?? true, host, port, current?.AllowSignal ?? true, current?.HoldTraffic ?? true));
+        await store.SetConfigTransportAsync(new ConfigTransport(name, on, current?.Mtu ?? 1420, current?.UseIpv6 ?? false, current?.MtuMode ?? MtuMode.Auto, current?.UseRouter ?? true, current?.AllowInbound ?? false, current?.InboundNetwork ?? false, current?.UseRouting ?? true, host, port, current?.AllowSignal ?? true, current?.HoldTraffic ?? true) { ServicesPort = current?.ServicesPort ?? 0, Ipv6Mode = current is null ? Ipv6Mode.Auto : current.Ipv6Mode });
         Console.WriteLine($"set-websocket {name}: on={(on ? "on" : "off")}, port={port}, host={(host.Length == 0 ? "(default)" : host)}");
         return 0;
     }

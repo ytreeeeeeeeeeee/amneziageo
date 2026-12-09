@@ -1,4 +1,3 @@
-using AmneziaGeo.Decl;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -6,6 +5,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AmneziaGeo.Dal;
+using AmneziaGeo.Decl;
 using AmneziaGeo.Ipc;
 
 namespace AmneziaGeo.Ui.Services;
@@ -16,6 +16,34 @@ namespace AmneziaGeo.Ui.Services;
 internal sealed class UiPreferences
 {
     private const string Scope = "ui";
+    private readonly bool _persist;
+    private readonly string _storageDirectory;
+
+    internal static string StorageDirectory { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), BuildIdentity.Name);
+
+    /// <summary>
+    /// ctor
+    /// </summary>
+    public UiPreferences() : this(true)
+    {
+    }
+
+    /// <summary>
+    /// ctor
+    /// </summary>
+    public UiPreferences(bool persist) : this(persist, StorageDirectory)
+    {
+    }
+
+    /// <summary>
+    /// ctor
+    /// </summary>
+    internal UiPreferences(bool persist, string storageDirectory)
+    {
+        _persist = persist;
+        _storageDirectory = Path.GetFullPath(storageDirectory);
+    }
 
     /// <summary>
     /// Theme: empty = follow the system, otherwise "light" or "dark".
@@ -122,40 +150,37 @@ internal sealed class UiPreferences
     /// </summary>
     public string AcceptedTermsOn { get; set; } = string.Empty;
 
-    private static string DbPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        BuildIdentity.Name,
-        "state.db");
+    public IReadOnlyList<ProxyReference> ProxyCardOrder { get; set; } = [];
 
-    private static string LegacyFilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        BuildIdentity.Name,
-        "ui-prefs.json");
+    internal string DbPath => Path.Combine(_storageDirectory, "state.db");
 
-    private static string LegacyMarkerPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        BuildIdentity.Name,
-        "tray-lang");
+    internal string LegacyFilePath => Path.Combine(_storageDirectory, "ui-prefs.json");
+
+    internal string LegacyMarkerPath => Path.Combine(_storageDirectory, "tray-lang");
 
     /// <summary>
     /// Loads the saved preferences, or defaults when absent.
     /// </summary>
-    public static UiPreferences Load()
+    public static UiPreferences Load() => Load(StorageDirectory);
+
+    internal static UiPreferences Load(string storageDirectory)
     {
+        var prefs = new UiPreferences(true, storageDirectory);
         try
         {
-            var store = new LocalKeyValueStore(DbPath);
+            Directory.CreateDirectory(storageDirectory);
+            var store = new LocalKeyValueStore(prefs.DbPath);
             var values = store.Load(Scope);
-            if (values.Count == 0 && TryImportLegacy(store, out var imported))
+            if (values.Count == 0 && prefs.TryImportLegacy(store))
             {
-                return imported;
+                return prefs;
             }
 
-            return FromValues(values);
+            return FromValues(values, prefs);
         }
         catch
         {
-            return new UiPreferences();
+            return prefs;
         }
     }
 
@@ -164,6 +189,11 @@ internal sealed class UiPreferences
     /// </summary>
     public void Save()
     {
+        if (!_persist)
+        {
+            return;
+        }
+
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
@@ -193,6 +223,7 @@ internal sealed class UiPreferences
             ["last-routing-list"] = LastRoutingList.ToString(CultureInfo.InvariantCulture),
             ["always-on-mode"] = AlwaysOnMode ? "1" : "0",
             ["routing-warnings"] = RoutingWarnings ? "1" : "0",
+            ["proxy-card-order"] = JsonSerializer.Serialize(ProxyCardOrder, IpcJson.Options),
             ["preset-regions"] = PresetRegions,
             ["region-auto"] = RegionAuto,
             ["shown-update"] = ShownUpdateVersion,
@@ -205,9 +236,8 @@ internal sealed class UiPreferences
         };
     }
 
-    private static UiPreferences FromValues(IReadOnlyDictionary<string, string> values)
+    private static UiPreferences FromValues(IReadOnlyDictionary<string, string> values, UiPreferences prefs)
     {
-        var prefs = new UiPreferences();
         if (values.TryGetValue("theme", out var theme))
         {
             prefs.Theme = theme;
@@ -256,6 +286,19 @@ internal sealed class UiPreferences
         if (values.TryGetValue("routing-warnings", out var warnings))
         {
             prefs.RoutingWarnings = warnings != "0";
+        }
+
+        if (values.TryGetValue("proxy-card-order", out var proxyCardOrder))
+        {
+            try
+            {
+                prefs.ProxyCardOrder = JsonSerializer.Deserialize<ProxyReference[]>(proxyCardOrder, IpcJson.Options)?
+                    .Where(reference => reference is { Source.Length: > 0, Id.Length: > 0 }).Distinct().ToArray() ?? [];
+            }
+            catch (JsonException ex)
+            {
+                System.Diagnostics.Trace.TraceWarning("{0}", ex);
+            }
         }
 
         if (values.TryGetValue("settings-section", out var section) && !string.IsNullOrEmpty(section))
@@ -326,9 +369,8 @@ internal sealed class UiPreferences
     }
 
     // One-time import of the pre-DB ui-prefs.json, then delete it so the settings folder is left clean.
-    private static bool TryImportLegacy(LocalKeyValueStore store, out UiPreferences prefs)
+    private bool TryImportLegacy(LocalKeyValueStore store)
     {
-        prefs = new UiPreferences();
         var path = LegacyFilePath;
         if (!File.Exists(path))
         {
@@ -343,13 +385,13 @@ internal sealed class UiPreferences
                 return false;
             }
 
-            prefs.Theme = ResolveTheme(legacy);
-            prefs.Width = legacy.Width > 0 ? legacy.Width : prefs.Width;
-            prefs.Height = legacy.Height > 0 ? legacy.Height : prefs.Height;
-            prefs.SettingsSection = string.IsNullOrEmpty(legacy.SettingsSection) ? prefs.SettingsSection : legacy.SettingsSection;
-            prefs.Language = legacy.Language ?? string.Empty;
+            Theme = ResolveTheme(legacy);
+            Width = legacy.Width > 0 ? legacy.Width : Width;
+            Height = legacy.Height > 0 ? legacy.Height : Height;
+            SettingsSection = string.IsNullOrEmpty(legacy.SettingsSection) ? SettingsSection : legacy.SettingsSection;
+            Language = legacy.Language ?? string.Empty;
 
-            store.Save(Scope, prefs.ToValues());
+            store.Save(Scope, ToValues());
             TryDelete(path);
             return true;
         }

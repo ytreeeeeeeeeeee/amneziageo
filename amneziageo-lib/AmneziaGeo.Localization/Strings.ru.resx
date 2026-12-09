@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <root>
   <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
     <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
@@ -68,7 +68,7 @@
     <value>Восстановление сети</value>
   </data>
   <data name="General_NetworkRepairHint" xml:space="preserve">
-    <value>Если пропал интернет, возвращает сетевым адаптерам прежние DNS-серверы. Конфигурации и маршруты не меняются.</value>
+    <value>Сбрасывает кэш DNS и маршрутов и переподключает активные VPN. Если служба недоступна, возвращает сетевым адаптерам прежние DNS-серверы.</value>
   </data>
   <data name="General_NetworkRepairButton" xml:space="preserve">
     <value>Восстановить</value>
@@ -78,6 +78,9 @@
   </data>
   <data name="General_NetworkRepairFailed" xml:space="preserve">
     <value>Не удалось запустить восстановление.</value>
+  </data>
+  <data name="General_RoutingRepairRequested" xml:space="preserve">
+    <value>Восстановление запущено. Активные VPN переподключатся.</value>
   </data>
   <data name="General_ShowNotifications" xml:space="preserve">
     <value>Показывать оповещения</value>
@@ -612,9 +615,6 @@
   </data>
   <data name="RoutingEditor_RoutesTrimmed" xml:space="preserve">
     <value>Список не помещается целиком: напрямую пойдут только {0} из {1} диапазонов «Напрямую», остальные пойдут через туннель.</value>
-  </data>
-  <data name="RoutingEditor_PreviousRulePage" xml:space="preserve">
-    <value>Назад</value>
   </data>
   <data name="RoutingEditor_RelayNotice" xml:space="preserve">
     <value>Записей в списке: {0} (диапазонов: {1}, имён: {2}, имя идёт за 8), порог {3}: {4} из них решаются на лету - правила больше половины порога и то, что в порог не вошло. VPN видят все приложения; приложение, которому VPN мешает, добавьте в «Напрямую».</value>
@@ -1400,7 +1400,7 @@
     <value>На этом компьютере закрыт UDP на локальном интерфейсе lo, а через него WebSocket передаёт туннель движку. Разрешите UDP на lo.</value>
   </data>
   <data name="MainVm_NoticeConnectFailed_TransportRejected" xml:space="preserve">
-    <value>Транспорт отклонил соединение: проверьте TLS-сертификат сервера ({0}).</value>
+    <value>Не удалось подключиться через прокси: {0}</value>
   </data>
   <data name="MainVm_NoticeConnectFailed_Timeout" xml:space="preserve">
     <value>Время ожидания подключения истекло.</value>
@@ -1413,9 +1413,6 @@
   </data>
   <data name="MainVm_NoticeConnectFailed_PermissionDenied" xml:space="preserve">
     <value>Не удалось подключиться: разрешение на VPN отклонено.</value>
-  </data>
-  <data name="Android_TileSetupRequired" xml:space="preserve">
-    <value>Откройте AmneziaGeo, настройте VPN и подключитесь один раз.</value>
   </data>
   <data name="MainVm_NoticeConnectFailed_TooManyRoutes" xml:space="preserve">
     <value>Список маршрутизации слишком большой для этого устройства ({0}).</value>
@@ -1480,12 +1477,6 @@
   <data name="QrScanner_CameraPermissionDenied" xml:space="preserve">
     <value>Доступ к камере запрещён</value>
   </data>
-  <data name="RoutingEditor_AddExactApplication" xml:space="preserve">
-    <value>Добавить это приложение</value>
-  </data>
-  <data name="RoutingEditor_AddWholeFolder" xml:space="preserve">
-    <value>Добавить папку целиком</value>
-  </data>
   <data name="RoutingEditor_AppKindApplication" xml:space="preserve">
     <value>{0} · приложение</value>
   </data>
@@ -1507,9 +1498,6 @@
   <data name="RoutingEditor_ImportedNameTaken" xml:space="preserve">
     <value>Список «{0}» уже есть, поэтому новый сохранится как «{1}».</value>
   </data>
-  <data name="RoutingEditor_NextRulePage" xml:space="preserve">
-    <value>Далее</value>
-  </data>
   <data name="RoutingEditor_NotARoutingList" xml:space="preserve">
     <value>Не похоже на список маршрутизации.</value>
   </data>
@@ -1524,9 +1512,6 @@
   </data>
   <data name="RoutingEditor_RuleEntriesShown" xml:space="preserve">
     <value>Показаны первые {0} из {1} записей</value>
-  </data>
-  <data name="RoutingEditor_RulePageRange" xml:space="preserve">
-    <value>{0}–{1} из {2}</value>
   </data>
   <data name="RoutingEditor_RuleNoEntries" xml:space="preserve">
     <value>Записей нет: категории нет в загруженных базах</value>
@@ -1610,7 +1595,7 @@
     <value>Вытеснено</value>
   </data>
   <data name="Transport_InvalidMtu" xml:space="preserve">
-    <value>MTU должен быть от 1280 до 1500. Если оставить поле пустым, будет 1280.</value>
+    <value>Введите MTU от {0} до {1}.</value>
   </data>
   <data name="Transport_InvalidHost" xml:space="preserve">
     <value>Укажите корректный адрес WebSocket (хост, хост:порт или адрес wss).</value>
@@ -2134,12 +2119,6 @@
   <data name="Main_MethodImportHint" xml:space="preserve">
     <value>Готовый список из файла, буфера или QR-кода</value>
   </data>
-  <data name="Preset_AdsTitle" xml:space="preserve">
-    <value>Блокировать рекламу</value>
-  </data>
-  <data name="Preset_AdsHint" xml:space="preserve">
-    <value>Добавляется к любому набору</value>
-  </data>
   <data name="Preset_ClosedName" xml:space="preserve">
     <value>Недоступные сайты</value>
   </data>
@@ -2574,7 +2553,7 @@
     <value>часов</value>
   </data>
   <data name="Main_CardReorder" xml:space="preserve">
-    <value>Изменить порядок</value>
+    <value>Переместить</value>
   </data>
   <data name="Main_RolePrimary" xml:space="preserve">
     <value>Основной</value>
@@ -3052,6 +3031,219 @@
   </data>
   <data name="Notice_StoppedChannel" xml:space="preserve">
     <value>Туннель остановлен</value>
+  </data>
+  <data name="Proxies_Failover" xml:space="preserve"><value>Резервные прокси</value></data>
+  <data name="Proxies_FailoverAuto" xml:space="preserve"><value>Автоматический выбор</value></data>
+  <data name="Proxies_FailoverEnableAll" xml:space="preserve"><value>Включить все прокси</value></data>
+  <data name="Proxies_FailoverUp" xml:space="preserve"><value>Поднять прокси</value></data>
+  <data name="Proxies_FailoverDown" xml:space="preserve"><value>Опустить прокси</value></data>
+  <data name="Proxies_FailoverRemove" xml:space="preserve"><value>Удалить прокси</value></data>
+  <data name="Proxies_FailoverAdd" xml:space="preserve"><value>Добавить</value></data>
+  <data name="Proxies_FailoverSave" xml:space="preserve"><value>Применить</value></data>
+  <data name="Proxies_Title" xml:space="preserve"><value>Прокси</value></data>
+  <data name="Proxies_RailSubtitle" xml:space="preserve"><value>Транспорт VPN</value></data>
+  <data name="Proxies_Local" xml:space="preserve"><value>Локально</value></data>
+  <data name="Proxies_None" xml:space="preserve"><value>Не используется</value></data>
+  <data name="Proxies_Available" xml:space="preserve"><value>Доступен</value></data>
+  <data name="Proxies_Unavailable" xml:space="preserve"><value>Недоступен</value></data>
+  <data name="Proxies_Unknown" xml:space="preserve"><value>Не проверен</value></data>
+  <data name="Proxies_Missing" xml:space="preserve"><value>Прокси отсутствует</value></data>
+  <data name="Proxies_Empty" xml:space="preserve"><value>Нет прокси</value></data>
+  <data name="Proxies_New" xml:space="preserve"><value>Новый прокси</value></data>
+  <data name="Proxies_Name" xml:space="preserve"><value>Название</value></data>
+  <data name="Proxies_Transport" xml:space="preserve"><value>Транспорт</value></data>
+  <data name="Proxies_Host" xml:space="preserve"><value>Хост</value></data>
+  <data name="Proxies_Path" xml:space="preserve"><value>Путь</value></data>
+  <data name="Proxies_Pin" xml:space="preserve"><value>SHA-256 сертификата TLS</value></data>
+  <data name="Proxies_PinDescription" xml:space="preserve"><value>С отпечатком клиент примет только указанный сертификат. Без отпечатка действует системная проверка доверия.</value></data>
+  <data name="Proxies_BearerCredential" xml:space="preserve"><value>Токен доступа</value></data>
+  <data name="Proxies_VlessCredential" xml:space="preserve"><value>UUID VLESS</value></data>
+  <data name="Proxies_BasicCredential" xml:space="preserve"><value>Авторизация</value></data>
+  <data name="Proxies_Check" xml:space="preserve"><value>Проверить доступность</value></data>
+  <data name="Proxies_Delete" xml:space="preserve"><value>Удалить прокси</value></data>
+  <data name="Proxies_Invalid" xml:space="preserve"><value>Проверьте настройки прокси.</value></data>
+  <data name="Proxies_InvalidName" xml:space="preserve"><value>Введите название от 1 до 64 символов.</value></data>
+  <data name="Proxies_InvalidHost" xml:space="preserve"><value>Введите имя хоста или IP-адрес.</value></data>
+  <data name="Proxies_InvalidPath" xml:space="preserve"><value>Введите путь от 1 до 64 латинских букв, цифр, дефисов или подчёркиваний.</value></data>
+  <data name="Proxies_InvalidSni" xml:space="preserve"><value>Введите корректное имя хоста SNI.</value></data>
+  <data name="Proxies_InvalidPin" xml:space="preserve"><value>Введите 64 шестнадцатеричных символа SHA-256 сертификата.</value></data>
+  <data name="Proxies_InvalidCredential" xml:space="preserve"><value>Проверьте ключ доступа</value></data>
+  <data name="Proxies_NotLocal" xml:space="preserve"><value>Изменять можно только локальные прокси.</value></data>
+  <data name="Proxies_LegacyTarget" xml:space="preserve"><value>Этот прокси привязан к другому назначению VPN.</value></data>
+  <data name="Proxies_Busy" xml:space="preserve"><value>Каталог прокси занят. Повторите сохранение.</value></data>
+  <data name="Proxies_Unsupported" xml:space="preserve"><value>Этот прокси не поддерживает проверку доступности.</value></data>
+  <data name="Proxies_IdentityFault" xml:space="preserve"><value>Не удалось подтвердить источник прокси.</value></data>
+  <data name="Proxies_AuthFault" xml:space="preserve"><value>Прокси отклонил авторизацию.</value></data>
+  <data name="Proxies_ConfigMissing" xml:space="preserve"><value>Конфигурация VPN отсутствует.</value></data>
+  <data name="Proxies_EndpointFault" xml:space="preserve"><value>Некорректное назначение VPN.</value></data>
+  <data name="Proxies_NoAddress" xml:space="preserve"><value>Не удалось определить адрес хоста прокси.</value></data>
+  <data name="Proxies_NoAnswer" xml:space="preserve"><value>Прокси не ответил.</value></data>
+  <data name="Proxies_TlsFault" xml:space="preserve"><value>Не удалось проверить сертификат TLS.</value></data>
+  <data name="Proxies_BadAnswer" xml:space="preserve"><value>Прокси вернул неожиданный ответ.</value></data>
+  <data name="Proxies_RequestFailed" xml:space="preserve"><value>Не удалось выполнить запрос к прокси. Повторите попытку.</value></data>
+  <data name="Proxies_InvalidCatalog" xml:space="preserve"><value>Не удалось прочитать каталог прокси.</value></data>
+  <data name="Proxies_XhttpUnavailable" xml:space="preserve"><value>Транспорт HTTP недоступен</value></data>
+  <data name="Proxies_XhttpFailed" xml:space="preserve"><value>Не удалось запустить HTTP-прокси</value></data>
+  <data name="Proxies_Server" xml:space="preserve"><value>Сервер</value></data>
+  <data name="Proxies_RestrictTargets" xml:space="preserve">
+    <value>Ограничить назначения</value>
+  </data>
+  <data name="Proxies_Targets" xml:space="preserve">
+    <value>Разрешённые серверы и UDP-порты</value>
+  </data>
+  <data name="Proxies_TargetsTip" xml:space="preserve">
+    <value>host:port или [IPv6]:port, по одному в строке</value>
+  </data>
+  <data name="Proxies_InvalidTargets" xml:space="preserve">
+    <value>Укажите корректные адреса и UDP-порты.</value>
+  </data>
+  <data name="Proxies_TargetDenied" xml:space="preserve">
+    <value>Прокси не разрешает эту конфигурацию.</value>
+  </data>
+  <data name="Proxies_ScopeAny" xml:space="preserve"><value>Любое назначение</value></data>
+  <data name="Proxies_ScopeRestricted" xml:space="preserve"><value>Ограниченные назначения</value></data>
+  <data name="Proxies_ScopeLegacy" xml:space="preserve"><value>Исходный интерфейс</value></data>
+  <data name="Proxies_Selected" xml:space="preserve"><value>Выбран</value></data>
+  <data name="Proxies_ActuallyUsed" xml:space="preserve"><value>Используется</value></data>
+  <data name="Proxies_ActualUnknown" xml:space="preserve"><value>Нет сведений о транспорте</value></data>
+  <data name="Proxies_View" xml:space="preserve"><value>Просмотр</value></data>
+  <data name="Proxies_Settings" xml:space="preserve"><value>Настройки</value></data>
+  <data name="Proxies_Retry" xml:space="preserve"><value>Повторить</value></data>
+  <data name="Proxies_Loading" xml:space="preserve"><value>Загрузка прокси</value></data>
+  <data name="Proxies_ChosenBy" xml:space="preserve"><value>Выбран: {0}</value></data>
+  <data name="Proxies_UsedBy" xml:space="preserve"><value>Используется: {0}</value></data>
+  <data name="Proxies_UseCertificate" xml:space="preserve"><value>Использовать сертификат</value></data>
+  <data name="Proxies_HttpMethod" xml:space="preserve"><value>Метод HTTP</value></data>
+  <data name="Proxies_Rejected" xml:space="preserve"><value>Прокси отклонил подключение</value></data>
+  <data name="Main_ReorderActive" xml:space="preserve">
+    <value>Перемещение</value>
+  </data>
+  <data name="Main_ReorderDone" xml:space="preserve">
+    <value>Готово</value>
+  </data>
+  <data name="Main_ReorderUp" xml:space="preserve">
+    <value>Переместить вверх</value>
+  </data>
+  <data name="Main_ReorderDown" xml:space="preserve">
+    <value>Переместить вниз</value>
+  </data>
+  <data name="Main_ReorderLeft" xml:space="preserve">
+    <value>Переместить влево</value>
+  </data>
+  <data name="Main_ReorderRight" xml:space="preserve">
+    <value>Переместить вправо</value>
+  </data>
+  <data name="Proxies_EnterCredential" xml:space="preserve"><value>Введите токен</value></data>
+  <data name="Proxies_CheckPassed" xml:space="preserve"><value>Проверка пройдена</value></data>
+  <data name="Proxies_NotSelected" xml:space="preserve"><value>Не выбран</value></data>
+  <data name="Proxies_Use" xml:space="preserve"><value>Использовать прокси</value></data>
+  <data name="Proxies_Anonymous" xml:space="preserve"><value>Анонимный доступ</value></data>
+  <data name="Proxies_ScopeLocal" xml:space="preserve"><value>Только локальные интерфейсы</value></data>
+  <data name="Proxies_NotSet" xml:space="preserve"><value>Не задан</value></data>
+  <data name="Proxies_Refresh" xml:space="preserve"><value>Обновить прокси</value></data>
+  <data name="Proxies_Protocol" xml:space="preserve"><value>Протокол</value></data>
+  <data name="Proxies_ServerName" xml:space="preserve"><value>Имя сервера (SNI)</value></data>
+  <data name="Proxies_EditorTitle" xml:space="preserve"><value>Прокси</value></data>
+
+  <data name="Proxies_Diagnostic" xml:space="preserve"><value>{0}: {1}</value></data>
+  <data name="Proxies_DetailHttp" xml:space="preserve"><value>HTTP {0} ({1}).</value></data>
+  <data name="Proxies_Stage_connect" xml:space="preserve"><value>Подключение к прокси</value></data>
+  <data name="Proxies_Stage_tls" xml:space="preserve"><value>TLS прокси</value></data>
+  <data name="Proxies_Stage_challenge" xml:space="preserve"><value>Запрос авторизации прокси</value></data>
+  <data name="Proxies_Stage_probe" xml:space="preserve"><value>Проверка назначения прокси</value></data>
+  <data name="Proxies_Reason_version" xml:space="preserve"><value>Неверная версия протокола в {0}; требуется версия 2.</value></data>
+  <data name="Proxies_Reason_missing-header" xml:space="preserve"><value>В ответе отсутствует заголовок {0}.</value></data>
+  <data name="Proxies_Reason_duplicate-header" xml:space="preserve"><value>В ответе повторяется заголовок {0}.</value></data>
+  <data name="Proxies_Reason_signature" xml:space="preserve"><value>Подпись ответа не прошла проверку ({0}).</value></data>
+  <data name="Proxies_Reason_invalid-json" xml:space="preserve"><value>Ответ не является корректным JSON.</value></data>
+  <data name="Proxies_Reason_invalid-field" xml:space="preserve"><value>В ответе некорректное поле {0}.</value></data>
+  <data name="Proxies_Reason_nonce" xml:space="preserve"><value>Ответ не соответствует текущему запросу.</value></data>
+  <data name="Proxies_Reason_transport" xml:space="preserve"><value>Сервер сообщил другой протокол прокси.</value></data>
+  <data name="Proxies_Reason_not-running" xml:space="preserve"><value>Сервер не подтвердил, что прокси запущен.</value></data>
+  <data name="Proxies_Reason_target" xml:space="preserve"><value>Сервер не подтвердил запрошенное UDP-назначение.</value></data>
+  <data name="Proxies_Reason_restarted" xml:space="preserve"><value>Сессия сервера изменилась во время проверки.</value></data>
+  <data name="Proxies_Reason_body-limit" xml:space="preserve"><value>Ответ превышает 4096 байт.</value></data>
+  <data name="Proxies_Reason_timeout" xml:space="preserve"><value>Истекло время ожидания.</value></data>
+  <data name="Proxies_Reason_dns" xml:space="preserve"><value>Не удалось определить IP-адрес прокси.</value></data>
+  <data name="Proxies_Reason_connection-refused" xml:space="preserve"><value>Сервер отклонил TCP-соединение.</value></data>
+  <data name="Proxies_Reason_network" xml:space="preserve"><value>Сеть прокси недоступна.</value></data>
+  <data name="Proxies_Reason_certificate-missing" xml:space="preserve"><value>Сервер не предоставил сертификат.</value></data>
+  <data name="Proxies_Reason_certificate-name" xml:space="preserve"><value>Сертификат не соответствует TLS-имени сервера.</value></data>
+  <data name="Proxies_Reason_certificate-date" xml:space="preserve"><value>Сертификат просрочен или ещё не вступил в силу.</value></data>
+  <data name="Proxies_Reason_certificate-chain" xml:space="preserve"><value>Цепочка сертификата не прошла проверку.</value></data>
+  <data name="Proxies_Reason_certificate-usage" xml:space="preserve"><value>Сертификат не разрешает аутентификацию сервера.</value></data>
+  <data name="Proxies_Reason_certificate-pin" xml:space="preserve"><value>Отпечаток сертификата не совпадает с указанным SHA-256.</value></data>
+  <data name="Proxies_Reason_handshake" xml:space="preserve"><value>Не удалось выполнить TLS-рукопожатие.</value></data>
+  <data name="Proxies_Http_400" xml:space="preserve"><value>неверный запрос</value></data>
+  <data name="Proxies_Http_401" xml:space="preserve"><value>требуется авторизация</value></data>
+  <data name="Proxies_Http_403" xml:space="preserve"><value>доступ запрещён</value></data>
+  <data name="Proxies_Http_404" xml:space="preserve"><value>не найдено</value></data>
+  <data name="Proxies_Http_405" xml:space="preserve"><value>метод запрещён</value></data>
+  <data name="Proxies_Http_408" xml:space="preserve"><value>истекло время запроса</value></data>
+  <data name="Proxies_Http_426" xml:space="preserve"><value>требуется другой протокол</value></data>
+  <data name="Proxies_Http_429" xml:space="preserve"><value>слишком много запросов</value></data>
+  <data name="Proxies_Http_500" xml:space="preserve"><value>внутренняя ошибка сервера</value></data>
+  <data name="Proxies_Http_502" xml:space="preserve"><value>ошибка шлюза</value></data>
+  <data name="Proxies_Http_503" xml:space="preserve"><value>сервис недоступен</value></data>
+  <data name="Proxies_Http_504" xml:space="preserve"><value>шлюз не дождался ответа</value></data>
+  <data name="Proxies_Http_other" xml:space="preserve"><value>неожиданный статус</value></data>
+  <data name="Proxies_HelloNoAnswer" xml:space="preserve"><value>Сервер конфигурации недоступен.</value></data>
+  <data name="Proxies_HelloTimeout" xml:space="preserve"><value>Сервер конфигурации не ответил вовремя.</value></data>
+  <data name="Proxies_HelloAuth" xml:space="preserve"><value>Сервер конфигурации отклонил авторизацию.</value></data>
+  <data name="Proxies_HelloBadAnswer" xml:space="preserve"><value>Не удалось проверить ответ сервера конфигурации.</value></data>
+  <data name="Proxies_HelloUnavailable" xml:space="preserve"><value>Сервер конфигурации вернул ошибку сервиса.</value></data>
+  <data name="Proxies_HelloFailed" xml:space="preserve"><value>Не удалось обновить каталог сервера конфигурации.</value></data>
+  <data name="Proxies_RefreshSourceFailed" xml:space="preserve"><value>{0}: {1}</value></data>
+  <data name="Proxies_DiagnosticsMixed" xml:space="preserve"><value>Проблемы с прокси ({0})</value></data>
+  <data name="Proxies_DiagnosticsUnavailable" xml:space="preserve"><value>Недоступные прокси ({0})</value></data>
+  <data name="Proxies_DiagnosticsRefresh" xml:space="preserve"><value>Ошибки обновления ({0})</value></data>
+  <data name="Proxies_UnavailableGroup" xml:space="preserve"><value>Недоступные прокси</value></data>
+  <data name="Proxies_RefreshFailureGroup" xml:space="preserve"><value>Ошибки обновления</value></data>
+  <data name="Main_RecheckUpdatesButton" xml:space="preserve">
+    <value>Проверить снова</value>
+  </data>
+  <data name="MainVm_UpdateUnchanged" xml:space="preserve">
+    <value>Более новой версии нет</value>
+  </data>
+  <data name="MainVm_UpdateFound" xml:space="preserve">
+    <value>Найдена новая версия</value>
+  </data>
+  <data name="Agent_UpdateOperationRunning" xml:space="preserve">
+    <value>Другая операция обновления уже выполняется</value>
+  </data>
+  <data name="Agent_UpdateOfferChanged" xml:space="preserve">
+    <value>Предложение обновления изменилось; повторите проверку</value>
+  </data>
+  <data name="Transport_ServicesPort" xml:space="preserve"><value>Порт сервисов</value></data>
+  <data name="Transport_ServicesPortHint" xml:space="preserve"><value>Для обращения к сервисам сервера</value></data>
+  <data name="Transport_ServicesPortTip" xml:space="preserve"><value>Пустое поле использует порт сервера.</value></data>
+  <data name="Transport_Ipv6Yes" xml:space="preserve"><value>Да</value></data>
+  <data name="Transport_Ipv6No" xml:space="preserve"><value>Нет</value></data>
+  <data name="Transport_Ipv6On" xml:space="preserve"><value>Для подключения используется IPv6</value></data>
+  <data name="Transport_Ipv6Off" xml:space="preserve"><value>Для подключения IPv6 не используется</value></data>
+  <data name="Transport_Ipv6Unknown" xml:space="preserve"><value>Доступность IPv6 ещё не определена</value></data>
+  <data name="Transport_MtuResolved" xml:space="preserve"><value>MTU подключения: {0}</value></data>
+  <data name="Transport_MtuPending" xml:space="preserve"><value>MTU определится при подключении</value></data>
+  <data name="Main_ConfigurationUpdateTitle" xml:space="preserve"><value>Обновить конфигурацию «{0}»?</value></data>
+  <data name="Main_ConfigurationUpdateLater" xml:space="preserve"><value>Позже</value></data>
+  <data name="Main_ConfigurationUpdateFailed" xml:space="preserve"><value>Не удалось обновить конфигурацию. Проверьте обновления и повторите попытку.</value></data>
+  <data name="RoutingEditor_PreviousRulePage" xml:space="preserve">
+    <value>Назад</value>
+  </data>
+  <data name="Android_TileSetupRequired" xml:space="preserve">
+    <value>Откройте AmneziaGeo, настройте VPN и подключитесь один раз.</value>
+  </data>
+  <data name="RoutingEditor_AddExactApplication" xml:space="preserve">
+    <value>Добавить это приложение</value>
+  </data>
+  <data name="RoutingEditor_AddWholeFolder" xml:space="preserve">
+    <value>Добавить папку целиком</value>
+  </data>
+  <data name="RoutingEditor_NextRulePage" xml:space="preserve">
+    <value>Далее</value>
+  </data>
+  <data name="RoutingEditor_RulePageRange" xml:space="preserve">
+    <value>{0}–{1} из {2}</value>
   </data>
   <data name="Agent_RoutingEmptyCatalogue" xml:space="preserve">
     <value>Сначала создайте или импортируйте список маршрутизации.</value>

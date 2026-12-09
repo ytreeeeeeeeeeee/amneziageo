@@ -31,9 +31,12 @@ public sealed record VpnRequest(
     bool HoldTraffic = true,
     string[]? VpnDns = null,
     bool VpnDnsNetwork = false,
-    string? SessionId = null,
+    string SessionId = "",
     GeoRoutingPlan? Plan = null,
-    string? PlanStamp = null);
+    string? PlanStamp = null,
+    ResolvedTransportProxy? TransportProxy = null,
+    string TransportProxyFault = "",
+    IReadOnlyList<ResolvedTransportProxy>? ProxyCandidates = null);
 
 // A staged session is private to its launch. The service promotes it with a same-directory rename.
 internal sealed class VpnSessionFiles(string directory)

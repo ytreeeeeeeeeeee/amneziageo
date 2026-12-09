@@ -14,7 +14,7 @@ public sealed record StatusSnapshot(
     string BoundStatus = ConnectionStatus.Disconnected,
     bool RestartRequired = false,
     string? SelectedTarget = null,
-    // Routing list every config uses; null routes everything through the tunnel.
+    // Routing list selected for SelectedTarget.
     long? SelectedRoutingList = null,
     IReadOnlyList<SourceEntry>? Sources = null,
     string UpdateUrl = "",
@@ -251,4 +251,5 @@ public sealed record StatusSnapshot(
     IReadOnlyDictionary<string, string>? RoutingApplyErrors = null,
     int? RoutingSetRouteCount = null,
     int? RoutingSetRouteLimit = null,
-    bool WaitingForRoutingLists = false);
+    bool WaitingForRoutingLists = false,
+    IReadOnlyList<AmneziaGeo.Decl.TransportProxySummary>? TransportProxies = null);

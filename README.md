@@ -6,7 +6,7 @@
 ![engine](https://img.shields.io/badge/engine-AmneziaWG-2E7D32)
 ![license](https://img.shields.io/badge/license-GPL--3.0-blue)
 
-AmneziaGeo is a cross-platform VPN client for Windows, Linux and Android, built on AmneziaWG - a WireGuard fork. Use split tunneling to route selected traffic through your own servers. On Windows, connect to multiple VPN servers at once and choose a server for each routing rule.
+AmneziaGeo is a cross-platform VPN client for Windows, Linux and Android, built on AmneziaWG - a WireGuard fork. Connect to your home or office network and use split tunneling to route selected traffic through your own servers. On Windows, connect to multiple VPN servers at once and choose a server for each routing rule.
 
 **[Download](https://github.com/ytreeeeeeeeeeee/amneziageo/releases) · [Documentation](https://bor-project.github.io/amneziageo/) · [Server](https://github.com/ytreeeeeeeeeeee/amneziageo_server)**
 
@@ -15,14 +15,27 @@ AmneziaGeo is a cross-platform VPN client for Windows, Linux and Android, built 
 - Multiple simultaneous VPN connections on Windows, with a main server, reserve servers and per-rule server selection.
 - Full and split tunneling by domain, site category, country, IP range or application; domain and country rules update without reconnecting.
 - DNS-based domain routing and access to networks behind your servers. Application routing is experimental; see application routing for [Windows](https://bor-project.github.io/amneziageo/windows/menu/routing.html#application-routing), [Linux](https://bor-project.github.io/amneziageo/linux/menu/routing.html#application-routing) and [Android](https://bor-project.github.io/amneziageo/android/menu/routing.html#application-routing).
-- WebSocket over TCP for networks that block UDP.
+- Additional VPN transports: WebSocket, HTTP GET/POST and QUIC with mandatory TLS. See the [proxy documentation](https://bor-project.github.io/amneziageo/windows/menu/proxies.html) for capabilities and limitations.
 - SOCKS5 and HTTP proxies for other devices on the local network.
+- [VPN configuration settings](https://bor-project.github.io/amneziageo/windows/menu/configurations.html): service port, MTU, IPv6, and revision-based subscription updates.
 - Route diagnostics, speed checks and a shared command-line interface.
 
 Windows 7, 10 and 11 (x64 and ARM64), Linux (deb packages for amd64 and arm64), and Android.
 
 Install the packages from the [fork's releases](https://github.com/ytreeeeeeeeeeee/amneziageo/releases).
-Configuration, command-line reference and build instructions are on the **[documentation site](https://bor-project.github.io/amneziageo/)**.
+
+Android releases contain two APKs. Both support phones, tablets, Android TVs and TV boxes:
+
+| Devices | APK filename ending |
+| --- | --- |
+| Phones, tablets and TVs with 64-bit ARM | `android-arm64.apk` |
+| Phones, tablets and TVs with 32-bit ARM | `android-arm.apk` |
+
+Automatic updates select the matching APK, including upgrades from an older universal installation. Universal and x86 builds are reserved for internal testing.
+
+Installation, configuration, command-line reference and build instructions are on the **[documentation site](https://bor-project.github.io/amneziageo/)**.
+
+Build from source with the .NET SDK selected by [global.json](global.json) (10.0.403 or a later patch in the same feature band).
 
 ## Server
 

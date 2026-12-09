@@ -154,6 +154,66 @@ public sealed class SubscriptionService(GeoHttp http, IStateStore store, ISubscr
     }
 
     /// <summary>
+    /// Checks the revision offered to one configuration.
+    /// </summary>
+    public async Task<SubscriptionOutcome> CheckForConfigAsync(string config, CancellationToken ct)
+    {
+        var member = (await store.ListSubscriptionMembersAsync(null, ct).ConfigureAwait(false)).FirstOrDefault(one => one.ConfigName == config);
+        var subscription = (await store.ListSubscriptionsAsync(ct).ConfigureAwait(false)).FirstOrDefault(one => one.Name == member?.Subscription);
+        if (subscription is null)
+        {
+            return SubscriptionOutcome.Of(new IpcAck(true, string.Empty));
+        }
+        var result = await Refresher().CheckForConfigAsync(subscription, config, ct).ConfigureAwait(false);
+        return new(new IpcAck(result.Ok, result.Error), result.Added, result.Updated, result.Gone, result.Rewritten) { Dropped = result.Dropped };
+    }
+
+    /// <summary>
+    /// Checks subscription configuration updates.
+    /// </summary>
+    public async Task<SubscriptionOutcome> CheckAsync(IReadOnlyList<string> args, CancellationToken ct)
+    {
+        var subscriptions = await store.ListSubscriptionsAsync(ct).ConfigureAwait(false);
+        var wanted = subscriptions.Where(one => args.Count == 0 || one.Name == args[0]).ToArray();
+        if (wanted.Length == 0)
+        {
+            return SubscriptionOutcome.Of(new IpcAck(false, "unknown-subscription"));
+        }
+        var dropped = new List<string>();
+        var error = string.Empty;
+        foreach (var subscription in wanted)
+        {
+            var result = await Refresher().CheckAsync(subscription, ct).ConfigureAwait(false);
+            dropped.AddRange(result.Dropped);
+            if (!result.Ok)
+            {
+                error = result.Error;
+                break;
+            }
+        }
+        return new(new IpcAck(error.Length == 0, error), 0, 0, dropped.Count, []) { Dropped = dropped };
+    }
+
+    /// <summary>
+    /// Applies a confirmed configuration update.
+    /// </summary>
+    public async Task<SubscriptionOutcome> ApplyAsync(IReadOnlyList<string> args, CancellationToken ct)
+    {
+        if (args.Count is not (2 or 3))
+        {
+            return SubscriptionOutcome.Of(new IpcAck(false, "apply-config-update requires a configuration and revision"));
+        }
+        var member = (await store.ListSubscriptionMembersAsync(null, ct).ConfigureAwait(false)).SingleOrDefault(one => one.ConfigName == args[0]);
+        var subscription = (await store.ListSubscriptionsAsync(ct).ConfigureAwait(false)).SingleOrDefault(one => one.Name == member?.Subscription);
+        if (subscription is null)
+        {
+            return SubscriptionOutcome.Of(new IpcAck(false, "unknown-subscription"));
+        }
+        var result = await Refresher().ApplyAsync(subscription, args[0], args[1], ct, args.Count == 3 ? args[2] : null).ConfigureAwait(false);
+        return new(new IpcAck(result.Ok, result.Error), result.Added, result.Updated, result.Gone, result.Rewritten) { Dropped = result.Dropped };
+    }
+
+    /// <summary>
     /// Снимает подписку, а со вторым аргументом "configs" - и приведённые ею конфигурации. Имена
     /// работающих конфигураций отбивают снос вместе с ними.
     /// </summary>
@@ -267,6 +327,53 @@ public sealed class SubscriptionService(GeoHttp http, IStateStore store, ISubscr
         return hours > 0 && now - checkedAt >= TimeSpan.FromHours(hours);
     }
 
+    /// <summary>
+    /// Refreshes installed configurations from their providers.
+    /// </summary>
+    public async Task AutoRefreshAsync(
+        int fallbackHours,
+        bool initial,
+        ServerOffers offers,
+        IReadOnlyList<(string Config, string? Text)> targets,
+        Func<string, Task> offerChanged,
+        Func<SubscriptionOutcome, Task> applied,
+        CancellationToken ct)
+    {
+        var subscriptions = await store.ListSubscriptionsAsync(ct).ConfigureAwait(false);
+        var members = await store.ListSubscriptionMembersAsync(null, ct).ConfigureAwait(false);
+        var due = subscriptions.Where(one => initial || Due(one, fallbackHours, DateTimeOffset.UtcNow))
+            .Select(one => one.Name).ToHashSet(StringComparer.Ordinal);
+        var bindings = members.Where(one => one.Present)
+            .ToLookup(one => one.ConfigName, StringComparer.Ordinal);
+        var wanted = targets.Where(one => bindings[one.Config].Any(member => due.Contains(member.Subscription))
+            || initial && !bindings.Contains(one.Config));
+        var started = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        using (var hello = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            hello.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                await offers.AskEachAsync(wanted, offerChanged, hello.Token).WaitAsync(hello.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+
+        var refresher = Refresher();
+        foreach (var subscription in await store.ListSubscriptionsAsync(ct).ConfigureAwait(false))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (initial || due.Contains(subscription.Name))
+            {
+                var result = await refresher.AutoRefreshAsync(subscription.Name, started, ct).ConfigureAwait(false);
+                await applied(new SubscriptionOutcome(new IpcAck(result.Ok, result.Error),
+                    result.Added, result.Updated, result.Gone, result.Rewritten, subscription.Name)).ConfigureAwait(false);
+            }
+        }
+    }
     private static bool Belongs(SubscriptionMember member, string subscription)
     {
         return string.Equals(member.Subscription, subscription, StringComparison.Ordinal);

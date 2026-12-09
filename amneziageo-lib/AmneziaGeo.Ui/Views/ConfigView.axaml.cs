@@ -81,7 +81,7 @@ internal sealed partial class ConfigView : UserControl
     private void OnCatalogKey(object? sender, KeyEventArgs e)
     {
         if (!e.KeyModifiers.HasFlag(KeyModifiers.Control) || !IsEffectivelyVisible
-            || DataContext is not ConfigViewModel vm)
+            || DataContext is not ConfigViewModel vm || ListReorder<ConfigItemViewModel>.IsPreviewing(vm.Configs))
         {
             return;
         }
@@ -112,7 +112,17 @@ internal sealed partial class ConfigView : UserControl
     private static void Show(ItemsControl list, int index)
     {
         Dispatcher.UIThread.Post(
-            () => (list.ContainerFromIndex(index) as Control)?.BringIntoView(),
+            () =>
+            {
+                if (list.ContainerFromIndex(index) is Control card)
+                {
+                    card.BringIntoView();
+                }
+                else
+                {
+                    list.ScrollIntoView(index);
+                }
+            },
             DispatcherPriority.Loaded);
     }
 

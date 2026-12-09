@@ -153,6 +153,8 @@ stage_core() {
   local arch="$1" rid="$2" tree="$3"
   local libdir="$tree/usr/lib/$PRODUCT"
 
+  bash "$HERE/build-http-get.sh" "$arch"
+
   mkdir -p "$libdir" "$tree/usr/bin" "$tree/usr/lib/systemd/system" "$tree/etc/default" \
            "$tree/var/lib/$PRODUCT" "$tree/usr/share/doc/$PRODUCT"
 
@@ -215,7 +217,7 @@ normalize() {
   find "$tree" -type f -exec chmod 0644 {} +
 
   for executable in "usr/lib/$PRODUCT/AmneziaGeo.Linux.App" "usr/lib/$PRODUCT/amneziageo" \
-                    "usr/lib/$PRODUCT/amneziawg-go" "usr/lib/$PRODUCT/createdump" \
+                    "usr/lib/$PRODUCT/amneziawg-go" "usr/lib/$PRODUCT/http-get-proxy" "usr/lib/$PRODUCT/createdump" \
                     "usr/lib/$PRODUCT-gui/AmneziaGeo.Linux.Ui" "usr/lib/$PRODUCT-gui/createdump"; do
     if [ -f "$tree/$executable" ]; then
       chmod 0755 "$tree/$executable"

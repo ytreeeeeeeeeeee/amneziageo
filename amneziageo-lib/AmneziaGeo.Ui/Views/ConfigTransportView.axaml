@@ -8,113 +8,136 @@
              x:Class="AmneziaGeo.Ui.Views.ConfigTransportView"
              x:CompileBindings="True"
              x:DataType="vm:ConfigTransportViewModel">
+  <UserControl.Styles>
+    <Style Selector="TextBlock.available"><Setter Property="Foreground" Value="{DynamicResource AgUpBrush}" /></Style>
+  </UserControl.Styles>
   <UserControl.Resources>
     <StreamGeometry x:Key="AgEyeGeometry">M12,9A3,3 0 0,1 15,12A3,3 0 0,1 12,15A3,3 0 0,1 9,12A3,3 0 0,1 12,9M12,4.5C17,4.5 21.27,7.61 23,12C21.27,16.39 17,19.5 12,19.5C7,19.5 2.73,16.39 1,12C2.73,7.61 7,4.5 12,4.5M3.18,12C4.83,15.36 8.24,17.5 12,17.5C15.76,17.5 19.17,15.36 20.82,12C19.17,8.64 15.76,6.5 12,6.5C8.24,6.5 4.83,8.64 3.18,12Z</StreamGeometry>
   </UserControl.Resources>
-  <!-- WebSocket, MTU and the switches of a config. Fields stay left, capped so they do not stretch across a wide card. -->
+  <!-- Настройки транспорта конфигурации. -->
   <StackPanel Spacing="14">
-    <!-- The section heading carries the switch itself: a separate row under it only said the heading again. -->
-    <controls:SettingSwitchRow Heading="True" Label="{l:Tr Main_ProxyWebSocketLabel}"
-                               Description="{l:Tr Main_ProxyWebSocketHint}"
-                               IsChecked="{Binding WebSocketOn, Mode=TwoWay}" SwitchEnabled="{Binding WebSocketOpen}"
-                               HorizontalAlignment="Stretch" IsVisible="{Binding SupportsWebSocket}">
-      <controls:SettingSwitchRow.Mark>
-        <controls:ServerMark Text="{l:Tr Main_ServerMarkProxy}" State="{Binding ProxyMarkState}" />
-      </controls:SettingSwitchRow.Mark>
-    </controls:SettingSwitchRow>
-
-    <!-- A platform without wstunnel says so instead of offering a switch that cannot hold. -->
-    <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap" Text="{l:Tr Android_WebSocketUnsupported}"
-               IsVisible="{Binding WebSocketUnavailable}" />
-
-    <!-- Blocks stand one under the other; each keeps its own width on a wide card. -->
-    <Grid IsVisible="{Binding ShowWebSocketFields}" MaxWidth="980"
-          ColumnDefinitions="Auto,Auto,*" RowDefinitions="Auto,Auto,Auto"
-          HorizontalAlignment="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=stretchL}">
-      <StackPanel Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="3" Spacing="2"
-                  Width="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=w300}"
-                  HorizontalAlignment="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=stretchL}"
-                  Margin="0,0,0,10">
-        <TextBlock Classes="label" Text="{l:Tr Main_ServerHostLabel}" />
-        <TextBox Classes="field" Text="{Binding WebSocketHost}" PlaceholderText="{Binding WebSocketHostDefault}" />
-      </StackPanel>
-      <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" ColumnDefinitions="Auto,*"
-            HorizontalAlignment="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=stretchL}"
-            Margin="0,0,0,10">
-        <StackPanel Grid.Column="0" Width="100" Spacing="2" Margin="0,0,12,0">
-          <TextBlock Classes="label" Text="{l:Tr Main_ServerPortLabel}" />
-          <TextBox Classes="field" Text="{Binding WebSocketPort}" PlaceholderText="{Binding WebSocketPortDefault}" />
-        </StackPanel>
-        <StackPanel Grid.Column="1" Spacing="2"
-                    Width="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=w180}"
-                    HorizontalAlignment="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=stretchL}">
-          <TextBlock Classes="label" Text="{l:Tr Main_AuthLabel}" />
-          <controls:AdaptiveComboBox Classes="field" HorizontalAlignment="Stretch" SelectedIndex="{Binding AuthMode, Mode=TwoWay}">
-            <ComboBoxItem Content="{l:Tr Main_AuthNone}" />
-            <ComboBoxItem Content="{l:Tr Main_AuthBasic}" />
-            <ComboBoxItem Content="{l:Tr Main_AuthToken}" />
-          </controls:AdaptiveComboBox>
-        </StackPanel>
-      </Grid>
-      <Panel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,10"
-             HorizontalAlignment="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=stretchL}"
-             Width="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=w300}">
-        <StackPanel Spacing="2" IsVisible="{Binding IsTokenAuth}">
-          <TextBlock Classes="label" Text="{l:Tr Main_AccessTokenLabel}" />
-          <Panel>
-            <TextBox x:Name="TokenBox" Classes="field" Text="{Binding WebSocketToken}"
-                     PasswordChar="●" Padding="10,7,36,7" PlaceholderText="{l:Tr Main_AccessTokenWatermark}" />
-            <Button Classes="icon" Click="OnToggleTokenReveal" MinWidth="0"
-                    HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0">
-              <PathIcon Data="{StaticResource AgEyeGeometry}" Width="15" Height="15" />
-            </Button>
+    <StackPanel Spacing="8">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" MinHeight="34">
+        <TextBlock Text="{l:Tr Proxies_Title}" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+        <Button Grid.Column="1" Classes="cardpick" ClickMode="Press" Command="{Binding ToggleSelectedProxyCommand}"
+                IsEnabled="{Binding CanEnableSelectedProxy}" VerticalAlignment="Center"
+                AutomationProperties.Name="{l:Tr Proxies_Use}">
+          <Panel Width="42">
+            <Border Classes="cardswitch" Classes.on="{Binding SelectedProxyEnabled}" HorizontalAlignment="Center" VerticalAlignment="Center">
+              <Ellipse />
+            </Border>
           </Panel>
+        </Button>
+      </Grid>
+      <Grid RowDefinitions="Auto,Auto" HorizontalAlignment="Stretch">
+        <StackPanel Spacing="7" Margin="0,4,0,10">
+          <TextBlock Text="{Binding SelectedProxyAddress}" FontSize="13" TextWrapping="Wrap"
+                     MinHeight="18" LineHeight="18" MaxLines="2" VerticalAlignment="Center"
+                     IsVisible="{Binding SelectedProxyAddress, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
         </StackPanel>
-        <StackPanel Spacing="2" IsVisible="{Binding IsBasicAuth}">
-          <TextBlock Classes="label" Text="{l:Tr Main_LoginLabel}" />
-          <TextBox Classes="field" Text="{Binding WebSocketUser}" PlaceholderText="{l:Tr Main_LoginWatermark}" />
-          <TextBlock Classes="label" Text="{l:Tr Main_PasswordLabel}" Margin="0,4,0,0" />
-          <TextBox Classes="field" Text="{Binding WebSocketPassword}" PasswordChar="●" PlaceholderText="{l:Tr Main_PasswordWatermark}" />
-        </StackPanel>
-      </Panel>
+        <Border Grid.Row="1" Classes="cardfoot" BorderThickness="0" CornerRadius="0" Padding="0,0,0,8">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <controls:TagStrip Spacing="6" RowSpacing="6" VerticalAlignment="Center" IsVisible="{Binding ShowSelectedProxy}">
+              <Border Classes="cardchip cardtag" ToolTip.Tip="{Binding SelectedProxyProvider}">
+                <TextBlock Text="{Binding SelectedProxyProvider}" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+              </Border>
+              <Border Classes="cardchip cardtag">
+                <Grid ColumnDefinitions="Auto,*">
+                  <Image Source="avares://AmneziaGeo.Ui/Assets/amneziageo.png" Width="13" Height="13" Margin="0,0,4,0"
+                         VerticalAlignment="Center" IsVisible="{Binding SelectedProxyIsHttpGet}" />
+                  <TextBlock Grid.Column="1" Text="{Binding SelectedProxyProtocol}" FontSize="11.5" FontWeight="SemiBold"
+                             TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                </Grid>
+              </Border>
+              <Border Classes="cardchip cardtag" IsVisible="{Binding SelectedProxyCdn}">
+                <TextBlock Text="CDN" FontSize="11.5" FontWeight="SemiBold" />
+              </Border>
+            </controls:TagStrip>
+            <Button Grid.Column="1" x:Name="ViewSelectedProxy" Classes="methodpick cardgear" VerticalAlignment="Center" Command="{Binding ChooseProxyCommand}"
+                    ToolTip.Tip="{l:Tr Proxies_Settings}" AutomationProperties.Name="{l:Tr Proxies_Settings}">
+              <PathIcon Data="{DynamicResource AgGearGeometry}" Width="15" Height="15" />
+            </Button>
+          </Grid>
+        </Border>
+      </Grid>
+      <Button HorizontalAlignment="Left" IsVisible="{Binding CanEditProxyFailover}"
+              Command="{Binding OpenProxyFailoverCommand}" Content="{l:Tr Proxies_Failover}" />
+      <StackPanel Spacing="8" IsVisible="{Binding ShowProxyFailover}">
+        <CheckBox Content="{l:Tr Proxies_FailoverAuto}" IsChecked="{Binding AutomaticProxy}" />
+        <CheckBox Content="{l:Tr Proxies_Use}" IsChecked="{Binding AutomaticProxyEnabled}"
+                  IsEnabled="{Binding AutomaticProxy}" />
+        <Button HorizontalAlignment="Left" Content="{l:Tr Proxies_FailoverEnableAll}"
+                Command="{Binding EnableAllFailoverProxiesCommand}" />
+        <ItemsControl ItemsSource="{Binding ProxyFailoverRows}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:ProxyFailoverRow">
+              <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="4" Margin="0,2">
+                <CheckBox IsChecked="{Binding Enabled}" AutomationProperties.Name="{l:Tr Proxies_Use}" />
+                <TextBlock Grid.Column="1" Text="{Binding Label}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                <Button Grid.Column="2" Command="{Binding MoveUpCommand}" Content="↑"
+                        AutomationProperties.Name="{l:Tr Proxies_FailoverUp}" />
+                <Button Grid.Column="3" Command="{Binding MoveDownCommand}" Content="↓"
+                        AutomationProperties.Name="{l:Tr Proxies_FailoverDown}" />
+                <Button Grid.Column="4" IsVisible="{Binding Manual}" Command="{Binding RemoveCommand}" Content="×"
+                        AutomationProperties.Name="{l:Tr Proxies_FailoverRemove}" />
+              </Grid>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+          <ComboBox ItemsSource="{Binding FailoverChoices}" SelectedItem="{Binding FailoverAddChoice}" HorizontalAlignment="Stretch">
+            <ComboBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:TransportProxyChoice">
+                <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
+              </DataTemplate>
+            </ComboBox.ItemTemplate>
+          </ComboBox>
+          <Button Grid.Column="1" Content="{l:Tr Proxies_FailoverAdd}" Command="{Binding AddFailoverProxyCommand}" />
+        </Grid>
+        <Button HorizontalAlignment="Right" Content="{l:Tr Proxies_FailoverSave}" Command="{Binding ApplyProxyFailoverCommand}" />
+      </StackPanel>
+    </StackPanel>
+
+    <Border Classes="rowsep" />
+
+    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="12" MinHeight="40">
+      <StackPanel Spacing="2" VerticalAlignment="Center">
+        <TextBlock Text="{l:Tr Transport_ServicesPort}" FontWeight="SemiBold" FontSize="15" TextWrapping="Wrap" />
+        <TextBlock Text="{l:Tr Transport_ServicesPortHint}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" />
+      </StackPanel>
+      <TextBox Classes="field" Width="110" HorizontalAlignment="Left" Text="{Binding ServicesPort}" PlaceholderText="{Binding ServicesPortDefault}"
+               ToolTip.Tip="{l:Tr Transport_ServicesPortTip}" controls:NumericInput.Minimum="1" controls:NumericInput.Maximum="65535"
+               Grid.Row="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=row}"
+               Grid.Column="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=col}"
+               Margin="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=gapTop8}" />
     </Grid>
 
-    <!-- The front's answer to the address just typed. It holds nothing back: it says what will not work. -->
-    <TextBlock Text="{Binding ProbeMessage}" FontSize="12" TextWrapping="Wrap" MaxWidth="980" Margin="0,-6,0,0"
-               HorizontalAlignment="Left"
-               Classes.muted="{Binding IsProbing}" Classes.fieldwarn="{Binding ProbeFailed}"
-               IsVisible="{Binding ProbeMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+    <Border Height="1" Background="{DynamicResource AgBorderBrush}" />
 
-    <!-- Narrow screen: a hairline carries the section boundary the frame used to. -->
-    <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
-
-    <!-- The box stands beside its heading, where a switch stands in the rows around it. A narrow card has no
-         width for both, so the pair drops under the heading. -->
-    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="12" MinHeight="40" HorizontalAlignment="Stretch">
-      <StackPanel Grid.Row="0" Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+    <StackPanel Spacing="8">
+      <StackPanel Spacing="2">
         <TextBlock Text="{l:Tr Main_TunnelMtuLabel}" FontWeight="SemiBold" FontSize="15" />
-        <TextBlock Classes="muted" FontSize="11.5" TextWrapping="Wrap" Text="{l:Tr Main_MtuHint}" />
+        <TextBlock Text="{l:Tr Main_MtuHint}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" />
       </StackPanel>
-      <!-- Узкому телефону список тянется, поле числа остаётся своей ширины. -->
-      <Grid Grid.Row="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=row}"
-            Grid.Column="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=col}"
-            Grid.ColumnSpan="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=span2}"
-            Margin="{Binding IsCompact, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=gapTop14}"
-            ColumnDefinitions="*,Auto" ColumnSpacing="8" VerticalAlignment="Center"
-            HorizontalAlignment="{Binding IsSlim, Source={x:Static svc:UiLayout.Instance}, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=stretchL}">
-        <controls:AdaptiveComboBox Grid.Column="0" Classes="field" HorizontalAlignment="Stretch"
-                                   Width="{Binding IsSlim, Source={x:Static svc:UiLayout.Instance}, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=w132}"
-                                   SelectedIndex="{Binding MtuMode, Mode=TwoWay}">
+      <Grid ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="8" HorizontalAlignment="Left">
+        <controls:AdaptiveComboBox x:Name="MtuMode" Classes="field" Width="160"
+                                  SelectedIndex="{Binding MtuMode, Mode=TwoWay}" AutomationProperties.Name="{l:Tr Main_TunnelMtuLabel}">
           <ComboBoxItem Content="{l:Tr Main_MtuModeAuto}" />
           <ComboBoxItem Content="{l:Tr Main_MtuModeConfig}" />
           <ComboBoxItem Content="{l:Tr Main_MtuModeCustom}" />
         </controls:AdaptiveComboBox>
-        <TextBox Grid.Column="1" Classes="field" Width="90" IsEnabled="{Binding !IsMtuReadOnly}"
-                 controls:NumericInput.Minimum="{x:Static decl:MtuModes.MinMtu}" controls:NumericInput.Maximum="{x:Static decl:MtuModes.MaxMtu}" Text="{Binding Mtu}" />
+        <TextBox Grid.Column="{Binding IsSlim, Source={x:Static svc:UiLayout.Instance}, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=col}"
+                 Grid.Row="{Binding IsSlim, Source={x:Static svc:UiLayout.Instance}, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=row}"
+                 Margin="{Binding IsSlim, Source={x:Static svc:UiLayout.Instance}, Converter={x:Static svc:CompactConverter.Instance}, ConverterParameter=gapTop8}"
+                 Classes="field" Width="90" HorizontalAlignment="Left" IsVisible="{Binding !IsMtuReadOnly}"
+                 controls:NumericInput.Minimum="{x:Static decl:MtuModes.MinMtu}" controls:NumericInput.Maximum="{x:Static decl:MtuModes.MaxMtu}"
+                 Text="{Binding Mtu}" AutomationProperties.Name="{l:Tr Main_TunnelMtuLabel}" />
       </Grid>
-    </Grid>
+      <TextBlock Text="{Binding ResolvedMtuText}" Classes="muted" FontSize="11.5" TextWrapping="Wrap"
+                 IsVisible="{Binding ShowResolvedMtu}" />
+    </StackPanel>
 
-    <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
+    <Border Classes="rowsep" />
 
     <!-- DNS для имён через VPN: выбор и его серверы. -->
     <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="12" MinHeight="40" HorizontalAlignment="Stretch">
@@ -146,12 +169,23 @@
       </Grid>
     </Grid>
 
-    <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
+    <Border Height="1" Background="{DynamicResource AgBorderBrush}" />
 
-    <controls:SettingSwitchRow Heading="True" Label="{l:Tr Main_UseIpv6Title}" Description="{l:Tr Main_UseIpv6Hint}"
-                               IsChecked="{Binding UseIpv6, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+    <StackPanel Spacing="8">
+      <StackPanel Spacing="2">
+        <TextBlock Text="{l:Tr Main_UseIpv6Title}" FontWeight="SemiBold" FontSize="15" />
+        <TextBlock Text="{l:Tr Main_UseIpv6Hint}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" />
+      </StackPanel>
+      <controls:AdaptiveComboBox x:Name="Ipv6Mode" Classes="field" Width="160" HorizontalAlignment="Left"
+                                SelectedIndex="{Binding Ipv6Mode, Mode=TwoWay}" AutomationProperties.Name="{l:Tr Main_UseIpv6Title}">
+        <ComboBoxItem Content="{l:Tr Main_MtuModeAuto}" />
+        <ComboBoxItem Content="{l:Tr Transport_Ipv6Yes}" />
+        <ComboBoxItem Content="{l:Tr Transport_Ipv6No}" />
+      </controls:AdaptiveComboBox>
+      <TextBlock Text="{Binding Ipv6Status}" Classes="muted" FontSize="11.5" TextWrapping="Wrap" />
+    </StackPanel>
 
-    <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
+    <Border Height="1" Background="{DynamicResource AgBorderBrush}" />
 
     <controls:SettingSwitchRow Heading="True" Label="{l:Tr Main_UseRoutingTitle}" Description="{l:Tr Main_UseRoutingHint}"
                                IsChecked="{Binding RoutingSwitch, Mode=TwoWay}"
@@ -162,14 +196,14 @@
       </controls:SettingSwitchRow.Mark>
     </controls:SettingSwitchRow>
 
-    <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
+    <Border Height="1" Background="{DynamicResource AgBorderBrush}" />
 
     <controls:SettingSwitchRow Heading="True" Label="{l:Tr Main_HoldTrafficTitle}" Description="{l:Tr Main_HoldTrafficHint}"
                                IsChecked="{Binding HoldTraffic, Mode=TwoWay}" HorizontalAlignment="Stretch" />
 
     <!-- Приём входящих по адресу этой машины в туннеле. -->
     <StackPanel Spacing="14" IsVisible="{Binding InboundAvailable}">
-      <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
+      <Border Height="1" Background="{DynamicResource AgBorderBrush}" />
 
       <controls:SettingSwitchRow Heading="True" Label="{l:Tr Main_InboundTitle}" Description="{l:Tr Main_InboundHint}"
                                  IsChecked="{Binding AllowInbound, Mode=TwoWay}" HorizontalAlignment="Stretch" />
@@ -182,7 +216,7 @@
 
     <!-- Сигнал сервера на отключение: тумблер доступен, пока сервер оставляет выбор устройству. -->
     <StackPanel Spacing="14">
-      <Border Height="1" Background="{DynamicResource AgBorderBrush}" IsVisible="{Binding IsCompact}" />
+      <Border Height="1" Background="{DynamicResource AgBorderBrush}" />
 
       <controls:SettingSwitchRow Heading="True" Label="{l:Tr Main_SignalTitle}" Description="{l:Tr Main_SignalHint}"
                                  IsChecked="{Binding SignalSwitch, Mode=TwoWay}" SwitchEnabled="{Binding SignalOffered}"

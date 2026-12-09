@@ -10,7 +10,7 @@ namespace AmneziaGeo.Dal;
 /// <summary>
 /// SQLite-backed state store.
 /// </summary>
-public sealed partial class SqliteStateStore(string databasePath) : IStateStore
+public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv6Auto = false) : IStateStore
 {
     private readonly string _connectionString = new SqliteConnectionStringBuilder
     {
@@ -19,6 +19,8 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
 
     private readonly ConnectionGate _gate = new();
 
+    private Ipv6Mode? LegacyIpv6Mode => legacyIpv6Auto ? Ipv6Mode.Auto : null;
+
     private const int SchemaVersion = 1;
 
     // Marks the one-time rewrite of the former MTU default to "unset".
@@ -26,9 +28,6 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
 
     // Marks the one-time rewrite of the former websocket port default to the port of the Endpoint.
     private const string LegacyWebSocketPortCleared = "schema-legacy-ws-port-cleared";
-
-    // Marks the one-time raise of the sizes stored below the smallest a tunnel takes.
-    private const string SmallMtuRaised = "schema-small-mtu-raised";
 
     // Marks the one-time turn of the sizes stored before the modes into custom ones.
     private const string LegacyMtuModeSet = "schema-legacy-mtu-mode-set";
@@ -146,6 +145,12 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
                         allow_signal INTEGER NOT NULL DEFAULT 1,
                         hold_traffic INTEGER NOT NULL DEFAULT 1,
                         updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS transport_proxy_state (
+                        id       INTEGER PRIMARY KEY CHECK(id = 1),
+                        revision INTEGER NOT NULL,
+                        payload  TEXT NOT NULL
                     );
 
                     CREATE TABLE IF NOT EXISTS config_dns (
@@ -315,14 +320,9 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
             // WebSocket transport host.
             await AddColumnAsync(connection, schema, "config_transport", "ws_host", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
 
-            // Tunnel MTU, valid 1280-1500; 0 is unset and follows the agent's default at connect time.
+            // Stores the requested MTU.
             await AddColumnAsync(connection, schema, "config_transport", "mtu", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
             await RewriteOnceAsync(connection, LegacyMtuCleared, "UPDATE config_transport SET mtu = 0 WHERE mtu = 1280;", ct).ConfigureAwait(false);
-            await RewriteOnceAsync(
-                connection,
-                SmallMtuRaised,
-                $"UPDATE config_transport SET mtu = {MtuModes.MinMtu} WHERE mtu > 0 AND mtu < {MtuModes.MinMtu};",
-                ct).ConfigureAwait(false);
 
             // A websocket port nobody chose follows the port of the Endpoint: the transport stands off at its defaults.
             await RewriteOnceAsync(
@@ -333,6 +333,18 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
 
             // Per-config IPv6 opt-in; off keeps the tunnel v4-only. Moved off the routing list (was per-list #149).
             await AddColumnAsync(connection, schema, "config_transport", "use_ipv6", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await AddColumnAsync(connection, schema, "config_transport", "ipv6_mode", "INTEGER", ct).ConfigureAwait(false);
+
+            if (LegacyIpv6Mode is { } legacyMode)
+            {
+                var ipv6Command = connection.CreateCommand();
+                await using (ipv6Command.ConfigureAwait(false))
+                {
+                    ipv6Command.CommandText = "UPDATE config_transport SET ipv6_mode = $mode WHERE ipv6_mode IS NULL;";
+                    ipv6Command.Parameters.AddWithValue("$mode", (int)legacyMode);
+                    await ipv6Command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
 
             // How the MTU is picked: 0 auto, 1 from the config text, 2 the stored size. A row that already carries
             // a size kept it as a choice of its own, so it becomes custom; an empty one follows the path.
@@ -355,6 +367,8 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
 
             // The hold of the traffic per config, on by default; the leak_guard of earlier versions is not read.
             await AddColumnAsync(connection, schema, "config_transport", "hold_traffic", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+
+            await AddColumnAsync(connection, schema, "config_transport", "services_port", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
 
             // What the names that go through the VPN are asked of per config, what the server picked by default.
             await AddColumnAsync(connection, schema, "config_dns", "vpn_mode", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
@@ -420,7 +434,29 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
 
             await DropProfilesAsync(connection, ct).ConfigureAwait(false);
 
+            await MigrateRoutingSelectionsAsync(connection, ct).ConfigureAwait(false);
+
             await SetUserVersionAsync(connection, ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task MigrateRoutingSelectionsAsync(SqliteConnection connection, CancellationToken ct)
+    {
+        var command = connection.CreateCommand();
+        await using (command.ConfigureAwait(false))
+        {
+            command.CommandText =
+                """
+                INSERT OR IGNORE INTO settings (key, value, updated_at)
+                SELECT $default, COALESCE((SELECT value FROM settings WHERE key = $legacy), ''), $updated;
+                INSERT OR IGNORE INTO settings (key, value, updated_at)
+                SELECT $prefix || name, (SELECT value FROM settings WHERE key = $default), $updated FROM configs;
+                """;
+            command.Parameters.AddWithValue("$default", StateKeys.ConfigRoutingDefault);
+            command.Parameters.AddWithValue("$legacy", StateKeys.SelectedRoutingList);
+            command.Parameters.AddWithValue("$prefix", StateKeys.ConfigRoutingPrefix);
+            command.Parameters.AddWithValue("$updated", Timestamp());
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
     }
 
@@ -1066,7 +1102,7 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
             var command = connection.CreateCommand();
             await using (command.ConfigureAwait(false))
             {
-                command.CommandText = "SELECT use_ws, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, ws_host, ws_port, allow_signal, hold_traffic FROM config_transport WHERE name = $name;";
+                command.CommandText = "SELECT use_ws, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, ws_host, ws_port, allow_signal, hold_traffic, services_port, ipv6_mode FROM config_transport WHERE name = $name;";
                 command.Parameters.AddWithValue("$name", name);
 
                 var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -1077,7 +1113,7 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
                         return null;
                     }
 
-                    return new ConfigTransport(name, reader.GetInt32(0) != 0, reader.GetInt32(1), reader.GetInt32(2) != 0, MtuModes.From(reader.GetInt32(3)), reader.GetInt32(4) != 0, reader.GetInt32(5) != 0, reader.GetInt32(6) != 0, reader.GetInt32(7) != 0, reader.GetString(8), reader.GetInt32(9), reader.GetInt32(10) != 0, reader.GetInt32(11) != 0);
+                    return new ConfigTransport(name, reader.GetInt32(0) != 0, reader.GetInt32(1), reader.GetInt32(2) != 0, MtuModes.From(reader.GetInt32(3)), reader.GetInt32(4) != 0, reader.GetInt32(5) != 0, reader.GetInt32(6) != 0, reader.GetInt32(7) != 0, reader.GetString(8), reader.GetInt32(9), reader.GetInt32(10) != 0, reader.GetInt32(11) != 0) { ServicesPort = reader.GetInt32(12), Ipv6Mode = reader.IsDBNull(13) ? LegacyIpv6Mode : Enum.IsDefined((Ipv6Mode)reader.GetInt32(13)) ? (Ipv6Mode)reader.GetInt32(13) : Ipv6Mode.Off };
                 }
             }
         }
@@ -1096,8 +1132,8 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
             {
                 command.CommandText =
                     """
-                    INSERT INTO config_transport (name, use_ws, ws_host, ws_port, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, allow_signal, hold_traffic, updated_at)
-                    VALUES ($name, $use, $host, $port, $mtu, $v6, $mode, $router, $inbound, $network, $routing, $signal, $hold, $updated)
+                    INSERT INTO config_transport (name, use_ws, ws_host, ws_port, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, allow_signal, hold_traffic, services_port, ipv6_mode, updated_at)
+                    VALUES ($name, $use, $host, $port, $mtu, $v6, $mode, $router, $inbound, $network, $routing, $signal, $hold, $services, $ipv6mode, $updated)
                     ON CONFLICT(name) DO UPDATE SET
                         use_ws     = excluded.use_ws,
                         ws_host    = excluded.ws_host,
@@ -1111,13 +1147,15 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
                         use_routing = excluded.use_routing,
                         allow_signal = excluded.allow_signal,
                         hold_traffic = excluded.hold_traffic,
+                        services_port = excluded.services_port,
+                        ipv6_mode = excluded.ipv6_mode,
                         updated_at = excluded.updated_at;
                     """;
                 command.Parameters.AddWithValue("$name", transport.Name);
                 command.Parameters.AddWithValue("$use", transport.UseWebSocket ? 1 : 0);
                 command.Parameters.AddWithValue("$host", transport.WebSocketHost);
                 command.Parameters.AddWithValue("$port", transport.WebSocketPort);
-                command.Parameters.AddWithValue("$mtu", MtuModes.Raised(transport.Mtu));
+                command.Parameters.AddWithValue("$mtu", Math.Max(transport.Mtu, 0));
                 command.Parameters.AddWithValue("$v6", transport.UseIpv6 ? 1 : 0);
                 command.Parameters.AddWithValue("$mode", (int)transport.MtuMode);
                 command.Parameters.AddWithValue("$router", transport.UseRouter ? 1 : 0);
@@ -1126,6 +1164,8 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
                 command.Parameters.AddWithValue("$routing", transport.UseRouting ? 1 : 0);
                 command.Parameters.AddWithValue("$signal", transport.AllowSignal ? 1 : 0);
                 command.Parameters.AddWithValue("$hold", transport.HoldTraffic ? 1 : 0);
+                command.Parameters.AddWithValue("$services", transport.ServicesPort);
+                command.Parameters.AddWithValue("$ipv6mode", (transport.Ipv6Mode ?? LegacyIpv6Mode) is { } ipv6Mode ? (object)(int)ipv6Mode : DBNull.Value);
                 command.Parameters.AddWithValue("$updated", Timestamp());
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -2251,8 +2291,9 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
             var command = connection.CreateCommand();
             await using (command.ConfigureAwait(false))
             {
-                command.CommandText = "DELETE FROM configs WHERE name = $name;";
+                command.CommandText = "DELETE FROM configs WHERE name = $name; DELETE FROM settings WHERE key = $routing;";
                 command.Parameters.AddWithValue("$name", name);
+                command.Parameters.AddWithValue("$routing", ConfigRouting.SelectionKey(name));
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
@@ -2821,8 +2862,10 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
                 {
                     // Turns routing off when the removed list was the selected one.
                     clearSelection.Transaction = transaction;
-                    clearSelection.CommandText = "UPDATE settings SET value = '', updated_at = $updated WHERE key = $key AND value = $id;";
+                    clearSelection.CommandText = "UPDATE settings SET value = '', updated_at = $updated WHERE (key = $key OR key = $default OR substr(key, 1, length($prefix)) = $prefix) AND value = $id;";
                     clearSelection.Parameters.AddWithValue("$key", StateKeys.SelectedRoutingList);
+                    clearSelection.Parameters.AddWithValue("$default", StateKeys.ConfigRoutingDefault);
+                    clearSelection.Parameters.AddWithValue("$prefix", StateKeys.ConfigRoutingPrefix);
                     clearSelection.Parameters.AddWithValue("$id", id.ToString(CultureInfo.InvariantCulture));
                     clearSelection.Parameters.AddWithValue("$updated", Timestamp());
                     await clearSelection.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -3175,10 +3218,11 @@ public sealed partial class SqliteStateStore(string databasePath) : IStateStore
     }
 
     /// <inheritdoc/>
-    public Task SetSelectedRoutingListAsync(long? routingListId, CancellationToken ct = default)
+    public async Task SetSelectedRoutingListAsync(long? routingListId, CancellationToken ct = default)
     {
         var value = routingListId?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
-        return SetSettingAsync(StateKeys.SelectedRoutingList, value, ct);
+        await SetSettingAsync(StateKeys.SelectedRoutingList, value, ct).ConfigureAwait(false);
+        await SetSettingAsync(StateKeys.ConfigRoutingDefault, value, ct).ConfigureAwait(false);
     }
 
     private static async Task<RoutingList?> ReadRoutingListAsync(SqliteConnection connection, string whereClause, string keyParam, object keyValue, CancellationToken ct)

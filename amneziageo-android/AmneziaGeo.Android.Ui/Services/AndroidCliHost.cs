@@ -23,7 +23,7 @@ internal sealed class AndroidCliHost : ICliHost
             adb shell am broadcast -a org.amneziageo.android.CLI \
               -n org.amneziageo.android/.CliReceiver --es cmd "status"
           Add --es out <path> to also write the full text to a file.
-          The whole answer is mirrored to logcat under the tag AmneziaGeoCli.
+          The exit code and reply length are logged under the tag AmneziaGeoCli.
           'up' needs the VPN consent the system asks for once, in the app window.
         """;
 
@@ -36,7 +36,8 @@ internal sealed class AndroidCliHost : ICliHost
     /// <inheritdoc/>
     public async Task<IAgentLink?> ConnectAsync(TimeSpan commandTimeout, TimeSpan connectWait, CancellationToken ct)
     {
-        var agent = AndroidAgentConnection.Current ?? new AndroidAgentConnection();
+        var agent = AndroidAgentConnection.GetOrCreate();
+        await agent.PreloadAsync().WaitAsync(ct).ConfigureAwait(false);
         agent.Start();
 
         // Waits for the loaded snapshot, not the first one: routing lists and transports arrive with the store.
