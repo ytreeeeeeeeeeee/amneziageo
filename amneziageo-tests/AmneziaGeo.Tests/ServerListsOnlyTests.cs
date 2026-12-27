@@ -136,12 +136,13 @@ public sealed class ServerListsOnlyTests : IAsyncLifetime
         var narrow = await geo.ApplyToRoutingListAsync(0, "Narrow",
             ["direct|cidr:198.18.0.0/24", "block|domain:sub.example.org", "block|app:path=/usr/bin/example"]);
         await _store.SetRoutingSettingsAsync(new RoutingSettings(broad, "", false, UseGlobalProxy: full));
-        await _store.SetRoutingSettingsAsync(new RoutingSettings(narrow, "198.18.1.0/24 sub.example.org", true));
+        await _store.SetRoutingSettingsAsync(new RoutingSettings(narrow, "198.18.1.0/24 203.0.113.8 sub.example.org", true));
         var first = await TunnelRouting.ReadAsync(_store, broad, CancellationToken.None);
         var second = await TunnelRouting.ReadAsync(_store, narrow, CancellationToken.None);
         var plan = await TunnelRouting.BuildAsync(_store, geo, [first, second], null, CancellationToken.None);
         Assert.Equal(!full, plan.Split);
         Assert.True(plan.AllUdp);
+        Assert.Equal(["198.18.0.0/15", "203.0.113.8/32"], plan.PriorityCidrs);
         Assert.Contains("198.18.0.0/25", plan.DirectRoutes);
         Assert.Contains("198.18.1.0/24", plan.DirectRoutes);
         Assert.Contains("198.18.0.128/25", plan.BlockRoutes);

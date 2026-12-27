@@ -33,6 +33,9 @@ internal sealed record TunnelRouting(
     /// </summary>
     public IReadOnlyList<string> DirectApps { get; init; } = [];
 
+    /// <summary>Explicit IPv4 rules and exclusions, merged for nftables interval sets.</summary>
+    public IReadOnlyList<string> PriorityCidrs { get; init; } = [];
+
     public RoutingList? List { get; init; }
     public IReadOnlyList<RoutingRuleSource> Sources { get; init; } = [];
     public IReadOnlyList<RuleUnfold> Expanded { get; init; } = [];
@@ -145,6 +148,7 @@ internal sealed record TunnelRouting(
             definitions.Any(source => source.Settings?.AllUdp == true))
         {
             DirectApps = list.DirectApps,
+            PriorityCidrs = SystemRoutes.Without([.. GeoMaterializer.NamedRanges(list.Rules), .. excludedRoutes], []),
             List = list,
             Sources = sources,
             Expanded = [.. unfolded, .. exclusions],

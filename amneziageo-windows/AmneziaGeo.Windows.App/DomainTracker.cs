@@ -761,6 +761,13 @@ internal sealed class DomainTracker(
             return;
         }
 
+        ReleaseRoutes(stale);
+        logger.LogInformation("{Domains} domain(s) and {Apps} app destination(s) went unused; {Routes} route(s) removed, they return to the tunnel when used again",
+            domains.Count, apps.Count, stale.Count);
+    }
+
+    private void ReleaseRoutes(List<IPAddress> stale)
+    {
         var index = EnsureIndex();
         if (index is not null)
         {
@@ -770,8 +777,6 @@ internal sealed class DomainTracker(
         var staleCidrs = stale.Select(Cidr).ToList();
         uapi.QueueRemoveAllowedIps(tunnelName, peerPublicKey, staleCidrs);
         Forget(staleCidrs);
-        logger.LogInformation("{Domains} domain(s) and {Apps} app destination(s) went unused; {Routes} route(s) removed, they return to the tunnel when used again",
-            domains.Count, apps.Count, stale.Count);
     }
 
     // Last traffic to a single address, as the routing cache saw it; without it an app destination would age on the
@@ -825,8 +830,49 @@ internal sealed class DomainTracker(
         }
 
         _onGeoDomainsChanged?.Invoke(current.Domains, ct);
+        ReleaseOverriddenAppRoutes();
         _knownGeneration = current.Generation;
         _knownShare = current.Share;
+    }
+
+    // The cache cannot withdraw host routes installed by the tracker, including remembered app destinations.
+    private void ReleaseOverriddenAppRoutes()
+    {
+        if (routing is null)
+        {
+            return;
+        }
+
+        var stale = new List<IPAddress>();
+        lock (_lock)
+        {
+            foreach (var ip in _appIps.Keys)
+            {
+                var address = IPAddress.Parse(ip);
+                if (!GeoIpRanges.TryToNumeric(address, out var numeric)
+                    || routing.ClassifyRanges(numeric, out var priority) is not (RouteVerdict.Direct or RouteVerdict.Block)
+                    || !priority)
+                {
+                    continue;
+                }
+
+                _appIps.Remove(ip);
+                _udpIps.Remove(ip);
+                if (!IsStillReferenced(ip, string.Empty))
+                {
+                    stale.Add(address);
+                }
+            }
+        }
+
+        if (stale.Count > 0)
+        {
+            ReleaseRoutes(stale);
+            foreach (var address in stale)
+            {
+                routing.Note(address);
+            }
+        }
     }
 
     /// <summary>

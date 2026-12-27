@@ -682,7 +682,9 @@ internal sealed class TunnelRunner(
         _lanDns = lanDns;
         pinnedRoutes.AddRange(lanDns.Select(address => address.ToString()));
         pinnedRoutes.AddRange(inboundReturn);
-        var routing = new RoutingCache(applier, liveDestinations, geoSplit, proxyRanges, listDirect, blockRoutes, appSettings.RouteTtlSeconds, loggerFactory.CreateLogger<RoutingCache>(), pinnedRoutes, duties.CarriesDefault)
+        var routing = new RoutingCache(applier, liveDestinations, geoSplit, proxyRanges, listDirect, blockRoutes,
+            appSettings.RouteTtlSeconds, loggerFactory.CreateLogger<RoutingCache>(), pinnedRoutes, duties.CarriesDefault,
+            priorityCidrs: GeoMaterializer.NamedRanges(listRules))
         {
             DomainRulesFirst = geo?.AppliedSet is not null,
         };
@@ -785,9 +787,7 @@ internal sealed class TunnelRunner(
                 TunnelDevice.NameOf(name),
                 apps,
                 matcher.Owned,
-                GeoIpRanges.Build(carriedRoutes),
-                GeoIpRanges.Build(listDirect),
-                GeoIpRanges.Build(blockRoutes),
+                routing,
                 keptOut,
                 effectiveMtu,
                 loggerFactory.CreateLogger<AppGateway>());
@@ -2308,7 +2308,8 @@ internal sealed class TunnelRunner(
             var standing = Restand(routing, tunnelName, edited, aroundLocal.Carried);
             IReadOnlyList<string> tunneled = standing is { Networks.Count: > 0 } ? [.. aroundLocal.Carried, .. standing.Networks] : aroundLocal.Carried;
             routing.Stand(aroundLocal.Kept);
-            routing.Rebuild(tunneled, [.. current.DirectRoutes, .. aroundLocal.Kept], current.BlockRoutes);
+            routing.Rebuild(tunneled, [.. current.DirectRoutes, .. aroundLocal.Kept], current.BlockRoutes,
+                priorityCidrs: GeoMaterializer.NamedRanges(edited?.Rules ?? []));
             var opened = Opens(tunneled);
             if (named || opened)
             {

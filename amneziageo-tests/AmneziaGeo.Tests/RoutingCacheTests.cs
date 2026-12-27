@@ -237,15 +237,129 @@ public sealed class RoutingCacheTests
         return new RoutingCache(applier, new IdleLive(), split, proxy ?? [], direct ?? [], block ?? [], ttlSeconds, NullLogger<RoutingCache>.Instance, pinned, hot: hot, directStanding: directStanding);
     }
 
+    private static RoutingCache WindowsRoutingSet(FakeApplier applier, bool split, IReadOnlyList<string>? proxy = null,
+        IReadOnlyList<string>? direct = null, IReadOnlyList<string>? block = null)
+    {
+        return new RoutingCache(applier, new IdleLive(), split, proxy ?? [], direct ?? [], block ?? [], 300,
+            NullLogger<RoutingCache>.Instance, priorityCidrs: [.. proxy ?? [], .. direct ?? [], .. block ?? []])
+        {
+            DomainRulesFirst = true,
+        };
+    }
+
+    [Theory]
+    [InlineData(true, RoutePlan.Tunnel)]
+    [InlineData(false, RoutePlan.None)]
+    public void WindowsRoutingSet_ProxyCidrBeatsDirectApplication(bool split, RoutePlan expected)
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = WindowsRoutingSet(applier, split, proxy: [YandexRange]);
+        var address = Numeric(YandexAddress);
+
+        cache.NoteDirectApplication(address);
+        Assert.Equal(expected, Assert.Single(cache.Snapshot()).Plan);
+        cache.NoteDirectApplication(address);
+        Assert.False(Assert.Single(cache.Snapshot()).ByApp);
+        Assert.Empty(applier.Added);
+        cache.ReleaseApplicationClaims();
+        Assert.Equal(expected, Assert.Single(cache.Snapshot()).Plan);
+    }
+
+    [Fact]
+    public void WindowsRoutingSet_DirectAndBlockedCidrsBeatTunnelApplication()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = WindowsRoutingSet(applier, true, direct: [YandexRange], block: ["203.0.113.8/32"]);
+
+        cache.Note(Numeric(YandexAddress));
+        cache.Note(Numeric(YandexAddress), true);
+        cache.Note(Numeric("203.0.113.8"), true);
+
+        Assert.Equal([Numeric(YandexAddress)], applier.Permitted);
+        Assert.Equal([Numeric("203.0.113.8")], applier.Dropped);
+        Assert.Empty(applier.Tunneled);
+        Assert.All(cache.Snapshot(), entry => Assert.False(entry.ByApp));
+    }
+
+    [Fact]
+    public void WindowsRoutingSet_LiveCidrEditsReplaceApplicationRoutes()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = WindowsRoutingSet(applier, true);
+        var address = Numeric(YandexAddress);
+        cache.NoteDirectApplication(address);
+        Assert.Single(applier.Added);
+
+        cache.Rebuild([YandexRange], [], [], priorityCidrs: [YandexRange]);
+        Assert.Single(applier.Removed);
+        Assert.Single(applier.Tunneled);
+        Assert.False(Assert.Single(cache.Snapshot()).ByApp);
+
+        cache.Rebuild([], [], []);
+        cache.Note(address, true);
+        Assert.True(Assert.Single(cache.Snapshot()).ByApp);
+        cache.Rebuild([], [YandexRange], [], priorityCidrs: [YandexRange]);
+        Assert.Equal(RoutePlan.Permit, Assert.Single(cache.Snapshot()).Plan);
+        Assert.Equal(2, applier.Untunneled.Count);
+    }
+
+    [Fact]
+    public void WindowsGateway_UsesCurrentCidrsBeforeTheSessionOwner()
+    {
+        var cache = WindowsRoutingSet(new FakeApplier(), true, proxy: [YandexRange], direct: ["203.0.113.0/24"]);
+        var gateway = new GatewayProxyOutbound(pid => pid == 1, false, cache, () => 0, () => 0, NullLogger.Instance);
+        Assert.Equal(RouteVerdict.Proxy, gateway.Decide(Numeric(YandexAddress), 2));
+        Assert.Equal(RouteVerdict.Direct, gateway.Decide(Numeric("203.0.113.8"), 1));
+        Assert.Equal(RouteVerdict.Proxy, gateway.Decide(Numeric("8.8.8.8"), 1));
+
+        cache.Rebuild([], [], [YandexRange], priorityCidrs: [YandexRange]);
+        Assert.Equal(RouteVerdict.Block, gateway.Decide(Numeric(YandexAddress), 1));
+        Assert.Equal(RouteVerdict.Proxy, gateway.Decide(Numeric("203.0.113.8"), 1));
+    }
+
+    [Fact]
+    public void WindowsRoutingSet_ApplicationKeepsPriorityOutsideExplicitCidrs()
+    {
+        var cache = new RoutingCache(new FakeApplier(), new IdleLive(), true, [], [YandexRange], [], 300,
+            NullLogger<RoutingCache>.Instance, priorityCidrs: ["203.0.113.0/24"])
+        {
+            DomainRulesFirst = true,
+        };
+        var address = Numeric(YandexAddress);
+        cache.Note(address, true);
+        Assert.Equal(RoutePlan.Tunnel, Assert.Single(cache.Snapshot()).Plan);
+
+        cache.Rebuild([], [YandexRange], [], priorityCidrs: [YandexRange]);
+        Assert.Equal(RoutePlan.Permit, Assert.Single(cache.Snapshot()).Plan);
+    }
+
+    [Fact]
+    public void WindowsRoutingSet_DomainReleasesAnEarlierDirectApplicationClaim()
+    {
+        var cache = WindowsRoutingSet(new FakeApplier(), true);
+        var address = Numeric(YandexAddress);
+        cache.NoteDirectApplication(address);
+        cache.Note(address, RouteVerdict.Proxy);
+        cache.NoteDirectApplication(address);
+        Assert.Equal(RoutePlan.Tunnel, Assert.Single(cache.Snapshot()).Plan);
+    }
+
+    [Fact]
+    public void WindowsRoutingSet_CurrentCidrBeatsRememberedApplication()
+    {
+        var cache = WindowsRoutingSet(new FakeApplier(), true, direct: [YandexRange]);
+        cache.Restore([new RememberedRoute(YandexAddress, nameof(RouteVerdict.None), false, true, DateTimeOffset.UtcNow)]);
+        var held = Assert.Single(cache.Snapshot());
+        Assert.Equal(RoutePlan.Permit, held.Plan);
+        Assert.False(held.ByApp);
+    }
+
     [Theory]
     [InlineData(true, RouteVerdict.Direct, RoutePlan.Permit)]
     [InlineData(false, RouteVerdict.Proxy, RoutePlan.None)]
     public void RoutingSetKeepsDomainDecisionRegardlessOfAppObservationOrder(bool split, RouteVerdict verdict, RoutePlan expected)
     {
-        var cache = new RoutingCache(new FakeApplier(), new IdleLive(), split, [], [], [], 300, NullLogger<RoutingCache>.Instance)
-        {
-            DomainRulesFirst = true,
-        };
+        var cache = WindowsRoutingSet(new FakeApplier(), split);
         var address = Numeric(YandexAddress);
         cache.Note(address, true);
         cache.Note(address, verdict);

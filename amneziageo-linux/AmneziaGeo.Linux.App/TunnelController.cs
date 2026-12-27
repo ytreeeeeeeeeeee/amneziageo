@@ -412,8 +412,7 @@ internal sealed class TunnelController : IDisposable
                 // cache own its route and reclaim it as idle, taking the tunnel's own name lookups down with it.
                 IReadOnlyList<string> pinned = [.. resolverRoutes.Select(server => server.ToString()), .. inboundRoutes, .. signalRoutes, .. inboundReturn];
                 var past = SteeringRules.Bypassed(routing.DirectRoutes, routing.BlockRoutes, endpointIp is null ? pinned : [.. pinned, endpointIp]);
-                _apps = await AppTunnel.TryStartAsync(_iface, routing.TunnelApps,
-                    [.. routing.DirectRoutes, .. routing.BlockRoutes], marked, [], past, allUdp, endpointIp, _log, ct).ConfigureAwait(false);
+                _apps = await AppTunnel.TryStartAsync(_iface, routing, marked, [], past, allUdp, endpointIp, _log, ct).ConfigureAwait(false);
                 if (_apps is null && (routing.TunnelApps.Count > 0 || allUdp || marked is { Count: > 0 }))
                 {
                     throw new InvalidOperationException("The selected application or address routing rules could not be applied.");
@@ -429,7 +428,9 @@ internal sealed class TunnelController : IDisposable
                 // Hands the cache what the previous session used most; loading and writing back happen on its own loop.
                 // In a split the far end of a connection this machine took in earns no route: its answers go back the way
                 // the connection came.
-                var cache = new RoutingCache(applier, new ProcNet(split), split, Proxied(routing), routing.DirectRoutes, routing.BlockRoutes, options.RouteTtlSeconds, new AgentLogger<RoutingCache>(_log, "route"), pinned, directStanding: !split)
+                var cache = new RoutingCache(applier, new ProcNet(split), split, Proxied(routing), routing.DirectRoutes,
+                    routing.BlockRoutes, options.RouteTtlSeconds, new AgentLogger<RoutingCache>(_log, "route"), pinned,
+                    directStanding: !split, priorityCidrs: routing.PriorityCidrs)
                 {
                     DomainRulesFirst = routing.List is not null,
                 };
@@ -660,7 +661,8 @@ internal sealed class TunnelController : IDisposable
 
         // Names take the edit first: the rebuild decides each held address by the name it came with.
         _dns?.ApplyRules(routing, DomainOverrideTable());
-        cache.Rebuild(Proxied(routing), routing.DirectRoutes, routing.BlockRoutes, address => _dns?.VerdictOf(address) ?? RouteVerdict.None);
+        cache.Rebuild(Proxied(routing), routing.DirectRoutes, routing.BlockRoutes,
+            address => _dns?.VerdictOf(address) ?? RouteVerdict.None, routing.PriorityCidrs);
         PassAsync(cache, routing, CancellationToken.None).GetAwaiter().GetResult();
         cache.Reinstall();
         if (!cache.AppliedEntriesReady)
@@ -719,7 +721,11 @@ internal sealed class TunnelController : IDisposable
         var past = Past(cache, routing);
         if (!_split)
         {
-            _apps?.Reload([], [], past);
+            if (_bypass is not null && !_bypass.ReloadAsync(routing.PriorityCidrs, CancellationToken.None).GetAwaiter().GetResult())
+            {
+                throw new InvalidOperationException("Could not update the application bypass rules.");
+            }
+
             return;
         }
 
@@ -731,7 +737,7 @@ internal sealed class TunnelController : IDisposable
         if (_apps is { } apps)
         {
             basis.Applier.Shore(ranges);
-            if (!apps.Reload(ranges, held, past))
+            if (!apps.Reload(ranges, held, past, routing.PriorityCidrs))
             {
                 throw new InvalidOperationException("Could not update the VPN address rules.");
             }
@@ -743,8 +749,8 @@ internal sealed class TunnelController : IDisposable
                 return;
             }
 
-            _apps = AppTunnel.TryStartAsync(_iface, routing.TunnelApps, [.. routing.DirectRoutes, .. routing.BlockRoutes],
-                ranges, held, past, false, _peerAddress, _log, CancellationToken.None).GetAwaiter().GetResult();
+            _apps = AppTunnel.TryStartAsync(_iface, routing, ranges, held, past, false, _peerAddress, _log,
+                CancellationToken.None).GetAwaiter().GetResult();
             basis.Applier.Attach(_apps);
             if (_apps is null)
             {
@@ -782,7 +788,7 @@ internal sealed class TunnelController : IDisposable
             return null;
         }
 
-        return await AppBypass.TryStartAsync(_iface, routing.DirectApps, via, device, _log, ct).ConfigureAwait(false);
+        return await AppBypass.TryStartAsync(_iface, routing, via, device, _log, ct).ConfigureAwait(false);
     }
 
     // Refuses the ranges the list blocks, apart from what the connection itself stands on.

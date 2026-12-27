@@ -50,9 +50,9 @@ internal sealed class AppBypass : IDisposable
     /// Raises the path past the tunnel for the applications the rules name; null when they name none, the kernel
     /// offers no unified cgroups, or the system refuses the mark or its routes.
     /// </summary>
-    public static async Task<AppBypass?> TryStartAsync(string interfaceName, IReadOnlyList<string> apps, string gateway, string device, AgentLog log, CancellationToken ct)
+    public static async Task<AppBypass?> TryStartAsync(string interfaceName, TunnelRouting routing, string gateway, string device, AgentLog log, CancellationToken ct)
     {
-        var images = AppImages.Parse(apps);
+        var images = AppImages.Parse(routing.DirectApps);
         if (images.Empty)
         {
             return null;
@@ -65,15 +65,20 @@ internal sealed class AppBypass : IDisposable
         }
 
         var bypass = new AppBypass(interfaceName, images, gateway, device, log);
-        if (!await bypass.RaiseAsync(ct).ConfigureAwait(false))
+        if (!await bypass.RaiseAsync(routing.PriorityCidrs, ct).ConfigureAwait(false))
         {
             await bypass.StopAsync().ConfigureAwait(false);
             return null;
         }
 
         bypass._group.Watch();
-        log.Info("apps", $"{images.Count} application(s) leave past {interfaceName} by cgroup, through {gateway} on {device}, and the rest of the machine rides the tunnel");
+        log.Info("apps", $"{images.Count} application(s) leave through {gateway} on {device} unless a domain or CIDR rule overrides the application");
         return bypass;
+    }
+
+    public Task<bool> ReloadAsync(IReadOnlyList<string> priorityCidrs, CancellationToken ct)
+    {
+        return LoadAsync(SteeringRules.ReloadCidrs(SteeringRules.DirectTable, priorityCidrs), ct);
     }
 
     /// <summary>
@@ -111,7 +116,7 @@ internal sealed class AppBypass : IDisposable
     }
 
     // Builds the cgroup, the mark and the routes the mark selects.
-    private async Task<bool> RaiseAsync(CancellationToken ct)
+    private async Task<bool> RaiseAsync(IReadOnlyList<string> priorityCidrs, CancellationToken ct)
     {
         if (!_group.Make())
         {
@@ -121,7 +126,8 @@ internal sealed class AppBypass : IDisposable
         await ClearAsync(ct).ConfigureAwait(false);
         var six = await SixAsync(ct).ConfigureAwait(false);
         IReadOnlyList<string> devices = six.Device is { } other && other != _device ? [_device, other] : [_device];
-        if (!await MarkAsync(devices, six.Tunnelled && six.Device is null, ct).ConfigureAwait(false))
+        var rules = SteeringRules.Passes(SteeringRules.DirectGroup, devices, six.Tunnelled && six.Device is null ? _iface : null, priorityCidrs);
+        if (!await LoadAsync(rules, ct).ConfigureAwait(false))
         {
             return false;
         }
@@ -147,13 +153,11 @@ internal sealed class AppBypass : IDisposable
         return await LaySixAsync(six, ct).ConfigureAwait(false);
     }
 
-    // Marks what the sockets of the cgroup send and rewrites its source on the way out.
-    private async Task<bool> MarkAsync(IReadOnlyList<string> devices, bool refuseSix, CancellationToken ct)
+    private async Task<bool> LoadAsync(string text, CancellationToken ct)
     {
         var path = Path.Combine(AgentPaths.Root, "direct-apps.nft");
         try
         {
-            var text = SteeringRules.Passes(SteeringRules.DirectGroup, devices, refuseSix ? _iface : null);
             await File.WriteAllTextAsync(path, text, ct).ConfigureAwait(false);
             var (exitCode, output) = await Shell.RunAsync("nft", ct, "-f", path).ConfigureAwait(false);
             if (exitCode != 0)

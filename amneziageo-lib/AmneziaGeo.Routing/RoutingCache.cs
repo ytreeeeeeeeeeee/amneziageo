@@ -92,7 +92,7 @@ public sealed class RoutingCache
 
     // Swapped as one immutable set, so a live rule edit never leaves a half-applied mix. The generation tells an
     // entry decided under an older set from one already decided under this one.
-    private sealed record RuleSet(GeoIpRanges Proxy, GeoIpRanges Direct, GeoIpRanges Block, int Generation);
+    private sealed record RuleSet(GeoIpRanges Proxy, GeoIpRanges Direct, GeoIpRanges Block, GeoIpRanges PriorityCidrs, int Generation);
 
     // A dropped destination, the image it belonged to and whether the packet was a datagram, as reported by the
     // firewall.
@@ -144,7 +144,10 @@ public sealed class RoutingCache
     /// <summary>
     /// ctor
     /// </summary>
-    public RoutingCache(IRouteApplier applier, ILiveDestinations live, bool split, IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block, int ttlSeconds, ILogger<RoutingCache> logger, IReadOnlyCollection<string>? pinned = null, bool carriesDefault = true, int hot = HotEntries, bool directStanding = false)
+    public RoutingCache(IRouteApplier applier, ILiveDestinations live, bool split, IReadOnlyList<string> proxy,
+        IReadOnlyList<string> direct, IReadOnlyList<string> block, int ttlSeconds, ILogger<RoutingCache> logger,
+        IReadOnlyCollection<string>? pinned = null, bool carriesDefault = true, int hot = HotEntries,
+        bool directStanding = false, IReadOnlyList<string>? priorityCidrs = null)
     {
         _hot = Math.Clamp(hot, 0, MaxEntries);
         _applier = applier;
@@ -154,7 +157,7 @@ public sealed class RoutingCache
         _directStanding = directStanding;
         SetTtl(ttlSeconds);
         _logger = logger;
-        _rules = Build(proxy, direct, block, 0);
+        _rules = Build(proxy, direct, block, priorityCidrs, 0);
         _pinnedRoutes = pinned is null ? [] : [.. pinned];
         _pinned = pinned is null ? GeoIpRanges.Empty : GeoIpRanges.Build([.. pinned]);
         if (_pinned.Count > 0)
@@ -309,6 +312,14 @@ public sealed class RoutingCache
         return GeoIpRanges.TryToNumeric(address, out var value) ? Classify(value) : RouteVerdict.None;
     }
 
+    /// <summary>Returns the current range decision and whether an explicit CIDR takes priority over an application.</summary>
+    public RouteVerdict ClassifyRanges(uint address, out bool priority)
+    {
+        var rules = Volatile.Read(ref _rules);
+        priority = rules.PriorityCidrs.Contains(address);
+        return Evaluate(rules, address);
+    }
+
     /// <summary>
     /// Names the networks this machine stands in that a range of the list covers: an application rule leaves their
     /// addresses on the path of the machine.
@@ -353,9 +364,7 @@ public sealed class RoutingCache
     }
 
     /// <summary>
-    /// Records contact with a destination, saying whether a process the app rules cover owns it. In split such a
-    /// destination rides the tunnel whatever the ranges say, and one already pinned to the physical path is moved
-    /// onto it - which is what makes a wrong first guess recoverable instead of permanent.
+    /// Records contact with a destination, saying whether a process the app rules cover owns it.
     /// </summary>
     public void Note(uint address, bool app)
     {
@@ -381,13 +390,20 @@ public sealed class RoutingCache
         if (_entries.TryGetValue(address, out var existing))
         {
             Volatile.Write(ref existing.LastTouch, now);
+            var rules = Volatile.Read(ref _rules);
+            if (existing.Rules != rules.Generation)
+            {
+                // An entry admitted during a rebuild may have missed its pass.
+                Redecide(existing, rules, existing.ByName ? existing.Verdict : RouteVerdict.None, now);
+            }
+
             if (app)
             {
                 Promote(existing, now, direct);
                 return;
             }
 
-            if (Redecided(existing, now) || Installed(existing))
+            if (Installed(existing))
             {
                 return;
             }
@@ -427,7 +443,9 @@ public sealed class RoutingCache
         if (replacesApp)
         {
             existing.ByApp = false;
+            existing.DirectApplication = false;
         }
+
         if (existing.Plan == RoutePlan.External || (!replacesApp && existing.Verdict == verdict && !Replanned(rules, existing)))
         {
             if (!Installed(existing))
@@ -733,9 +751,10 @@ public sealed class RoutingCache
     /// once its traffic stopped for the whole idle window - which under load never happens. A held address a name
     /// settles is decided by <paramref name="byName"/>, the rest by the ranges.
     /// </summary>
-    public void Rebuild(IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block, Func<IPAddress, RouteVerdict>? byName = null)
+    public void Rebuild(IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block,
+        Func<IPAddress, RouteVerdict>? byName = null, IReadOnlyList<string>? priorityCidrs = null)
     {
-        var rules = Build(proxy, direct, block, Volatile.Read(ref _rules).Generation + 1);
+        var rules = Build(proxy, direct, block, priorityCidrs, Volatile.Read(ref _rules).Generation + 1);
         Volatile.Write(ref _rules, rules);
         var moved = Redecide(rules, byName);
         _logger.LogInformation("routing rules reloaded: {Proxy} tunnel, {Direct} direct, {Block} blocked range(s); {Moved} destination(s) in use changed side at once, the rest keep the path they had",
@@ -817,13 +836,14 @@ public sealed class RoutingCache
 
             var carried = Carried(route);
             var verdict = carried ?? Evaluate(rules, value);
+            var byApp = route.ByApp && !DestinationFirst(rules, value, carried is not null);
             var entry = new Entry
             {
                 Address = address,
                 Numeric = value,
                 Verdict = verdict,
-                Plan = Decide(rules, verdict, value, route.ByApp && !(DomainRulesFirst && carried is not null)),
-                ByApp = route.ByApp && !(DomainRulesFirst && carried is not null),
+                Plan = Decide(rules, verdict, value, byApp),
+                ByApp = byApp,
                 ByName = carried is not null,
                 Rules = rules.Generation,
                 LastTouch = now - (long)Math.Max((stamp - route.SeenAt).TotalMilliseconds, 0),
@@ -1109,23 +1129,25 @@ public sealed class RoutingCache
         }
     }
 
-    // Moves an already-decided destination onto the side an app rule claims it for, the tunnel in a split and the
-    // physical path under a tunnel that carries everything, whatever a range or a name decided before; a block
-    // stays. What the old plan installed is released first, so a permit out the physical path never outlives the
-    // decision that replaced it.
+    private bool DestinationFirst(RuleSet rules, uint address, bool byName)
+    {
+        return (DomainRulesFirst && byName) || rules.PriorityCidrs.Contains(address);
+    }
+
+    // Release the previous plan before moving a destination claimed by an application.
     private void Promote(Entry entry, long now, bool direct = false)
     {
         direct |= entry.DirectApplication;
         var wanted = direct || CarriesEverything ? RoutePlan.Bypass : RoutePlan.Tunnel;
-        if ((!DomainRulesFirst || !entry.ByName) && direct && !Volatile.Read(ref _local).Contains(entry.Numeric))
+        var protectedDestination = DestinationFirst(Volatile.Read(ref _rules), entry.Numeric, entry.ByName)
+            || Volatile.Read(ref _local).Contains(entry.Numeric);
+        if (!protectedDestination && direct)
         {
             entry.DirectApplication = true;
             entry.ByApp = true;
         }
 
-        if ((DomainRulesFirst && entry.ByName) || entry.Plan == wanted || entry.Plan == RoutePlan.Drop || (!direct && entry.Plan == RoutePlan.External)
-            || (!direct && !CarriesEverything && entry.Plan is RoutePlan.Tunnel)
-            || Volatile.Read(ref _local).Contains(entry.Numeric))
+        if (protectedDestination || entry.Plan == wanted || entry.Plan == RoutePlan.Drop || (!direct && entry.Plan == RoutePlan.External))
         {
             if (!Installed(entry))
             {
@@ -1178,27 +1200,11 @@ public sealed class RoutingCache
         foreach (var pair in _entries)
         {
             var entry = pair.Value;
-            entry.Rules = rules.Generation;
-            if (entry.Plan == RoutePlan.External || (!DomainRulesFirst && entry.ByApp && !entry.DirectApplication))
-            {
-                continue;
-            }
-
             var named = byName?.Invoke(entry.Address) ?? RouteVerdict.None;
-            if (entry.ByApp && DomainRulesFirst && named == RouteVerdict.None)
+            if (Redecide(entry, rules, named, now))
             {
-                continue;
+                moved++;
             }
-            entry.ByApp = false;
-            entry.ByName = named != RouteVerdict.None;
-            var verdict = entry.ByName ? named : Evaluate(rules, entry.Numeric);
-            if (verdict == entry.Verdict && !Replanned(rules, entry))
-            {
-                continue;
-            }
-
-            Reclassify(entry, verdict, now);
-            moved++;
         }
 
         return moved;
@@ -1213,35 +1219,29 @@ public sealed class RoutingCache
             && Decide(rules, entry.Verdict, entry.Numeric) != entry.Plan;
     }
 
-    // Decides a destination admitted under an older rule set again on its next contact; true when it changed side.
-    // Covers what the rebuild's own pass could not see: an address admitted while it was running.
-    private bool Redecided(Entry entry, long now)
+    private bool Redecide(Entry entry, RuleSet rules, RouteVerdict named, long now)
     {
-        var rules = Volatile.Read(ref _rules);
-        if (entry.Rules == rules.Generation)
-        {
-            return false;
-        }
-
         entry.Rules = rules.Generation;
-        if ((entry.ByApp && !entry.DirectApplication) || entry.Plan == RoutePlan.External)
+        if (entry.Plan == RoutePlan.External)
         {
             return false;
         }
 
-        if (entry.ByName)
+        var replacesApp = (entry.ByApp || entry.DirectApplication) && DestinationFirst(rules, entry.Numeric, named != RouteVerdict.None);
+        if (entry.ByApp && !replacesApp && (DomainRulesFirst || !entry.DirectApplication))
         {
-            if (!Replanned(rules, entry))
-            {
-                return false;
-            }
-
-            Reclassify(entry, entry.Verdict, now);
-            return true;
+            return false;
         }
 
-        var verdict = Evaluate(rules, entry.Numeric);
-        if (verdict == entry.Verdict)
+        if (replacesApp)
+        {
+            entry.DirectApplication = false;
+        }
+
+        entry.ByApp = false;
+        entry.ByName = named != RouteVerdict.None;
+        var verdict = entry.ByName ? named : Evaluate(rules, entry.Numeric);
+        if (!replacesApp && verdict == entry.Verdict && !Replanned(rules, entry))
         {
             return false;
         }
@@ -1255,6 +1255,12 @@ public sealed class RoutingCache
     {
         var rules = Volatile.Read(ref _rules);
         var verdict = forced ?? Evaluate(rules, address);
+        if (app && rules.PriorityCidrs.Contains(address))
+        {
+            app = false;
+            directApplication = false;
+        }
+
         var entry = new Entry
         {
             Address = ToAddress(address),
@@ -1803,11 +1809,7 @@ public sealed class RoutingCache
     // that does not carry the default takes a route of its own for what its rules name.
     // Split: nothing rides the tunnel until a destination earns it, and the physical path is blocked until a
     // verdict exists - so Proxy earns the tunnel, Block stays dropped, and everything else earns a permit.
-    // app: claimed by an app rule, which outranks a range and a name: in a split its destination rides the tunnel
-    // where a direct rule names it too, and under a tunnel that carries everything the claim is of an application
-    // the list keeps direct, whose destination leaves past the tunnel where a rule sends it through. A block still
-    // wins: the route of the address stands for every program of the machine, and so would a lifted block. A network
-    // this machine stands in keeps the path of the machine for an application too.
+    // Only application claims that survived the destination rules reach this point.
     private RoutePlan Decide(RuleSet rules, RouteVerdict verdict, uint address, bool app = false, bool directApplication = false)
     {
         if (verdict == RouteVerdict.Block || (directApplication && rules.Block.Contains(address)))
@@ -1851,9 +1853,11 @@ public sealed class RoutingCache
         return verdict == RouteVerdict.Proxy || app ? RoutePlan.Tunnel : RoutePlan.Permit;
     }
 
-    private static RuleSet Build(IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block, int generation)
+    private static RuleSet Build(IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block,
+        IReadOnlyList<string>? priorityCidrs, int generation)
     {
-        return new RuleSet(GeoIpRanges.Build(proxy), GeoIpRanges.Build(direct), GeoIpRanges.Build(block), generation);
+        return new RuleSet(GeoIpRanges.Build(proxy), GeoIpRanges.Build(direct), GeoIpRanges.Build(block),
+            priorityCidrs is null ? GeoIpRanges.Empty : GeoIpRanges.Build(priorityCidrs), generation);
     }
 
     private static IPAddress ToAddress(uint address)

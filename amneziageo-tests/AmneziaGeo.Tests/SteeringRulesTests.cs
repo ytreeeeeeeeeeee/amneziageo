@@ -13,7 +13,7 @@ public sealed class SteeringRulesTests
     private const string Rule = "    ct direction original ip daddr @proxied ip daddr != @spared meta mark set 0x51820\n";
 
     // The mark of the applications a list names: one of their own, and the chain leaves them alone after it.
-    private const string Apps = "    socket cgroupv2 level 1 \"amneziageo\" meta mark set 0x51823 return\n";
+    private const string Apps = "    ip daddr != @cidr_override socket cgroupv2 level 1 \"amneziageo\" meta mark set 0x51823 return\n";
 
     [Fact]
     public void Carried_LeavesOutTheDirectAndTheBlockedRanges()
@@ -113,6 +113,29 @@ public sealed class SteeringRulesTests
     }
 
     [Fact]
+    public void Marks_ExplicitCidrsSkipOnlyTheApplicationMark()
+    {
+        var text = SteeringRules.Marks("awg0", "amneziageo", ["198.18.10.0/25"], true, null,
+            direct: ["198.18.10.128/25"], priorityCidrs: ["198.18.10.0/24"]);
+
+        Assert.Contains("  set cidr_override {\n    type ipv4_addr\n    flags interval\n    elements = { 198.18.10.0/24 }\n  }", text, StringComparison.Ordinal);
+        Assert.Contains("    ip daddr @domain_override return\n" + Apps
+            + "    meta nfproto ipv6 socket cgroupv2 level 1 \"amneziageo\" meta mark set 0x51823 return\n"
+            + "    ip daddr @direct return\n", text, StringComparison.Ordinal);
+        Assert.Contains(Rule, text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Reload_ReplacesCidrsWithRangesAndClearsThemWithoutTouchingDns()
+    {
+        Assert.Equal("flush set inet amneziageo proxied\n"
+            + "flush set inet amneziageo cidr_override\nadd element inet amneziageo cidr_override { 198.18.10.8/32 }\n",
+            SteeringRules.Reload([], [], priorityCidrs: ["198.18.10.8/32"]));
+        Assert.Equal("flush set inet amneziageo-direct cidr_override\n",
+            SteeringRules.ReloadCidrs(SteeringRules.DirectTable, []));
+    }
+
+    [Fact]
     public void Marks_TheApplicationsTakeAMarkOfTheirOwnBeforeTheDirectRangesAreLetBy()
     {
         var text = SteeringRules.Marks("awg0", "amneziageo", ["198.18.10.0/25"], true, "192.0.2.1", [], ["10.0.0.0/8"]);
@@ -129,6 +152,7 @@ public sealed class SteeringRulesTests
         var text = SteeringRules.Marks("awg0", null, ["198.18.10.0/25"], true, "192.0.2.1");
 
         Assert.DoesNotContain("0x51823", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("cidr_override", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -318,12 +342,14 @@ public sealed class SteeringRulesTests
     }
 
     [Fact]
-    public void Passes_WhatTheApplicationsOfTheCgroupSendTakesAMarkOfItsOwn()
+    public void Passes_ExplicitCidrsAndDomainsPrecedeTheDirectApplicationMark()
     {
-        var text = SteeringRules.Passes("amneziageo-direct", ["eth0"]);
+        var text = SteeringRules.Passes("amneziageo-direct", ["eth0"], priorityCidrs: ["203.0.113.0/24"]);
 
         Assert.StartsWith("table inet amneziageo-direct {\n", text, StringComparison.Ordinal);
-        Assert.Contains("    ip daddr @domain_override return\n    socket cgroupv2 level 1 \"amneziageo-direct\" meta mark set 0x51822\n", text, StringComparison.Ordinal);
+        Assert.Contains("  set cidr_override {\n    type ipv4_addr\n    flags interval\n    elements = { 203.0.113.0/24 }\n  }", text, StringComparison.Ordinal);
+        Assert.Contains("    ip daddr @domain_override return\n    ip daddr @cidr_override return\n"
+            + "    socket cgroupv2 level 1 \"amneziageo-direct\" meta mark set 0x51822\n", text, StringComparison.Ordinal);
         Assert.DoesNotContain(SteeringRules.Mark, text, StringComparison.Ordinal);
     }
 

@@ -11,7 +11,7 @@ namespace AmneziaGeo.Linux.App;
 /// of the machine where all UDP is asked for, and whatever the machine opens toward the ranges a list sends
 /// through the tunnel. The kernel does the steering: the processes live in a cgroup, a netfilter rule marks what
 /// leaves it, and the mark selects a routing table of their own that holds the tunnel and the local networks alone,
-/// so an application rule outranks every rule of an address, a block too. The marks of the ranges and of the
+/// except where a domain or explicit CIDR decides the path. The marks of the ranges and of the
 /// datagrams select another table, where a destination the rules decided keeps its own route and the ranges a list
 /// keeps direct take no mark at all. What stays outside the cgroup is untouched, which is what tells this apart
 /// from routing an application's addresses for the whole machine.
@@ -52,8 +52,7 @@ internal sealed class AppTunnel : IDisposable
         _ranges = ranges;
         _carried = GeoIpRanges.Build(ranges ?? []);
         _spared.UnionWith(spared.Where(_carried.Contains));
-        // The mark of the ranges leaves the direct ones out by itself and the applications go to every address; the
-        // datagrams take them unless told.
+        // The all-UDP mark needs a separate exclusion for direct ranges.
         _past = allUdp ? past : null;
         _passed = GeoIpRanges.Build(_past ?? []);
         _allUdp = allUdp;
@@ -69,9 +68,10 @@ internal sealed class AppTunnel : IDisposable
     /// addresses are the ones a name already holds off the tunnel; the ranges past it are the ones the list keeps
     /// direct, which no datagram is carried to.
     /// </summary>
-    public static async Task<AppTunnel?> TryStartAsync(string interfaceName, IReadOnlyList<string> apps, IReadOnlyList<string> named, IReadOnlyList<string>? ranges, IEnumerable<uint> spared, IReadOnlyList<string> past, bool allUdp, string? endpoint, AgentLog log, CancellationToken ct)
+    public static async Task<AppTunnel?> TryStartAsync(string interfaceName, TunnelRouting routing, IReadOnlyList<string>? ranges,
+        IEnumerable<uint> spared, IReadOnlyList<string> past, bool allUdp, string? endpoint, AgentLog log, CancellationToken ct)
     {
-        var images = AppImages.Parse(apps);
+        var images = AppImages.Parse(routing.TunnelApps);
         if (images.Empty && !allUdp && ranges is not { Count: > 0 })
         {
             return null;
@@ -83,8 +83,9 @@ internal sealed class AppTunnel : IDisposable
             return null;
         }
 
-        var tunnel = new AppTunnel(interfaceName, images, GeoIpRanges.Build(named), ranges, spared, past, allUdp, endpoint, log);
-        if (!await tunnel.RaiseAsync(ct).ConfigureAwait(false))
+        var named = GeoIpRanges.Build([.. routing.DirectRoutes, .. routing.BlockRoutes]);
+        var tunnel = new AppTunnel(interfaceName, images, named, ranges, spared, past, allUdp, endpoint, log);
+        if (!await tunnel.RaiseAsync(routing.PriorityCidrs, ct).ConfigureAwait(false))
         {
             await tunnel.StopAsync().ConfigureAwait(false);
             return null;
@@ -94,7 +95,7 @@ internal sealed class AppTunnel : IDisposable
         if (!images.Empty)
         {
             tunnel._group.Watch();
-            log.Info("apps", $"{images.Count} application(s) ride {interfaceName} by cgroup with all of their traffic, whatever the list says of the addresses, and theirs alone");
+            log.Info("apps", $"{images.Count} application(s) ride {interfaceName} by cgroup unless a domain or CIDR rule overrides the application");
         }
 
         if (allUdp)
@@ -155,7 +156,7 @@ internal sealed class AppTunnel : IDisposable
     /// they now cover, and the ones past the tunnel. True when the tunnel ones were laid anew; false when this
     /// path stands no set of them or netfilter refuses.
     /// </summary>
-    public bool Reload(IReadOnlyList<string> ranges, IEnumerable<uint> held, IReadOnlyList<string> past)
+    public bool Reload(IReadOnlyList<string> ranges, IEnumerable<uint> held, IReadOnlyList<string> past, IReadOnlyList<string> priorityCidrs)
     {
         if (!_up || (_ranges is null && _past is null))
         {
@@ -163,12 +164,13 @@ internal sealed class AppTunnel : IDisposable
         }
 
         var direct = _past is null ? null : past;
+        var overrides = _images.Empty ? null : priorityCidrs;
         var passed = GeoIpRanges.Build(direct ?? []);
         if (_ranges is null)
         {
             lock (_spared)
             {
-                if (Load(SteeringRules.Reload(null, [], direct)))
+                if (Load(SteeringRules.Reload(null, [], direct, overrides)))
                 {
                     _passed = passed;
                 }
@@ -181,7 +183,7 @@ internal sealed class AppTunnel : IDisposable
         lock (_spared)
         {
             var fresh = held.Where(address => carried.Contains(address) && !_spared.Contains(address)).Distinct().ToList();
-            if (!Load(SteeringRules.Reload(ranges, [.. fresh.Select(GeoIpRanges.Format)], direct)))
+            if (!Load(SteeringRules.Reload(ranges, [.. fresh.Select(GeoIpRanges.Format)], direct, overrides)))
             {
                 return false;
             }
@@ -322,7 +324,7 @@ internal sealed class AppTunnel : IDisposable
     }
 
     // Builds the cgroup, the mark and the table the mark selects.
-    private async Task<bool> RaiseAsync(CancellationToken ct)
+    private async Task<bool> RaiseAsync(IReadOnlyList<string> priorityCidrs, CancellationToken ct)
     {
         if (!_images.Empty && !_group.Make())
         {
@@ -340,7 +342,7 @@ internal sealed class AppTunnel : IDisposable
         await Shell.RunAsync("ip", ct, "-6", "route", "flush", "table", AppTable).ConfigureAwait(false);
         await Shell.RunAsync("nft", ct, "delete", "table", "inet", NftTable).ConfigureAwait(false);
 
-        if (!await MarkAsync(ct).ConfigureAwait(false))
+        if (!await MarkAsync(priorityCidrs, ct).ConfigureAwait(false))
         {
             return false;
         }
@@ -458,11 +460,11 @@ internal sealed class AppTunnel : IDisposable
 
     // Marks what the path carries and rewrites its source on the way out: the address the socket took belongs to
     // the physical link, and the peer answers only the address the tunnel carries.
-    private async Task<bool> MarkAsync(CancellationToken ct)
+    private async Task<bool> MarkAsync(IReadOnlyList<string> priorityCidrs, CancellationToken ct)
     {
         var path = Path.Combine(Path.GetTempPath(), BuildIdentity.LinuxPackage + "-apps.nft");
         var text = SteeringRules.Marks(_iface, _images.Empty ? null : CgroupName, _ranges, _allUdp, _endpoint,
-            [.. _spared.Select(GeoIpRanges.Format)], _past);
+            [.. _spared.Select(GeoIpRanges.Format)], _past, priorityCidrs);
         try
         {
             await File.WriteAllTextAsync(path, text, ct).ConfigureAwait(false);

@@ -6,19 +6,13 @@ using Microsoft.Extensions.Logging;
 namespace AmneziaGeo.Windows.App;
 
 /// <summary>
-/// Where a session handed over by the gateway goes. The pair it was opened for names the program behind it, so a
-/// rule on that program decides the whole session, and nothing of another program goes with it. The program
-/// outranks an address rule, a block too: only a session of a program no rule names is decided by the ranges. The
-/// way out is
-/// pinned to an interface rather than left to the routing table, or a session meant to leave the tunnel would come
-/// back into the adapter it was terminated on.
+/// The gateway decides each session by explicit CIDR, then application, then the remaining ranges.
+/// Pinning the outgoing socket prevents a session from returning to the gateway adapter.
 /// </summary>
 internal sealed class GatewayProxyOutbound(
     Func<uint, bool?>? owner,
     bool unknownRidesTunnel,
-    GeoIpRanges proxy,
-    GeoIpRanges direct,
-    GeoIpRanges block,
+    RoutingCache routing,
     Func<uint> tunnelInterface,
     Func<uint> physicalInterface,
     ILogger logger) : IProxyOutbound, IDatagramOutbound
@@ -42,14 +36,13 @@ internal sealed class GatewayProxyOutbound(
 
             var numeric = Numeric(address);
             var pid = source is null || owner is null ? (uint?)null : TcpTableProbe.OwnerOf(source, new IPEndPoint(address, port));
-            var named = pid is { } id ? Named(id) : null;
-            if (named is null && block.Contains(numeric))
+            var verdict = Decide(numeric, pid);
+            if (verdict == RouteVerdict.Block)
             {
                 return (null, ProxyOutcome.Blocked);
             }
 
-            var tunnelled = named ?? Tunnelled(numeric, pid);
-            var link = await OpenAsync(address, port, tunnelled, ct).ConfigureAwait(false);
+            var link = await OpenAsync(address, port, verdict == RouteVerdict.Proxy, ct).ConfigureAwait(false);
             if (link is not null)
             {
                 return (link, ProxyOutcome.Ok);
@@ -59,23 +52,29 @@ internal sealed class GatewayProxyOutbound(
         return (null, ProxyOutcome.Failed);
     }
 
-    // Whether a session of a program no rule names rides the tunnel: a range of the rules answers, then the policy
-    // for such a program.
-    private bool Tunnelled(uint address, uint? pid)
+    internal RouteVerdict Decide(uint address, uint? pid)
     {
-        if (proxy.Contains(address))
+        var range = routing.ClassifyRanges(address, out var priority);
+        if (!priority && pid is { } process && owner?.Invoke(process) is { } tunnelled)
         {
-            return true;
+            logger.LogDebug("pid {Pid} is of a program the rules name, so its session {Verdict}", process,
+                tunnelled ? "rides the tunnel" : "leaves past it");
+            return tunnelled ? RouteVerdict.Proxy : RouteVerdict.Direct;
         }
 
-        if (direct.Contains(address) || pid is not { } id)
+        if (range != RouteVerdict.None)
         {
-            return false;
+            return range;
+        }
+
+        if (pid is not { } id)
+        {
+            return RouteVerdict.Direct;
         }
 
         logger.LogDebug("nothing names the program behind pid {Pid}, so its traffic {Verdict}", id,
             unknownRidesTunnel ? "rides the tunnel" : "leaves past it");
-        return unknownRidesTunnel;
+        return unknownRidesTunnel ? RouteVerdict.Proxy : RouteVerdict.Direct;
     }
 
     // Opens the destination on the interface the verdict names.
@@ -113,8 +112,8 @@ internal sealed class GatewayProxyOutbound(
 
         var numeric = Numeric(destination.Address);
         var pid = source is null || owner is null ? (uint?)null : TcpTableProbe.OwnerOfDatagram(source);
-        var named = pid is { } id ? Named(id) : null;
-        if (named is null && block.Contains(numeric))
+        var verdict = Decide(numeric, pid);
+        if (verdict == RouteVerdict.Block)
         {
             return null;
         }
@@ -122,7 +121,7 @@ internal sealed class GatewayProxyOutbound(
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         try
         {
-            var index = (named ?? Tunnelled(numeric, pid)) ? tunnelInterface() : physicalInterface();
+            var index = verdict == RouteVerdict.Proxy ? tunnelInterface() : physicalInterface();
             if (index > 0)
             {
                 UnicastInterface.Pin(socket, index);
@@ -136,19 +135,6 @@ internal sealed class GatewayProxyOutbound(
             socket.Dispose();
             return null;
         }
-    }
-
-    // The side a rule on the program behind a pid sends it; null where no rule names the program.
-    private bool? Named(uint pid)
-    {
-        var side = owner!(pid);
-        if (side is { } known)
-        {
-            logger.LogDebug("pid {Pid} is of a program the rules name, so its session {Verdict} whatever its address", pid,
-                known ? "rides the tunnel" : "leaves past it");
-        }
-
-        return side;
     }
 
     private static async Task<IReadOnlyList<IPAddress>> ResolveAsync(string host, CancellationToken ct)

@@ -12,6 +12,7 @@ public static class SteeringRules
 {
     /// <summary>Resolved destinations whose domain rules take precedence over a packet mark.</summary>
     public const string DomainOverride = "domain_override";
+    private const string CidrOverride = "cidr_override";
 
     /// <summary>
     /// The mark that selects the routing table of the tunnel.
@@ -92,15 +93,21 @@ public static class SteeringRules
 
     /// <summary>
     /// The table that marks what the tunnel carries past the routes of the machine and rewrites its source: the
-    /// processes of a cgroup with a mark of their own whatever they open, what the machine opens toward the ranges of
+    /// processes of a cgroup outside explicit destination rules, what the machine opens toward the ranges of
     /// a list, every datagram. Null ranges leave the set of them out; the spared addresses stay off the mark of the
     /// ranges; the direct ranges, where given, take no other mark at all, and neither do the spared addresses then.
     /// </summary>
-    public static string Marks(string iface, string? cgroup, IReadOnlyList<string>? ranges, bool allUdp, string? endpoint, IReadOnlyList<string>? spared = null, IReadOnlyList<string>? direct = null)
+    public static string Marks(string iface, string? cgroup, IReadOnlyList<string>? ranges, bool allUdp, string? endpoint,
+        IReadOnlyList<string>? spared = null, IReadOnlyList<string>? direct = null, IReadOnlyList<string>? priorityCidrs = null)
     {
         var text = new StringBuilder();
         text.Append("table inet ").Append(Table).Append(" {\n");
         Set(text, DomainOverride, false, []);
+        if (cgroup is { Length: > 0 })
+        {
+            Set(text, CidrOverride, true, priorityCidrs ?? []);
+        }
+
         if (ranges is not null)
         {
             Set(text, Proxied, true, ranges);
@@ -121,7 +128,10 @@ public static class SteeringRules
         text.Append("    ip daddr @").Append(DomainOverride).Append(" return\n");
         if (cgroup is { Length: > 0 })
         {
-            text.Append("    socket cgroupv2 level 1 \"").Append(cgroup).Append("\" meta mark set ").Append(AppMark).Append(" return\n");
+            // A matching CIDR still needs the ordinary range mark for a split tunnel.
+            var application = $"socket cgroupv2 level 1 \"{cgroup}\" meta mark set {AppMark} return\n";
+            text.Append("    ip daddr != @").Append(CidrOverride).Append(' ').Append(application);
+            text.Append("    meta nfproto ipv6 ").Append(application);
         }
 
         if (direct is not null)
@@ -175,14 +185,17 @@ public static class SteeringRules
     /// everything, and rewrites its source on the devices it leaves by. Where a tunnel is named, the sixth family
     /// that would leave by it is refused to them instead.
     /// </summary>
-    public static string Passes(string cgroup, IReadOnlyList<string> devices, string? tunnel = null)
+    public static string Passes(string cgroup, IReadOnlyList<string> devices, string? tunnel = null,
+        IReadOnlyList<string>? priorityCidrs = null)
     {
         var text = new StringBuilder();
         text.Append("table inet ").Append(DirectTable).Append(" {\n");
         Set(text, DomainOverride, false, []);
+        Set(text, CidrOverride, true, priorityCidrs ?? []);
         text.Append("  chain apps {\n");
         text.Append("    type route hook output priority mangle; policy accept;\n");
         text.Append("    ip daddr @").Append(DomainOverride).Append(" return\n");
+        text.Append("    ip daddr @").Append(CidrOverride).Append(" return\n");
         text.Append("    socket cgroupv2 level 1 \"").Append(cgroup).Append("\" meta mark set ").Append(DirectMark).Append('\n');
         text.Append("  }\n");
         text.Append("  chain source {\n");
@@ -208,7 +221,8 @@ public static class SteeringRules
     /// The lines that replace the ranges the marks go by and spare more addresses in the same go; a null set is
     /// one the table does not stand.
     /// </summary>
-    public static string Reload(IReadOnlyList<string>? ranges, IReadOnlyList<string> spared, IReadOnlyList<string>? direct = null)
+    public static string Reload(IReadOnlyList<string>? ranges, IReadOnlyList<string> spared, IReadOnlyList<string>? direct = null,
+        IReadOnlyList<string>? priorityCidrs = null)
     {
         var text = new StringBuilder();
         if (ranges is not null)
@@ -224,6 +238,20 @@ public static class SteeringRules
             Add(text, Direct, direct);
         }
 
+        if (priorityCidrs is not null)
+        {
+            text.Append(ReloadCidrs(Table, priorityCidrs));
+        }
+
+        return text.ToString();
+    }
+
+    /// <summary>Replaces explicit CIDRs without disturbing the live DNS overrides.</summary>
+    public static string ReloadCidrs(string table, IReadOnlyList<string> priorityCidrs)
+    {
+        var text = new StringBuilder();
+        text.Append("flush set inet ").Append(table).Append(' ').Append(CidrOverride).Append('\n');
+        Add(text, CidrOverride, priorityCidrs, table);
         return text.ToString();
     }
 
@@ -302,11 +330,11 @@ public static class SteeringRules
         return index >= 0 && index + 1 < words.Length ? words[index + 1] : null;
     }
 
-    private static void Add(StringBuilder text, string set, IReadOnlyList<string> elements)
+    private static void Add(StringBuilder text, string set, IReadOnlyList<string> elements, string table = Table)
     {
         if (elements.Count > 0)
         {
-            text.Append("add element inet ").Append(Table).Append(' ').Append(set);
+            text.Append("add element inet ").Append(table).Append(' ').Append(set);
             text.Append(" { ").Append(string.Join(", ", elements)).Append(" }\n");
         }
     }

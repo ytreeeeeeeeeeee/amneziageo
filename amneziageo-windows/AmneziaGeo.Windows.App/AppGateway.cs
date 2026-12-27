@@ -51,9 +51,7 @@ internal sealed class AppGateway : IDisposable
         string tunnelAdapter,
         IReadOnlyList<string> apps,
         Func<uint, bool?>? owner,
-        GeoIpRanges proxy,
-        GeoIpRanges direct,
-        GeoIpRanges block,
+        RoutingCache routing,
         IReadOnlyList<string> kept,
         int mtu,
         ILogger logger)
@@ -85,7 +83,7 @@ internal sealed class AppGateway : IDisposable
         }
 
         var unknownRidesTunnel = UnknownRidesTunnel(Environment.GetEnvironmentVariable("AMNEZIAGEO_APP_GATEWAY_UNKNOWN"));
-        var outbound = new GatewayProxyOutbound(owner, unknownRidesTunnel, proxy, direct, block,
+        var outbound = new GatewayProxyOutbound(owner, unknownRidesTunnel, routing,
             () => Index(tunnelAdapter), () => Physical(tunnelAdapter), logger);
         var server = new LocalProxyServer(outbound, line => logger.LogDebug("apps: {Line}", line), outbound);
         var options = new LocalProxyOptions { Enabled = true, SocksPort = port, HttpPort = port, AllowAnonymous = true };
