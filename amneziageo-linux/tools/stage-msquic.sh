@@ -24,6 +24,7 @@ trap 'rm -rf "$stage"' EXIT
 
 fetch() {
   local url="$1" file="$2" hash="$3"
+  printf 'Downloading %s\n' "$url"
   curl --fail --silent --show-error --location --retry 2 --max-time 120 --output "$file" "$url"
   if ! printf '%s  %s\n' "$hash" "$file" | sha256sum --check --status; then
     echo "MsQuic checksum mismatch: $url" >&2
@@ -33,7 +34,7 @@ fetch() {
 
 repo=https://packages.microsoft.com/ubuntu/22.04/prod/pool/main/libm/libmsquic
 source="https://raw.githubusercontent.com/microsoft/msquic/v$version"
-fetch "$repo/libmsquic_${version}_${arch}.deb" "$stage/msquic.deb" "$package_hash"
+fetch "$repo/libmsquic_${version}_${arch}.deb?download=1" "$stage/msquic.deb" "$package_hash"
 fetch "$source/LICENSE" "$stage/LICENSE" fd532481d828e13a0b13ccb598e02338a3617740675a862ee6bdc1541b68e93d
 fetch "$source/THIRD-PARTY-NOTICES" "$stage/THIRD-PARTY-NOTICES" fd4d104f2a12adf1b69b7f4dead5e27927fbb098d21731b5b0dc5ac40bd60af2
 
