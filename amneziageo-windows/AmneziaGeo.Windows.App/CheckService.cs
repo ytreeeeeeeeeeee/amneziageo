@@ -149,6 +149,18 @@ internal sealed class CheckService(AgentControl control, RuntimeInspector inspec
         return new IpcAck(true, string.Join('\n', rows));
     }
 
+    internal LinkLossProbe? LinkProbe(string name)
+    {
+        var member = live.Of(name);
+        if (member is not null)
+        {
+            return member.Probe;
+        }
+
+        var bound = control.RunningTarget ?? control.Target;
+        return control.Running && string.Equals(bound, name, StringComparison.Ordinal) ? control.Probe : null;
+    }
+
     /// <summary>
     /// Says why one address, name, application or category goes where it goes.
     /// </summary>
@@ -176,21 +188,28 @@ internal sealed class CheckService(AgentControl control, RuntimeInspector inspec
             (list, split) = await ActiveListAsync(store, config, ct).ConfigureAwait(false);
         }
         var held = Held(config);
-        // An app rule here adds the addresses its application reaches; the rest of the list keeps deciding.
-        var apps = list is { Apps.Count: > 0 } ? AppScope.Additive : AppScope.None;
         // A probe nothing answers is counted on the tunnel that carries its address, as the ladder counts its peer.
         var probes = new TargetProbes(
             address => held.GetValueOrDefault(address.ToString()),
             Trace: Connected(config) ? (address, token) => TraceAsync(store, config, address, token) : null);
+        var apps = list is { Apps.Count: > 0 } ? AppScope.Additive : AppScope.None;
         var expanded = origins is not null && geoFiles is not null
             ? await new GeoConfigurator(store, geoFiles).UnfoldEachAsync(origins.Rules, ct)
             : [];
-        var report = await new TargetInspector(list, split, apps, directApps: !split, sources: origins?.Sources, expanded: expanded)
+        var report = await new TargetInspector(list, split, apps, directApps: true, sources: origins?.Sources, expanded: expanded)
             .InspectAsync(target, config, probes, ct)
             .ConfigureAwait(false);
+        var text = report.Render();
+        var blamed = report.VerdictKey != TargetVerdicts.Proxy;
+        await RecordAsync(text, blamed, null, ct).ConfigureAwait(false);
+        var payload = report.ToPayload();
+        return new IpcAck(true, payload);
+    }
 
-        await RecordAsync(report.Render(), report.VerdictKey != TargetVerdicts.Proxy, null, ct).ConfigureAwait(false);
-        return new IpcAck(true, report.ToPayload());
+    internal static TargetInspector CreateTargetInspector(RoutingList? list, bool split)
+    {
+        var apps = list is { Apps.Count: > 0 } ? AppScope.Additive : AppScope.None;
+        return new TargetInspector(list, split, apps, directApps: true);
     }
 
     /// <summary>

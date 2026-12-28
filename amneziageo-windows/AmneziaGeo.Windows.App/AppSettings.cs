@@ -64,6 +64,14 @@ internal sealed record AppSettings
     /// </summary>
     public string UpdateChannel { get; init; } = BakedChannel;
 
+    public bool TestUpdateAvailable { get; init; }
+
+    public string TestUpdateUrl { get; init; } = AmneziaGeo.Decl.TestUpdateFeed.DefaultBaseUrl;
+
+    public string EffectiveUpdateUrl => UpdateChannel == AmneziaGeo.Decl.UpdateChannels.Test
+        ? AmneziaGeo.Decl.TestUpdateFeed.Route(TestUpdateUrl).Url
+        : UpdateUrl;
+
     /// <summary>
     /// The source of the releases picked by hand: origin or the address of a server; empty while the servers decide.
     /// </summary>
@@ -248,6 +256,11 @@ internal sealed record AppSettings
     /// Band the access point asks for: auto, 2.4, or 5.
     /// </summary>
     public string HotspotBand { get; init; } = AmneziaGeo.Ipc.HotspotBands.Auto;
+
+    internal AmneziaGeo.Ipc.Fleet.BalancePolicy Balance()
+    {
+        return new AmneziaGeo.Ipc.Fleet.BalancePolicy(BalanceIntervalSeconds, BalanceStrikes, BalanceMarginPercent);
+    }
 
     /// <summary>
     /// The access point as the agent takes it; it stands on its own switch, apart from the proxy.

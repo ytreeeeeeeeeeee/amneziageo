@@ -37,7 +37,7 @@ internal sealed class WindowsCliHost : ICliHost
     /// <inheritdoc/>
     public async Task<IAgentLink?> ConnectAsync(TimeSpan commandTimeout, TimeSpan connectWait, CancellationToken ct)
     {
-        var link = new PipeAgentLink(commandTimeout, ct);
+        var link = new PipeAgentLink(commandTimeout, ct, preferLogEvents: true);
         if (await link.ConnectAsync(connectWait).ConfigureAwait(false))
         {
             return link;

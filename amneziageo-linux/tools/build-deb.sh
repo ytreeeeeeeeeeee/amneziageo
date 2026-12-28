@@ -90,7 +90,7 @@ if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
   exit 2
 fi
 
-for tool in dotnet dpkg-deb; do
+for tool in dotnet dpkg-deb curl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "$tool is not in PATH" >&2
     exit 1
@@ -153,8 +153,6 @@ stage_core() {
   local arch="$1" rid="$2" tree="$3"
   local libdir="$tree/usr/lib/$PRODUCT"
 
-  bash "$HERE/build-http-get.sh" "$arch"
-
   mkdir -p "$libdir" "$tree/usr/bin" "$tree/usr/lib/systemd/system" "$tree/etc/default" \
            "$tree/var/lib/$PRODUCT" "$tree/usr/share/doc/$PRODUCT"
 
@@ -173,6 +171,8 @@ stage_core() {
   done
 
   build_engine "$arch" "$libdir/amneziawg-go"
+  bash "$HERE/stage-msquic.sh" "$arch" "$libdir"
+  omit_release_dump_tool "$libdir"
   ln -sf "../lib/$PRODUCT/amneziageo" "$tree/usr/bin/$PRODUCT"
 
   install_variant 0644 "$PACKAGING/systemd/amneziageo-agent.service" "$tree/usr/lib/systemd/system/$PRODUCT-agent.service"
@@ -197,6 +197,8 @@ stage_gui() {
     -v minimal \
     --nologo
 
+  omit_release_dump_tool "$libdir"
+
   ln -sf "../lib/$PRODUCT-gui/AmneziaGeo.Linux.Ui" "$tree/usr/bin/$PRODUCT-gui"
   install_variant 0644 "$PACKAGING/desktop/amneziageo.desktop" "$tree/usr/share/applications/$PRODUCT.desktop"
 
@@ -209,6 +211,12 @@ stage_gui() {
   install -m 0644 "$PACKAGING/deb/copyright" "$tree/usr/share/doc/$PRODUCT-gui/copyright"
 }
 
+omit_release_dump_tool() {
+  if [ "$CHANNEL" = stable ] || [ "$CHANNEL" = beta ]; then
+    rm -f "$1/createdump"
+  fi
+}
+
 # Distribution modes, not the umask of the build host.
 normalize() {
   local tree="$1"
@@ -217,7 +225,7 @@ normalize() {
   find "$tree" -type f -exec chmod 0644 {} +
 
   for executable in "usr/lib/$PRODUCT/AmneziaGeo.Linux.App" "usr/lib/$PRODUCT/amneziageo" \
-                    "usr/lib/$PRODUCT/amneziawg-go" "usr/lib/$PRODUCT/http-get-proxy" "usr/lib/$PRODUCT/createdump" \
+                    "usr/lib/$PRODUCT/amneziawg-go" "usr/lib/$PRODUCT/createdump" \
                     "usr/lib/$PRODUCT-gui/AmneziaGeo.Linux.Ui" "usr/lib/$PRODUCT-gui/createdump"; do
     if [ -f "$tree/$executable" ]; then
       chmod 0755 "$tree/$executable"

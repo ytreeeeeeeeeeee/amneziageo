@@ -92,7 +92,15 @@ public sealed class RoutingCache
 
     // Swapped as one immutable set, so a live rule edit never leaves a half-applied mix. The generation tells an
     // entry decided under an older set from one already decided under this one.
-    private sealed record RuleSet(GeoIpRanges Proxy, GeoIpRanges Direct, GeoIpRanges Block, GeoIpRanges PriorityCidrs, int Generation);
+    private sealed record RuleSet(
+        GeoIpRanges Proxy,
+        GeoIpRanges Direct,
+        GeoIpRanges Block,
+        GeoIpRanges PriorityCidrs,
+        FrozenSet<uint> Hosts,
+        int Generation);
+
+    private sealed record MemoryBinding(IRouteMemory Memory, int Generation);
 
     // A dropped destination, the image it belonged to and whether the packet was a datagram, as reported by the
     // firewall.
@@ -110,7 +118,7 @@ public sealed class RoutingCache
     private GeoIpRanges _pinned;
     // The tunnel adapter's own addresses, which a packet never leaves this machine for.
     private FrozenSet<uint> _own = FrozenSet<uint>.Empty;
-    // The networks this machine stands in that a range of the list covers.
+    // Connected networks kept off application routes.
     private GeoIpRanges _local = GeoIpRanges.Build([]);
     private IReadOnlyList<string> _pinnedRoutes;
     private readonly IRouteApplier _applier;
@@ -129,8 +137,26 @@ public sealed class RoutingCache
     private Func<IPAddress, bool>? _adopted;
     // Takes the destination of a dropped datagram into the tunnel where every datagram rides it.
     private Func<IPAddress, bool>? _datagrams;
+    private Func<IPAddress, bool>? _rangeOwnedElsewhere;
     private RuleSet _rules;
+
+    public void SetRangeOwnerCheck(Func<IPAddress, bool> check)
+    {
+        Volatile.Write(ref _rangeOwnedElsewhere, check);
+    }
+
+    private bool RangeOwnedElsewhere(Entry entry)
+    {
+        if (entry.ByApp || entry.ByName)
+        {
+            return false;
+        }
+
+        var check = Volatile.Read(ref _rangeOwnedElsewhere);
+        return check?.Invoke(entry.Address) == true;
+    }
     private int _size;
+    private SemaphoreSlim? _firstEntry;
     private int _applied;
     private int _installed;
     private int _reclaimed;
@@ -138,8 +164,19 @@ public sealed class RoutingCache
     // Entries this cache holds whatever the idle window says.
     private readonly int _hot;
     // Where the hottest entries are kept between sessions; absent until an agent hands one over.
-    private IRouteMemory? _memory;
+    private readonly Lock _memoryGate = new();
+    private readonly SemaphoreSlim _writing = new(1, 1);
+    private MemoryBinding? _memory;
     private long _persistedAt;
+    private MemoryBinding? _savedBinding;
+    private HotRoute[] _savedRoutes = [];
+
+    private readonly record struct HotRoute(
+        long Touch,
+        uint Address,
+        RouteVerdict Verdict,
+        bool ByName,
+        bool ByApp);
 
     /// <summary>
     /// ctor
@@ -312,6 +349,11 @@ public sealed class RoutingCache
         return GeoIpRanges.TryToNumeric(address, out var value) ? Classify(value) : RouteVerdict.None;
     }
 
+    /// <summary>Returns a domain decision that takes precedence over the application owning a connection.</summary>
+    public RouteVerdict PriorityDomain(uint address) =>
+        DomainRulesFirst && _entries.TryGetValue(address, out var entry) && entry.ByName
+            ? entry.Verdict : RouteVerdict.None;
+
     /// <summary>Returns the current range decision and whether an explicit CIDR takes priority over an application.</summary>
     public RouteVerdict ClassifyRanges(uint address, out bool priority)
     {
@@ -321,12 +363,55 @@ public sealed class RoutingCache
     }
 
     /// <summary>
-    /// Names the networks this machine stands in that a range of the list covers: an application rule leaves their
-    /// addresses on the path of the machine.
+    /// Classifies an address using the current ranges alone.
+    /// </summary>
+    public RouteVerdict ClassifyRanges(IPAddress address)
+    {
+        if (!GeoIpRanges.TryToNumeric(address, out var value))
+        {
+            return RouteVerdict.None;
+        }
+
+        var rules = Volatile.Read(ref _rules);
+        return Evaluate(rules, value);
+    }
+
+    /// <summary>
+    /// Releases application routes to newly connected networks.
     /// </summary>
     public void Stand(IReadOnlyList<string> networks)
     {
-        Volatile.Write(ref _local, GeoIpRanges.Build(networks));
+        var local = GeoIpRanges.Build(networks);
+        var previous = Interlocked.Exchange(ref _local, local);
+        var oldRanges = previous.Spans;
+        if (local.Count == 0 || local.Spans.SequenceEqual(oldRanges))
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var rules = Volatile.Read(ref _rules);
+        foreach (var pair in _entries)
+        {
+            var entry = pair.Value;
+            if (!entry.ByApp || entry.Plan == RoutePlan.External || !local.Contains(pair.Key))
+            {
+                continue;
+            }
+
+            entry.ByApp = false;
+            entry.DirectApplication = false;
+            var verdict = entry.ByName ? entry.Verdict : Evaluate(rules, pair.Key);
+            Reclassify(entry, verdict, now);
+        }
+    }
+
+    /// <summary>
+    /// Checks the connected IPv4 networks.
+    /// </summary>
+    public bool IsLocal(IPAddress address)
+    {
+        return GeoIpRanges.TryToNumeric(address, out var value) && Volatile.Read(ref _local).Contains(value);
     }
 
     /// <summary>
@@ -412,7 +497,9 @@ public sealed class RoutingCache
             return;
         }
 
-        Admit(address, now, app, directApplication: direct);
+        var claimed = app && !Volatile.Read(ref _local).Contains(address);
+        var directClaim = claimed && direct;
+        Admit(address, now, claimed, directApplication: directClaim);
     }
 
     /// <summary>
@@ -551,16 +638,19 @@ public sealed class RoutingCache
         lock (entry)
         {
             entry.ByName = forced.ByName;
-            entry.ByApp = forced.ByApp;
-            entry.DirectApplication = forced.DirectApplication;
-            if (entry.Verdict == forced.Verdict && entry.Plan == forced.Plan)
+            var localClaim = forced.ByApp && Volatile.Read(ref _local).Contains(forced.Address);
+            entry.ByApp = forced.ByApp && !localClaim;
+            entry.DirectApplication = forced.DirectApplication && !localClaim;
+            var rules = Volatile.Read(ref _rules);
+            var plan = localClaim ? Decide(rules, forced.Verdict, forced.Address) : forced.Plan;
+            if (entry.Verdict == forced.Verdict && entry.Plan == plan)
             {
                 return;
             }
 
             Release(entry, generation, filters, withdrawn);
             entry.Verdict = forced.Verdict;
-            entry.Plan = forced.Plan;
+            entry.Plan = plan;
         }
 
         _applier.RemoveTunnel(withdrawn);
@@ -693,19 +783,55 @@ public sealed class RoutingCache
         }
     }
 
+    private void RecordAdmission()
+    {
+        if (Interlocked.Increment(ref _size) != 1 || Volatile.Read(ref _firstEntry) is not { } signal)
+        {
+            return;
+        }
+
+        lock (signal)
+        {
+            if (signal.CurrentCount == 0)
+            {
+                signal.Release();
+            }
+        }
+    }
+
     /// <summary>
-    /// Scans the live destinations and reclaims idle entries until cancelled.
+    /// Scans live destinations and reclaims idle entries until cancelled.
     /// </summary>
-    public async Task RunAsync(CancellationToken ct)
+    /// <param name="ct">Lifetime of the cache.</param>
+    /// <param name="idleRecheckInterval">Fallback scan interval for an empty cache fed by flow events.</param>
+    public async Task RunAsync(CancellationToken ct, TimeSpan? idleRecheckInterval = null)
     {
         var scans = 0;
+        var initialScan = true;
+        var firstEntry = idleRecheckInterval.HasValue ? new SemaphoreSlim(0, 1) : null;
+        var idleInterval = idleRecheckInterval.GetValueOrDefault();
+        Volatile.Write(ref _firstEntry, firstEntry);
         await RestoreAsync(ct).ConfigureAwait(false);
         Volatile.Write(ref _persistedAt, Environment.TickCount64);
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(ScanIntervalMs, ct).ConfigureAwait(false);
+                if (!initialScan && firstEntry is not null && Size == 0)
+                {
+                    firstEntry.Wait(0, ct);
+                    if (Size == 0)
+                    {
+                        await firstEntry.WaitAsync(idleInterval, ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await Task.Delay(ScanIntervalMs, ct).ConfigureAwait(false);
+                }
+
+                ct.ThrowIfCancellationRequested();
+                initialScan = false;
                 try
                 {
                     var active = _live.Snapshot();
@@ -743,6 +869,10 @@ public sealed class RoutingCache
         catch (OperationCanceledException)
         {
         }
+        finally
+        {
+            Volatile.Write(ref _firstEntry, null);
+        }
     }
 
     /// <summary>
@@ -754,8 +884,13 @@ public sealed class RoutingCache
     public void Rebuild(IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block,
         Func<IPAddress, RouteVerdict>? byName = null, IReadOnlyList<string>? priorityCidrs = null)
     {
-        var rules = Build(proxy, direct, block, priorityCidrs, Volatile.Read(ref _rules).Generation + 1);
-        Volatile.Write(ref _rules, rules);
+        var generation = Volatile.Read(ref _rules).Generation + 1;
+        var rules = Build(proxy, direct, block, priorityCidrs, generation);
+        lock (_memoryGate)
+        {
+            Volatile.Write(ref _rules, rules);
+        }
+
         var moved = Redecide(rules, byName);
         _logger.LogInformation("routing rules reloaded: {Proxy} tunnel, {Direct} direct, {Block} blocked range(s); {Moved} destination(s) in use changed side at once, the rest keep the path they had",
             rules.Proxy.Count, rules.Direct.Count, rules.Block.Count, moved);
@@ -769,7 +904,11 @@ public sealed class RoutingCache
     /// </summary>
     public void SetMemory(IRouteMemory memory)
     {
-        _memory = memory;
+        lock (_memoryGate)
+        {
+            var binding = new MemoryBinding(memory, _rules.Generation);
+            Volatile.Write(ref _memory, binding);
+        }
     }
 
     /// <summary>
@@ -777,32 +916,53 @@ public sealed class RoutingCache
     /// </summary>
     public IReadOnlyList<RememberedRoute> Hot()
     {
-        var now = Environment.TickCount64;
-        var stamp = DateTimeOffset.UtcNow;
-        var rows = new List<(long Touch, Entry Entry)>();
+        var snapshot = CaptureHot(true);
+        return Materialize(snapshot);
+    }
+
+    private HotRoute[] CaptureHot(bool keepClaims)
+    {
+        var rows = new List<HotRoute>();
         foreach (var pair in _entries)
         {
-            // An adopted address belongs to the domain tracker, which persists its names itself; one an application
-            // took past the tunnel is earned again by its traffic.
-            if (pair.Value.Plan == RoutePlan.External || pair.Value.DirectApplication || Passed(pair.Value))
+            var entry = pair.Value;
+            if (entry.Plan == RoutePlan.External || entry.DirectApplication || Passed(entry))
             {
                 continue;
             }
 
-            rows.Add((Volatile.Read(ref pair.Value.LastTouch), pair.Value));
+            var touch = Volatile.Read(ref entry.LastTouch);
+            var byName = keepClaims && entry.ByName;
+            var byApp = keepClaims && entry.ByApp;
+            var row = new HotRoute(touch, pair.Key, entry.Verdict, byName, byApp);
+            rows.Add(row);
         }
 
-        rows.Sort(static (left, right) => right.Touch.CompareTo(left.Touch));
-        var hot = new List<RememberedRoute>(Math.Min(rows.Count, _hot));
-        foreach (var (touch, entry) in rows)
+        rows.Sort(static (left, right) =>
         {
-            if (hot.Count == _hot)
-            {
-                break;
-            }
+            var order = right.Touch.CompareTo(left.Touch);
+            return order != 0 ? order : left.Address.CompareTo(right.Address);
+        });
+        var count = Math.Min(rows.Count, _hot);
+        var snapshot = new HotRoute[count];
+        rows.CopyTo(0, snapshot, 0, count);
+        return snapshot;
+    }
 
-            hot.Add(new RememberedRoute(entry.Address.ToString(), entry.Verdict.ToString(), entry.ByName, entry.ByApp,
-                stamp.AddMilliseconds(touch - now)));
+    private static List<RememberedRoute> Materialize(HotRoute[] snapshot)
+    {
+        var now = Environment.TickCount64;
+        var stamp = DateTimeOffset.UtcNow;
+        var hot = new List<RememberedRoute>(snapshot.Length);
+        foreach (var row in snapshot)
+        {
+            var ip = ToAddress(row.Address);
+            var address = ip.ToString();
+            var verdict = row.Verdict.ToString();
+            var offset = row.Touch - now;
+            var seen = stamp.AddMilliseconds(offset);
+            var route = new RememberedRoute(address, verdict, row.ByName, row.ByApp, seen);
+            hot.Add(route);
         }
 
         return hot;
@@ -834,9 +994,10 @@ public sealed class RoutingCache
                 continue;
             }
 
-            var carried = Carried(route);
+            var carried = rules.Hosts.Contains(value) ? null : Carried(route);
             var verdict = carried ?? Evaluate(rules, value);
-            var byApp = route.ByApp && !DestinationFirst(rules, value, carried is not null);
+            var byApp = route.ByApp && !DestinationFirst(rules, value, carried is not null)
+                && !Volatile.Read(ref _local).Contains(value);
             var entry = new Entry
             {
                 Address = address,
@@ -851,7 +1012,7 @@ public sealed class RoutingCache
 
             if (_entries.TryAdd(value, entry))
             {
-                Interlocked.Increment(ref _size);
+                RecordAdmission();
                 taken++;
             }
         }
@@ -865,7 +1026,7 @@ public sealed class RoutingCache
         return taken;
     }
 
-    // The verdict a name settled, carried over as it stands: no address range can reach it again.
+    // Restores a name verdict outside explicit host rules.
     private static RouteVerdict? Carried(RememberedRoute route)
     {
         return route.ByName && Enum.TryParse<RouteVerdict>(route.Verdict, out var verdict) ? verdict : null;
@@ -888,7 +1049,10 @@ public sealed class RoutingCache
 
             if (pair.Value.Plan == RoutePlan.Tunnel)
             {
-                tunnelled.Add(pair.Value);
+                if (!RangeOwnedElsewhere(pair.Value))
+                {
+                    tunnelled.Add(pair.Value);
+                }
             }
             else if (pair.Value.Plan is RoutePlan.Bypass or RoutePlan.Permit or RoutePlan.Drop)
             {
@@ -983,18 +1147,38 @@ public sealed class RoutingCache
     /// </summary>
     public async Task PersistAsync(CancellationToken ct)
     {
-        if (_memory is not { } memory)
-        {
-            return;
-        }
-
-        Volatile.Write(ref _persistedAt, Environment.TickCount64);
         try
         {
-            await memory.SaveAsync(Hot(), ct).ConfigureAwait(false);
+            await _writing.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (Volatile.Read(ref _memory) is not { } binding)
+                {
+                    return;
+                }
+
+                Volatile.Write(ref _persistedAt, Environment.TickCount64);
+                var keepClaims = binding.Generation == Volatile.Read(ref _rules).Generation;
+                var snapshot = CaptureHot(keepClaims);
+                if (ReferenceEquals(binding, _savedBinding) && snapshot.AsSpan().SequenceEqual(_savedRoutes))
+                {
+                    return;
+                }
+
+                _savedBinding = null;
+                var routes = Materialize(snapshot);
+                await binding.Memory.SaveAsync(routes, ct).ConfigureAwait(false);
+                _savedRoutes = snapshot;
+                _savedBinding = binding;
+            }
+            finally
+            {
+                _writing.Release();
+            }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
         {
+            _logger.LogDebug(ex, "routing cache: saving destinations was cancelled");
         }
         catch (Exception ex)
         {
@@ -1005,20 +1189,32 @@ public sealed class RoutingCache
     // Takes back what an earlier session left, once per run.
     private async Task RestoreAsync(CancellationToken ct)
     {
-        if (_memory is not { } memory)
+        if (Volatile.Read(ref _memory) is not { } binding)
         {
             return;
         }
 
         try
         {
-            if (Restore(await memory.LoadAsync(ct).ConfigureAwait(false)) > 0)
+            var routes = await binding.Memory.LoadAsync(ct).ConfigureAwait(false);
+            lock (_memoryGate)
             {
-                await WarmAsync(ct).ConfigureAwait(false);
+                if (!ReferenceEquals(binding, _memory) || binding.Generation != _rules.Generation)
+                {
+                    return;
+                }
+
+                if (Restore(routes) == 0)
+                {
+                    return;
+                }
             }
+
+            await WarmAsync(ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
         {
+            _logger.LogDebug(ex, "routing cache: restoring destinations was cancelled");
         }
         catch (Exception ex)
         {
@@ -1054,7 +1250,8 @@ public sealed class RoutingCache
             return false;
         }
 
-        if (rule(ToAddress(address)))
+        var destination = ToAddress(address);
+        if (!Volatile.Read(ref _local).Contains(address) && rule(destination))
         {
             return true;
         }
@@ -1147,7 +1344,9 @@ public sealed class RoutingCache
             entry.ByApp = true;
         }
 
-        if (protectedDestination || entry.Plan == wanted || entry.Plan == RoutePlan.Drop || (!direct && entry.Plan == RoutePlan.External))
+        if (entry.Plan == wanted || entry.Plan == RoutePlan.Drop || (!direct && entry.Plan == RoutePlan.External)
+            || (!direct && !CarriesEverything && entry.Plan is RoutePlan.Tunnel)
+            || protectedDestination)
         {
             if (!Installed(entry))
             {
@@ -1297,7 +1496,7 @@ public sealed class RoutingCache
             return;
         }
 
-        Interlocked.Increment(ref _size);
+        RecordAdmission();
         if (!Installed(entry))
         {
             Install(entry, now);
@@ -1402,9 +1601,9 @@ public sealed class RoutingCache
     /// Adopts addresses the domain tracker installed: the cache records the contact but installs and reclaims
     /// nothing, so the two never fight over one address.
     /// </summary>
-    public void Adopt(IReadOnlyCollection<IPAddress> addresses)
+    public void Adopt(IReadOnlyCollection<IPAddress> addresses, long? lastContact = null)
     {
-        var now = Environment.TickCount64;
+        var now = lastContact ?? Environment.TickCount64;
         foreach (var address in addresses)
         {
             if (!GeoIpRanges.TryToNumeric(address, out var value) || Spared(value))
@@ -1414,7 +1613,11 @@ public sealed class RoutingCache
 
             if (_entries.TryGetValue(value, out var existing))
             {
-                Volatile.Write(ref existing.LastTouch, now);
+                if (now > Volatile.Read(ref existing.LastTouch))
+                {
+                    Volatile.Write(ref existing.LastTouch, now);
+                }
+
                 continue;
             }
 
@@ -1431,7 +1634,7 @@ public sealed class RoutingCache
 
             if (_entries.TryAdd(value, entry))
             {
-                Interlocked.Increment(ref _size);
+                RecordAdmission();
             }
         }
     }
@@ -1529,7 +1732,7 @@ public sealed class RoutingCache
             // leaves through the tunnel interface, which the kill-switch permits wholesale.
             if (entry.Plan == RoutePlan.Tunnel)
             {
-                if (!_applier.TryTunnel(entry.Address))
+                if (RangeOwnedElsewhere(entry) || !_applier.TryTunnel(entry.Address))
                 {
                     return false;
                 }
@@ -1853,11 +2056,39 @@ public sealed class RoutingCache
         return verdict == RouteVerdict.Proxy || app ? RoutePlan.Tunnel : RoutePlan.Permit;
     }
 
-    private static RuleSet Build(IReadOnlyList<string> proxy, IReadOnlyList<string> direct, IReadOnlyList<string> block,
-        IReadOnlyList<string>? priorityCidrs, int generation)
+    private static RuleSet Build(
+        IReadOnlyList<string> proxy,
+        IReadOnlyList<string> direct,
+        IReadOnlyList<string> block,
+        IReadOnlyList<string>? priorityCidrs,
+        int generation)
     {
-        return new RuleSet(GeoIpRanges.Build(proxy), GeoIpRanges.Build(direct), GeoIpRanges.Build(block),
-            priorityCidrs is null ? GeoIpRanges.Empty : GeoIpRanges.Build(priorityCidrs), generation);
+        var hosts = new HashSet<uint>();
+        CollectHosts(proxy, hosts);
+        CollectHosts(direct, hosts);
+        CollectHosts(block, hosts);
+        var exact = hosts.ToFrozenSet();
+        var through = GeoIpRanges.Build(proxy);
+        var bypass = GeoIpRanges.Build(direct);
+        var denied = GeoIpRanges.Build(block);
+        var priority = priorityCidrs is null ? GeoIpRanges.Empty : GeoIpRanges.Build(priorityCidrs);
+        return new RuleSet(through, bypass, denied, priority, exact, generation);
+    }
+
+    private static void CollectHosts(IReadOnlyList<string> ranges, HashSet<uint> hosts)
+    {
+        foreach (var range in ranges)
+        {
+            if (range.Contains('/') && !range.EndsWith("/32", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (GeoIpRanges.TryParse(range, out var address, out _, out var bits) && bits == 32)
+            {
+                hosts.Add(address);
+            }
+        }
     }
 
     private static IPAddress ToAddress(uint address)

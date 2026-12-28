@@ -18,4 +18,35 @@ internal interface IAgentConnection : IDisposable
     Task<IpcAck> SendCommandAsync(IpcCommand command);
 
     Task<IpcAck> SendCommandRawAsync(IpcCommand command);
+
+    /// <summary>
+    /// Reports an interface stall to the agent.
+    /// </summary>
+    Task LogUiStallAsync(string message)
+    {
+        var command = new IpcCommand(IpcContract.OpLogClient, [message]);
+        return SendCommandAsync(command);
+    }
+}
+
+internal interface IQuicCapabilitySource
+{
+    bool? QuicSupported { get; }
+
+    Task<bool?> CheckQuicSupportAsync();
+}
+
+internal interface ILinkSampleSource
+{
+    event Action<LinkUpdate>? LinkSampleReceived;
+}
+
+internal interface ILogChangeSource
+{
+    event Action? LogChanged;
+}
+
+internal interface ILogFollowSource
+{
+    Task<ILogFollowSession> OpenLogFollowAsync(CancellationToken ct);
 }

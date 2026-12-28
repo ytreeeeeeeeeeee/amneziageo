@@ -1,6 +1,6 @@
 # AmneziaGeo
 
-**English** | [Русский](README.ru.md)
+**English** | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-0078D6)
 ![engine](https://img.shields.io/badge/engine-AmneziaWG-2E7D32)
@@ -24,6 +24,8 @@ Windows 7, 10 and 11 (x64 and ARM64), Linux (deb packages for amd64 and arm64), 
 
 Install the packages from the [fork's releases](https://github.com/ytreeeeeeeeeeee/amneziageo/releases).
 
+On Linux, the console and desktop clients use `amneziawg-go` and the system TUN device. They do not require `amneziawg-dkms`. If an unfinished system update pauses installation, check `sudo dpkg --audit`. If a kernel update failed, check the initrd and GRUB entry before rebooting. Retry the client installation after fixing the system update.
+
 Android releases contain two APKs. Both support phones, tablets, Android TVs and TV boxes:
 
 | Devices | APK filename ending |
@@ -40,6 +42,10 @@ Build from source with the .NET SDK selected by [global.json](global.json) (10.0
 ## Server
 
 **[AmneziaGeo Server](https://github.com/ytreeeeeeeeeeee/amneziageo_server)** is a panel for your own AmneziaWG server on Linux: clients with configurations, QR codes and subscriptions, templates, routing by geo databases and domains through other servers, a resolver for the clients. The client reads the geo sources, routing lists and subscription of such a server by itself; any other AmneziaWG server works as well. Installation and setup are on the **[server documentation site](https://bor-project.github.io/amneziageo_server/)**.
+
+## Contact
+
+[bor.project.mail@gmail.com](mailto:bor.project.mail@gmail.com)
 
 ## Support the project
 

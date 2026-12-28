@@ -36,7 +36,7 @@ public sealed partial class SubscriptionRefreshTests : IAsyncLifetime
         _store = new SqliteStateStore(_dbPath);
         await _store.InitializeAsync();
         _library = new MemoryLibrary();
-        _refresher = new SubscriptionRefresher(new GeoHttp(new HttpClient(_feed), NullLogger<GeoHttp>.Instance), _store, _library);
+        _refresher = new SubscriptionRefresher(SubscriptionHttp.For(_feed), _store, _library);
     }
 
     /// <inheritdoc />
@@ -196,7 +196,7 @@ public sealed partial class SubscriptionRefreshTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ForeignProtocolsInTheFeed_AreSkipped()
+    public async Task MixedFeed_ImportsVlessAndAmneziaAndSkipsUnsupportedProtocols()
     {
         _feed.Body = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join(
             '\n',
@@ -208,7 +208,7 @@ public sealed partial class SubscriptionRefreshTests : IAsyncLifetime
 
         var result = await _refresher.RefreshAsync(Fresh(), default);
 
-        Assert.Equal(1, result.Added);
+        Assert.Equal(2, result.Added);
     }
 
     [Fact]
@@ -267,7 +267,7 @@ public sealed partial class SubscriptionRefreshTests : IAsyncLifetime
     public async Task SilentPanel_FailsOnceTheWaitRunsOut()
     {
         _feed.Silent = true;
-        var refresher = new SubscriptionRefresher(new GeoHttp(new HttpClient(_feed), NullLogger<GeoHttp>.Instance), _store, _library, TimeSpan.FromMilliseconds(200));
+        var refresher = new SubscriptionRefresher(SubscriptionHttp.For(_feed), _store, _library, TimeSpan.FromMilliseconds(200));
 
         var result = await refresher.RefreshAsync(Fresh(), default);
 
@@ -285,7 +285,8 @@ public sealed partial class SubscriptionRefreshTests : IAsyncLifetime
 
         var result = await refresher.RefreshAsync(Fresh() with { Url = panel.Url("/sub/abc") }, default);
 
-        Assert.Equal("the certificate of the server is not trusted by this device", result.Error);
+        var endpoint = $"localhost:{panel.Port}";
+        AssertTrustFailure(result.Error, endpoint);
         Assert.Equal(result.Error, (await Stored()).LastError);
         Assert.Empty(_library.Names);
     }

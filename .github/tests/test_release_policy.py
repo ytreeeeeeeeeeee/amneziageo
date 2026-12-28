@@ -24,7 +24,7 @@ class ReleasePolicyTests(unittest.TestCase):
         return refs
 
     def test_each_channel_uses_its_own_branch_for_tags_and_manual_runs(self):
-        for tag, channel, branch in [("v1.2.3.0", "stable", "master"), ("v1.2.3.4-beta.1", "beta", "beta"), ("v1.2.3.5-test.2", "test", "test")]:
+        for tag, channel, branch in [("v1.2.3.0", "stable", "master"), ("v2.2.2.2", "stable", "master"), ("v1.2.3.4-beta.1", "beta", "beta"), ("v1.2.3.5-test.2", "test", "test")]:
             for event in ["push", "workflow_dispatch"]:
                 with self.subTest(tag=tag, event=event):
                     ref = "refs/tags/" + tag if event == "push" else "refs/heads/" + branch
@@ -45,6 +45,18 @@ class ReleasePolicyTests(unittest.TestCase):
         for tag in ["", "v1.2.3", "1.2.3.0", "v1.2.3.4", "v1.2.3.0-rc.1", "v1.2.3.0-beta.0", "v01.2.3.0", "v1.2.3.0-test.01", "v65536.2.3.0", "v1.2.3.0\nchannel=stable", "v1.2.3.0;exit", "v1.2.3.0/extra"]:
             with self.subTest(tag=tag), self.assertRaises(policy.Refusal):
                 policy.parse_tag(tag)
+
+    def test_github_release_refuses_test_before_building_or_publishing(self):
+        self.assertEqual(policy.public_tag("v1.2.3.0"), "stable")
+        self.assertEqual(policy.public_tag("v1.2.3.4-beta.1"), "beta")
+        for tag in ["v1.2.3.4-test", "v1.2.3.4-test.1"]:
+            with self.subTest(tag=tag), self.assertRaisesRegex(policy.Refusal, "srvapp"):
+                policy.public_tag(tag)
+
+    def test_private_build_requires_a_complete_test_tag(self):
+        for tag in ["v1.2.3.0", "v1.2.3.0-test.1", "v1.2.3.4-beta.1", "v1.2.3.4-test"]:
+            with self.subTest(tag=tag), self.assertRaisesRegex(policy.Refusal, "test.N"):
+                policy.private_test_plan(Path("."), tag)
 
     def test_existing_suffixes_without_a_counter_remain_accepted(self):
         self.assertEqual(policy.parse_tag("v1.2.3.4-beta"), ("1.2.3.4", "beta"))

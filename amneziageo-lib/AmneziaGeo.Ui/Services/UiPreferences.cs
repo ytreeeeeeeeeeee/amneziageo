@@ -120,15 +120,17 @@ internal sealed class UiPreferences
     /// </summary>
     public string ShownUpdateVersion { get; set; } = string.Empty;
 
+    public string DismissedReadyUpdateVersion { get; set; } = string.Empty;
+
     /// <summary>
     /// Subscription revisions whose update the home screen skipped, a name and a revision per line.
     /// </summary>
     public string SkippedConfigUpdates { get; set; } = string.Empty;
 
     /// <summary>
-    /// When the failure of the search for updates whose mark the home screen hid began; 0 while none was hidden.
+    /// The update source with a hidden home screen warning.
     /// </summary>
-    public long HiddenUpdateFault { get; set; }
+    public string MuteUpdateFaultSource { get; set; } = string.Empty;
 
     /// <summary>
     /// Speed service the send leg of a probe uploads to; empty measures against the built-in one.
@@ -227,8 +229,9 @@ internal sealed class UiPreferences
             ["preset-regions"] = PresetRegions,
             ["region-auto"] = RegionAuto,
             ["shown-update"] = ShownUpdateVersion,
+            ["dismissed-ready-update"] = DismissedReadyUpdateVersion,
             ["skipped-config-updates"] = SkippedConfigUpdates,
-            ["hidden-update-fault"] = HiddenUpdateFault.ToString(CultureInfo.InvariantCulture),
+            ["mute-update-fault"] = MuteUpdateFaultSource,
             ["probe-upload"] = ProbeUploadUrl,
             ["probe-path"] = ProbePath,
             ["accepted-terms"] = AcceptedTerms.ToString(CultureInfo.InvariantCulture),
@@ -316,15 +319,19 @@ internal sealed class UiPreferences
             prefs.ShownUpdateVersion = shownUpdate;
         }
 
+        if (values.TryGetValue("dismissed-ready-update", out var dismissedReadyUpdate))
+        {
+            prefs.DismissedReadyUpdateVersion = dismissedReadyUpdate;
+        }
+
         if (values.TryGetValue("skipped-config-updates", out var skippedUpdates))
         {
             prefs.SkippedConfigUpdates = skippedUpdates;
         }
 
-        if (values.TryGetValue("hidden-update-fault", out var hiddenFault)
-            && long.TryParse(hiddenFault, NumberStyles.Integer, CultureInfo.InvariantCulture, out var hiddenSince))
+        if (values.TryGetValue("mute-update-fault", out var mutedFault))
         {
-            prefs.HiddenUpdateFault = hiddenSince;
+            prefs.MuteUpdateFaultSource = mutedFault;
         }
 
         if (values.TryGetValue("last-config", out var lastConfig))

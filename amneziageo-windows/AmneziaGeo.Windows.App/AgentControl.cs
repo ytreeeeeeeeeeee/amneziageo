@@ -29,11 +29,43 @@ internal sealed class AgentControl
     private volatile LinkReading _link = LinkReading.Empty;
     private volatile LinkLossProbe? _probe;
     private volatile bool _awaitingRetry;
-    private volatile bool _dnsUnreachable;
+    private bool _waitingForNetwork;
+    private volatile DnsFailure? _dnsFailure;
+    private ProtectionWarning? _protection;
     private volatile bool _wakePending;
     private CancellationTokenSource _change = new();
     private CancellationTokenSource _wake = new();
     private CancellationTokenSource _status = new();
+
+    internal event Action? NetworkChanged;
+
+    internal void SignalNetworkChange()
+    {
+        NetworkChanged?.Invoke();
+    }
+
+    internal ProtectionWarning? ProtectionFor(string? target)
+    {
+        var current = Volatile.Read(ref _protection);
+        return (Running || ConnectFailed) && current?.Target == target ? current : null;
+    }
+
+    internal bool SetProtection(string target, ProtectionWarning? warning, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (ct.IsCancellationRequested || !_running || _runningTarget != target || _protection == warning
+                || (warning is not null && warning.Target != target))
+            {
+                return false;
+            }
+
+            Volatile.Write(ref _protection, warning);
+        }
+
+        SignalStatus();
+        return true;
+    }
 
     /// <summary>
     /// Whether the agent keeps a tunnel up.
@@ -51,6 +83,10 @@ internal sealed class AgentControl
     public void SetConnected(bool value)
     {
         _connected = value;
+        if (!value)
+        {
+            _dnsFailure = null;
+        }
     }
 
     /// <summary>
@@ -59,13 +95,11 @@ internal sealed class AgentControl
     public int HandshakeAge => _handshakeAge;
 
     /// <summary>
-    /// Records the running tunnel's handshake age and reports whether the step moved.
+    /// Records the handshake age for the window.
     /// </summary>
-    public bool SetHandshakeAge(int seconds)
+    public void SetHandshakeAge(int seconds)
     {
-        var moved = _handshakeAge != seconds;
         _handshakeAge = seconds;
-        return moved;
     }
 
     /// <summary>
@@ -74,19 +108,19 @@ internal sealed class AgentControl
     public LinkReading Link => _link;
 
     /// <summary>
-    /// Records the running tunnel's link reading and reports whether it moved enough to show.
+    /// Records link metrics for the window.
     /// </summary>
-    public bool SetLink(LinkReading reading)
+    public void SetLink(LinkReading reading)
     {
-        var previous = _link;
         _link = reading;
-        return reading.DiffersFrom(previous);
     }
 
     /// <summary>
     /// What the screen shows of the running tunnel right now.
     /// </summary>
     public LinkNow Now => _probe?.Now ?? LinkNow.Unknown;
+
+    internal LinkLossProbe? Probe => _probe;
 
     /// <summary>
     /// Hands over the probe the running tunnel is measured by; null once the session is over.
@@ -112,19 +146,14 @@ internal sealed class AgentControl
     }
 
     /// <summary>
-    /// Whether the resolver this machine sends its lookups to stopped answering while a tunnel is up.
+    /// Failure of the DNS check.
     /// </summary>
-    public bool DnsUnreachable => _dnsUnreachable;
+    public DnsFailure? DnsFailure => _dnsFailure;
 
     /// <summary>
-    /// Records the resolver verdict and reports whether it moved.
+    /// Records the DNS failure.
     /// </summary>
-    public bool SetDnsUnreachable(bool unreachable)
-    {
-        var moved = _dnsUnreachable != unreachable;
-        _dnsUnreachable = unreachable;
-        return moved;
-    }
+    public bool SetDnsFailure(DnsFailure? failure) => Interlocked.Exchange(ref _dnsFailure, failure) != failure;
 
     /// <summary>
     /// A connected tunnel must be reconnected to apply a changed setting.
@@ -171,6 +200,16 @@ internal sealed class AgentControl
     /// </summary>
     public int RetryAttempt => _retryAttempt;
 
+    public volatile RetryPathStatus? RetryPath;
+
+    internal sealed class RetryPathStatus(string target, CancellationToken session = default)
+    {
+        public bool Cancelled => session.IsCancellationRequested;
+        public volatile string Target = target;
+        public volatile DialPathIssue Issue;
+        public volatile int Failures;
+    }
+
     /// <summary>
     /// Fires when the desired state or persisted configuration changes.
     /// </summary>
@@ -202,21 +241,44 @@ internal sealed class AgentControl
     /// <summary>
     /// Completes on the next status change; throws only on shutdown.
     /// </summary>
-    public async Task WaitForStatusAsync(CancellationToken ct)
+    public async Task WaitForStatusAsync(CancellationToken status, CancellationToken ct)
     {
-        var token = StatusToken;
-        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, token))
+        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, status))
         {
             try
             {
-                await Task.Delay(Timeout.InfiniteTimeSpan, linked.Token);
+                await Task.Delay(Timeout.InfiniteTimeSpan, linked.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (linked.IsCancellationRequested)
             {
             }
         }
 
         ct.ThrowIfCancellationRequested();
+    }
+
+    public async Task WaitForConnectOutcomeAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
+        var token = deadline.Token;
+        while (!token.IsCancellationRequested)
+        {
+            var update = StatusToken;
+            if (Connected || ConnectFailed)
+            {
+                return;
+            }
+
+            using var wake = CancellationTokenSource.CreateLinkedTokenSource(token, update);
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, wake.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (wake.IsCancellationRequested)
+            {
+            }
+        }
     }
 
     /// <summary>
@@ -252,7 +314,8 @@ internal sealed class AgentControl
     public void SetRunning(bool value)
     {
         _running = value;
-        _connected = false;
+        Volatile.Write(ref _protection, null);
+        SetConnected(false);
         _connectFailed = false;
         _connectFailReason = ConnectFailureReason.Unknown;
         _connectFailDetail = null;
@@ -297,6 +360,11 @@ internal sealed class AgentControl
     public void SetTarget(string name)
     {
         // No signal: selecting does not switch a live tunnel.
+        if (_target != name)
+        {
+            Volatile.Write(ref _protection, null);
+        }
+
         _target = name;
     }
 
@@ -305,6 +373,7 @@ internal sealed class AgentControl
     /// </summary>
     public void ClearTarget()
     {
+        Volatile.Write(ref _protection, null);
         _target = null;
     }
 
@@ -331,6 +400,7 @@ internal sealed class AgentControl
             return;
         }
 
+        Volatile.Write(ref _protection, null);
         _runningTarget = newName;
         if (_running)
         {
@@ -423,12 +493,13 @@ internal sealed class AgentControl
     /// <summary>
     /// Opens a retry backoff and returns the token that ends the wait early.
     /// </summary>
-    public CancellationToken BeginRetryWait()
+    public CancellationToken BeginRetryWait(bool waitingForNetwork = false)
     {
         lock (_gate)
         {
             _wake = new CancellationTokenSource();
             _awaitingRetry = true;
+            _waitingForNetwork = waitingForNetwork;
             if (_wakePending)
             {
                 _wakePending = false;
@@ -444,7 +515,11 @@ internal sealed class AgentControl
     /// </summary>
     public void EndRetryWait()
     {
-        _awaitingRetry = false;
+        lock (_gate)
+        {
+            _awaitingRetry = false;
+            _waitingForNetwork = false;
+        }
     }
 
     /// <summary>
@@ -457,13 +532,17 @@ internal sealed class AgentControl
         wake?.Cancel();
     }
 
-    // Returns the open backoff, or null after latching the change for the next one - a network that recovers
-    // mid-attempt must still shorten the backoff that follows the failure.
-    private CancellationTokenSource? TakeWake()
+    internal void WakeNetworkWait()
+    {
+        var wake = TakeWake(networkWaitOnly: true);
+        wake?.Cancel();
+    }
+
+    private CancellationTokenSource? TakeWake(bool networkWaitOnly = false)
     {
         lock (_gate)
         {
-            if (!_running)
+            if (!_running || (networkWaitOnly && (!_waitingForNetwork || !_awaitingRetry)))
             {
                 return null;
             }

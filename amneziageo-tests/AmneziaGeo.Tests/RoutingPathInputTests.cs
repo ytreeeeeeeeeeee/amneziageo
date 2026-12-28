@@ -73,7 +73,7 @@ public sealed class RoutingPathInputTests
         Assert.True(editor.CanAddApps);
         var token = AppPathToken.NormalizeAppRule($"app:{(directory ? "dir" : "path")}={path}");
         editor.RuleInput = directory ? token : path;
-        for (var attempt = 0; attempt < 100 && !editor.MatchedSuggestions.Any(item => item.Token == token); attempt++)
+        for (var attempt = 0; attempt < 100 && !editor.MatchedSuggestions.Any(item => item.Token == token && item.IsWarning); attempt++)
         {
             await Task.Delay(20).ConfigureAwait(false);
         }

@@ -11,15 +11,12 @@ namespace AmneziaGeo.Geo;
 /// </summary>
 public sealed class ServerOffers
 {
+    public event Action<string>? Received;
+
     /// <summary>
     /// How long a pass must still stand for a speed run to take it.
     /// </summary>
     public static readonly TimeSpan PassMargin = TimeSpan.FromMinutes(1);
-
-    /// <summary>
-    /// How many connects wait for services that never answered before they are asked behind the connect.
-    /// </summary>
-    public const int SilentWaits = 3;
 
     /// <summary>
     /// How long the answer of a server of ours stands before it is asked again behind a connect.
@@ -49,6 +46,7 @@ public sealed class ServerOffers
     private readonly Func<ServiceTarget, CancellationToken, Task<HelloReply>> _askManual;
     private readonly Func<ServiceTarget, CancellationToken, Task<HelloReply>> _askInside;
     private readonly Func<string, bool>? _carried;
+    private readonly Func<string, RunningTransportProxy?>? _runningProxy;
     private readonly Func<string, IPAddress, CancellationToken, Task<bool>>? _insidePath;
     private readonly Func<string, ServiceTarget, CancellationToken, Task<HelloReply>>? _askConfined;
     private readonly Func<string, CancellationToken, Task<string?>>? _dialed;
@@ -57,6 +55,7 @@ public sealed class ServerOffers
     private readonly TimeProvider _time;
     private readonly TransportProxyCatalog _transportProxies;
     private readonly HashSet<string> _asking = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string? Text, Func<string, Task>? Changed, CancellationToken Token, ServerOffer? ConnectedOffer, Func<Task>? Refreshed)> _next = new(StringComparer.Ordinal);
     private readonly object _lock = new();
 
     /// <summary>
@@ -78,7 +77,8 @@ public sealed class ServerOffers
         Func<string, IPAddress, CancellationToken, Task<bool>>? insidePath = null,
         Func<string, ServiceTarget, CancellationToken, Task<HelloReply>>? askConfined = null,
         Func<ServiceTarget, CancellationToken, Task<HelloReply>>? askManual = null,
-        bool assignDefault = true)
+        bool assignDefault = true,
+        Func<string, RunningTransportProxy?>? runningProxy = null)
     {
         _store = store;
         _note = note;
@@ -86,6 +86,7 @@ public sealed class ServerOffers
         _askManual = askManual ?? _ask;
         _askInside = askInside ?? ServerHello.AskAsync;
         _carried = carried;
+        _runningProxy = runningProxy;
         _insidePath = insidePath;
         _askConfined = askConfined;
         _dialed = dialed;
@@ -109,7 +110,7 @@ public sealed class ServerOffers
     /// as it stands. Returns the offer that holds afterwards.
     /// </summary>
     public async Task<ServerOffer> AskAsync(string config, string? text, CancellationToken ct) =>
-        (await AskBindingAsync(config, text, false, false, ct).ConfigureAwait(false)).Offer;
+        (await AskBindingAsync(config, text, false, ct, received: Received).ConfigureAwait(false)).Offer;
 
     /// <summary>
     /// Asks the server of a config now and returns the websocket front that holds for its tunnel afterwards: null
@@ -124,40 +125,32 @@ public sealed class ServerOffers
     }
 
     /// <summary>
-    /// Asks the server of a config before its tunnel comes up where it was never asked under the text of the config
-    /// or never answered yet; otherwise takes the kept answer at once and asks behind the connect, so the connect does
-    /// not wait. A server that kept silent through <see cref="SilentWaits"/> connects is asked behind the connect too.
+    /// Reads the last verified offer while the tunnel is dialled.
     /// </summary>
     public async Task<ServerOffer> BeforeConnectAsync(string config, string? text, Func<string, Task>? changed, CancellationToken ct)
     {
-        var kept = await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false);
-        if (await _transportProxies.HasConfigurationAsync(config, ct).ConfigureAwait(false)
-            && await _transportProxies.FailoverAsync(config, ct).ConfigureAwait(false) is not null)
-        {
-            return kept?.Offer ?? ServerOffer.None;
-        }
+        var kept = await OfferAsync(config, text, ct).ConfigureAwait(false);
+        WarmFresh(config, text, changed, ct);
+        return kept;
+    }
 
-        if (kept is not null && (kept.Heard || kept.Waits >= SilentWaits))
+    /// <summary>
+    /// Requests a fresh offer independently of the connection and cache age.
+    /// </summary>
+    public void WarmFresh(string config, string? text, Func<string, Task>? changed, CancellationToken ct,
+        ServerOffer? connectedOffer = null, Func<Task>? refreshed = null)
+    {
+        lock (_lock)
         {
-            Warm([(config, text)], changed);
-
-            return kept.Offer;
-        }
-
-        try
-        {
-            return (await AskBindingAsync(config, text, true, false, ct).ConfigureAwait(false)).Offer;
-        }
-        catch (TransportProxyFault ex) when (ex.Code == "proxy-service-unavailable")
-        {
-            if (await _transportProxies.ResolveAsync(config, ct).ConfigureAwait(false) is null)
+            if (!_asking.Add(config))
             {
-                throw;
+                var current = _next.GetValueOrDefault(config);
+                _next[config] = (text, changed, ct, connectedOffer ?? current.ConnectedOffer, refreshed ?? current.Refreshed);
+                return;
             }
-
-            _note?.Invoke($"{config}: optional hello has no confined path; the selected proxy keeps its runtime validation", ex);
-            return kept?.Offer ?? ServerOffer.None;
         }
+
+        _ = Task.Run(() => WarmOneAsync(config, text, changed, true, ct, connectedOffer, refreshed));
     }
 
     /// <summary>
@@ -179,7 +172,7 @@ public sealed class ServerOffers
                 }
             }
 
-            _ = Task.Run(() => WarmOneAsync(config, text, changed));
+            _ = Task.Run(() => WarmOneAsync(config, text, changed, false, CancellationToken.None));
         }
     }
 
@@ -194,7 +187,7 @@ public sealed class ServerOffers
         var unasked = new List<(string Config, string? Text)>();
         foreach (var (config, text) in targets)
         {
-            if (ConfigServices.Target(text) is not null
+            if (ConfigServices.HelloTarget(text) is not null
                 && await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false) is not { Heard: true })
             {
                 unasked.Add((config, text));
@@ -224,7 +217,10 @@ public sealed class ServerOffers
         IEnumerable<(string Config, string? Text)> targets, Func<string, Task>? changed, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(targets);
-        var configurations = targets.DistinctBy(target => target.Config, StringComparer.Ordinal).ToArray();
+        var configurations = targets
+            .Where(target => !XrayLinkCodec.IsLink(target.Text))
+            .DistinctBy(target => target.Config, StringComparer.Ordinal)
+            .ToArray();
         if (!configurations.Any(target => target.Config == owner)
             || !await _transportProxies.HasConfigurationAsync(owner, ct).ConfigureAwait(false))
         {
@@ -240,8 +236,9 @@ public sealed class ServerOffers
                 try
                 {
                     var before = await OfferAsync(target.Config, target.Text, deadline.Token).ConfigureAwait(false);
-                    var (after, bound) = await AskBindingAsync(target.Config, target.Text, false, true, deadline.Token, manual: true).ConfigureAwait(false);
-                    if (changed is not null && (bound || !before.Settles(after)))
+                    var (after, bound) = await AskBindingAsync(target.Config, target.Text, true, deadline.Token, manual: true, received: Received).ConfigureAwait(false);
+                    if (changed is not null && (bound || !before.Settles(after)
+                        || ProbeOffer.ReadUploadAuthority(before) != ProbeOffer.ReadUploadAuthority(after)))
                     {
                         await changed(target.Config).ConfigureAwait(false);
                     }
@@ -331,12 +328,16 @@ public sealed class ServerOffers
         return (selected.Record.Proxy.Host, selected.Record.Proxy.Port);
     }
 
-    // Asks the server of a config, keeps what it said and binds the config to the subscription it names. Services
-    // that never answered are kept as silent, with the connects that waited for them counted; a question that gets
-    // no answer, or an answer of another kind short of a series or a refresh, leaves an answer kept before.
-    private async Task<(ServerOffer Offer, bool Bound)> AskBindingAsync(string config, string? text, bool waited, bool refresh, CancellationToken ct, bool manual = false)
+    private async Task<(ServerOffer Offer, bool Bound)> AskBindingAsync(
+        string config,
+        string? text,
+        bool refresh,
+        CancellationToken ct,
+        bool manual = false,
+        ServerOffer? connectedOffer = null,
+        Action<string>? received = null)
     {
-        if (ConfigServices.Target(text) is not { } point)
+        if (ConfigServices.HelloTarget(text) is not { } point)
         {
             if (manual)
             {
@@ -346,28 +347,40 @@ public sealed class ServerOffers
             return (ServerOffer.None, false);
         }
 
-        var kept = await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false);
-        var transport = await _store.GetConfigTransportAsync(config, ct).ConfigureAwait(false);
-        var asked = point with { TakesSignal = transport?.AllowSignal ?? true };
-        var state = await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false);
-        var selected = state.Selections.FirstOrDefault(one => one.Config == config);
-        var proxied = selected is not null ? (selected.Reference is not null || selected.Automatic) && selected.Enabled : transport?.UseWebSocket == true;
-        var inside = manual ? null : await InsideAsync(config, asked, kept, proxied, ct).ConfigureAwait(false);
-        if (!manual && proxied && inside is null && (selected?.Automatic == true || selected?.UserChosen != false))
+        var generation = ServerOfferStore.CacheGeneration(_store, config);
+        var (kept, linkedTargetChanged) = await ServerOfferStore.ReadBindingAsync(_store, config, point, ct).ConfigureAwait(false);
+        var reply = point switch
         {
-            throw new TransportProxyFault("proxy-service-unavailable");
+            ServiceTarget service => await AskTunnelAsync(config, text, service, kept, connectedOffer, manual, ct).ConfigureAwait(false),
+#if DEBUG
+            XrayHelloTarget xray => await XrayHello.AskAsync(xray, _note, ct).ConfigureAwait(false),
+#endif
+            _ => throw new InvalidOperationException()
+        };
+        ct.ThrowIfCancellationRequested();
+        if (!reply.Heard || reply.Offer is not { Ours: true })
+        {
+            if (manual)
+            {
+                throw new TransportProxyFault(reply.Fault.Length > 0 ? reply.Fault : reply.Heard ? "hello-bad-answer" : "hello-no-answer");
+            }
+
+            if (linkedTargetChanged)
+            {
+                return (ServerOffer.None, false);
+            }
         }
 
-        var reply = inside ?? await OutsideAsync(config, asked, kept, text, ct, manual).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        if (manual && (!reply.Heard || reply.Offer is not { Ours: true }))
+        using var writing = await ServerOfferStore.EnterCacheWriteAsync(_store, config, generation, ct).ConfigureAwait(false);
+        if (writing is null)
         {
-            throw new TransportProxyFault(reply.Fault.Length > 0 ? reply.Fault : reply.Heard ? "hello-bad-answer" : "hello-no-answer");
+            return (ServerOffer.None, false);
         }
+
         var now = _time.GetUtcNow();
         if (!reply.Heard)
         {
-            if (kept is { Heard: true })
+            if (kept is { Heard: true } || kept is not null && kept.Offer.Features.ContainsKey(LinkedNodes.Feature))
             {
                 await ServerOfferStore.KeepAsync(_store, config, point, kept with { Misses = kept.Misses + 1, Tried = now }, ct).ConfigureAwait(false);
                 if (kept.Misses == 0)
@@ -378,8 +391,7 @@ public sealed class ServerOffers
                 return (kept.Offer, false);
             }
 
-            var waits = (kept?.Waits ?? 0) + (waited ? 1 : 0);
-            await ServerOfferStore.WriteAsync(_store, config, point, ServerOffer.None, _time.GetUtcNow(), false, waits, ct).ConfigureAwait(false);
+            await ServerOfferStore.WriteAsync(_store, config, point, ServerOffer.None, now, false, 0, ct).ConfigureAwait(false);
             if (kept is null)
             {
                 _note?.Invoke($"{config}: the services at {point} did not answer; they are asked again before the next connects", null);
@@ -401,7 +413,15 @@ public sealed class ServerOffers
             return (kept.Offer, false);
         }
 
-        var proxies = offer.Ours && await KeepProxiesAsync(config, text, point, offer, ct).ConfigureAwait(false);
+        if (offer.Ours && point is ServiceTarget linked && (offer.Features.ContainsKey(LinkedNodes.Feature) || kept?.Offer.Features.ContainsKey(LinkedNodes.Feature) == true))
+        {
+            var latest = await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false);
+            var key = Curve25519.IsKey(linked.PrivateKey) ? Curve25519.PublicOf(linked.PrivateKey) : string.Empty;
+            offer = LinkedNodes.Reconcile(offer, latest?.Offer, linked, now, key);
+        }
+
+        var proxies = offer.Ours && point is ServiceTarget publisher
+            && await KeepProxiesAsync(config, text, publisher, offer, ct).ConfigureAwait(false);
         if (manual && (await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false)).Publications
             .FirstOrDefault(one => one.Publisher == config && one.Slot == "catalog") is { Error.Length: > 0 } rejected)
         {
@@ -409,6 +429,11 @@ public sealed class ServerOffers
         }
 
         await ServerOfferStore.WriteAsync(_store, config, point, offer, now, ct).ConfigureAwait(false);
+        if (offer.Ours)
+        {
+            received?.Invoke(config);
+        }
+
         if (offer.Ours != (kept?.Offer.Ours ?? false))
         {
             _note?.Invoke(offer.Ours
@@ -426,7 +451,57 @@ public sealed class ServerOffers
                 : $"{config}: the server allows any routing list again", null);
         }
 
-        return (offer, bound || listed || limited || proxies);
+        var settings = point is not ServiceTarget && kept is not null && !SameFeatures(kept.Offer, offer);
+        return (offer, bound || listed || limited || proxies || settings);
+    }
+
+    private static bool SameFeatures(ServerOffer before, ServerOffer after)
+    {
+        if (before.Features.Count != after.Features.Count)
+        {
+            return false;
+        }
+
+        foreach (var (name, value) in before.Features)
+        {
+            if (!after.Features.TryGetValue(name, out var other) || !System.Text.Json.JsonElement.DeepEquals(value, other))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private async Task<HelloReply> AskTunnelAsync(
+        string config,
+        string? text,
+        ServiceTarget point,
+        KeptOffer? kept,
+        ServerOffer? connectedOffer,
+        bool manual,
+        CancellationToken ct)
+    {
+        var transport = await _store.GetConfigTransportAsync(config, ct).ConfigureAwait(false);
+        var asked = point with { TakesSignal = transport?.AllowSignal ?? true };
+        var state = await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false);
+        var selected = state.Selections.FirstOrDefault(one => one.Config == config);
+        var proxied = selected is not null ? (selected.Reference is not null || selected.Automatic) && selected.Enabled : transport?.UseWebSocket == true;
+        var previous = kept?.Offer ?? connectedOffer;
+        var inside = manual ? null : await InsideAsync(config, asked, previous, text, proxied, ct).ConfigureAwait(false);
+        if (!manual && proxied && inside is null && _carried?.Invoke(config) == true && _askConfined is { } confined)
+        {
+            var carried = await confined(config, asked with { InsideTunnel = true }, ct).ConfigureAwait(false);
+            inside = carried.Offer is { Ours: true } ? carried
+                : await AtRunningProxyAsync(config, asked, transport?.ServicesPort ?? 0, ct).ConfigureAwait(false);
+        }
+
+        if (!manual && proxied && inside is null && (selected?.Automatic == true || selected?.UserChosen != false))
+        {
+            throw new TransportProxyFault("proxy-service-unavailable");
+        }
+
+        return inside ?? await OutsideAsync(config, asked, kept, text, ct, manual).ConfigureAwait(false);
     }
 
     // Updates the verified proxy catalog.
@@ -443,16 +518,43 @@ public sealed class ServerOffers
         return changed || before != (await _store.GetTransportProxyStateAsync(ct).ConfigureAwait(false)).Revision;
     }
 
-    // Asks the server inside the tunnel, while the tunnel of the config carries and the server named where it answers
-    // there; null when no server of ours answered there, so the question goes past the tunnel.
-    private async Task<HelloReply?> InsideAsync(string config, ServiceTarget point, KeptOffer? kept, bool proxied, CancellationToken ct)
+    // Asks the service through the connected tunnel.
+    private async Task<HelloReply?> InsideAsync(
+        string config,
+        ServiceTarget point,
+        ServerOffer? offer,
+        string? text,
+        bool proxied,
+        CancellationToken ct)
     {
-        if (kept is null || _carried?.Invoke(config) != true)
+        if (_carried?.Invoke(config) != true)
         {
             return null;
         }
 
-        var origin = kept.Offer.Inside() is { Length: > 0 } plain ? plain : kept.Offer.ServicesInside();
+        var origin = offer?.Inside() is { Length: > 0 } plain ? plain : offer?.ServicesInside() ?? string.Empty;
+        if (origin.Length == 0 && proxied && text is not null && _insidePath is not null && _askConfined is not null)
+        {
+            foreach (var gateway in ConfiguredGateways(text))
+            {
+                if (!await _insidePath(config, gateway, ct).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                var host = gateway.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{gateway}]" : gateway.ToString();
+                var endpoint = string.Create(CultureInfo.InvariantCulture, $"http://{host}:{point.Port}");
+                var target = point with { Origin = endpoint, InsideTunnel = true };
+                var answer = await _askConfined(config, target, ct).ConfigureAwait(false);
+                if (answer.Offer is { Ours: true })
+                {
+                    return answer;
+                }
+            }
+
+            return null;
+        }
+
         if (origin.Length == 0 || proxied && (_insidePath is null || _askConfined is null
             || !Uri.TryCreate(origin, UriKind.Absolute, out var uri)
             || !IPAddress.TryParse(uri.Host.Trim('[', ']'), out var address)
@@ -465,6 +567,52 @@ public sealed class ServerOffers
         var reply = proxied
             ? await _askConfined!(config, inside, ct).ConfigureAwait(false)
             : await _askInside(inside, ct).ConfigureAwait(false);
+
+        return reply.Offer is { Ours: true } ? reply : null;
+    }
+
+    // Selects private tunnel gateways listed as DNS servers in the profile.
+    private static IEnumerable<IPAddress> ConfiguredGateways(string text)
+    {
+        var addresses = WgConfigEditor.GetAddresses(text);
+        var allowed = WgConfigEditor.GetAllowedIps(text);
+        var ranges = TunnelInbound.Ranges(addresses, allowed, false);
+        var hosts = TunnelInbound.Hosts(ranges);
+        var own = TunnelInbound.Hosts(addresses);
+        var dns = WgConfigEditor.GetDns(text);
+        var reachable = PrivateNetworks.Reachable(text);
+        var servers = PrivateNetworks.InsideLocal(dns, reachable);
+        foreach (var server in servers)
+        {
+            if (!IPAddress.TryParse(server, out var address))
+            {
+                continue;
+            }
+
+            var ip = address.ToString();
+            if (hosts.Contains(ip) && !own.Contains(ip))
+            {
+                yield return address;
+            }
+        }
+    }
+
+    private async Task<HelloReply?> AtRunningProxyAsync(string config, ServiceTarget point, int servicesPort, CancellationToken ct)
+    {
+        var port = servicesPort > 0 ? servicesPort : point.Port;
+        if (_runningProxy?.Invoke(config) is not { Front: { Transport: "websocket" } front } running
+            || running.ServerKey != point.ServerKey || front.Port != port
+            || ProxyTargetRules.NormalizeHost(point.Host) is not { } host || ProxyTargetRules.NormalizeHost(front.Host) != host)
+        {
+            return null;
+        }
+
+        var target = point with { Port = port };
+        var reply = await _askManual(target, ct).ConfigureAwait(false);
+        if (reply.Offer is not { Ours: true })
+        {
+            _note?.Invoke($"{config}: hello at the active WebSocket service failed ({reply.Fault})", null);
+        }
 
         return reply.Offer is { Ours: true } ? reply : null;
     }
@@ -636,39 +784,83 @@ public sealed class ServerOffers
         return now - kept.Tried >= pause;
     }
 
-    // Asks one server in the background and lets the next question to it through.
-    private async Task WarmOneAsync(string config, string? text, Func<string, Task>? changed)
+    private async Task WarmOneAsync(string config, string? text, Func<string, Task>? changed, bool fresh, CancellationToken ct,
+        ServerOffer? connectedOffer = null, Func<Task>? refreshed = null)
     {
-        try
+        while (true)
         {
-            await AskOneAsync(config, text, changed, false, CancellationToken.None).ConfigureAwait(false);
-        }
-        finally
-        {
+            await AskOneAsync(config, text, changed, false, ct, fresh, connectedOffer, refreshed).ConfigureAwait(false);
             lock (_lock)
             {
-                _asking.Remove(config);
+                if (!_next.Remove(config, out var next))
+                {
+                    _asking.Remove(config);
+                    return;
+                }
+
+                (text, changed, ct, connectedOffer, refreshed) = next;
+                fresh = true;
             }
         }
     }
 
     // Asks one server and names the config when what it settles or the subscription it names changed; a server of
     // ours is let be behind the connects while its answer stands.
-    private async Task AskOneAsync(string config, string? text, Func<string, Task>? changed, bool refresh, CancellationToken ct)
+    private async Task AskOneAsync(string config, string? text, Func<string, Task>? changed, bool refresh, CancellationToken ct, bool fresh = false, ServerOffer? connectedOffer = null,
+        Func<Task>? refreshed = null)
     {
         try
         {
-            if (!refresh && await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false) is { Offer.Ours: true } kept && !Due(kept))
+            ct.ThrowIfCancellationRequested();
+            if (!fresh && !refresh && await ServerOfferStore.KeptAsync(_store, config, text, ct).ConfigureAwait(false) is { Offer.Ours: true } kept && !Due(kept))
             {
                 return;
             }
 
+            var generation = ServerOfferStore.CacheGeneration(_store, config);
             var before = await OfferAsync(config, text, ct).ConfigureAwait(false);
-            var (after, bound) = await AskBindingAsync(config, text, false, refresh, ct).ConfigureAwait(false);
-            if (changed is not null && (bound || !before.Settles(after)))
+            var received = false;
+            var (after, bound) = await AskBindingAsync(config, text, refresh, ct, connectedOffer: connectedOffer,
+                received: _ => received = true).ConfigureAwait(false);
+            if (generation != ServerOfferStore.CacheGeneration(_store, config))
+            {
+                return;
+            }
+
+            var routingChanged = before.RoutingRevision.Length > 0 && after.RoutingRevision.Length > 0
+                && !string.Equals(before.RoutingRevision, after.RoutingRevision, StringComparison.Ordinal);
+            var revision = after.Subscription()?.ConfigurationRevision;
+            var configChanged = revision is { Length: > 0 }
+                && !string.Equals(before.Subscription()?.ConfigurationRevision, revision, StringComparison.Ordinal);
+            if (changed is not null && (bound || !before.Settles(after) || routingChanged || configChanged
+                || ProbeOffer.ReadUploadAuthority(before) != ProbeOffer.ReadUploadAuthority(after)))
             {
                 await changed(config).ConfigureAwait(false);
             }
+
+            if (refreshed is not null)
+            {
+                await refreshed().ConfigureAwait(false);
+            }
+
+            if (routingChanged && ConfigServices.HelloTarget(text) is { } point)
+            {
+                var now = _time.GetUtcNow();
+                var keptFresh = await ServerOfferStore.ResetIfCurrentAsync(_store, config, generation, ct,
+                    token => ServerOfferStore.WriteAsync(_store, config, point, after, now, token)).ConfigureAwait(false);
+                if (!keptFresh)
+                {
+                    return;
+                }
+            }
+
+            if (received)
+            {
+                Received?.Invoke(config);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {

@@ -19,6 +19,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
 
     private readonly ConnectionGate _gate = new();
 
+    public event Action? SubscriptionsChanged;
+
     private Ipv6Mode? LegacyIpv6Mode => legacyIpv6Auto ? Ipv6Mode.Auto : null;
 
     private const int SchemaVersion = 1;
@@ -335,6 +337,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             await AddColumnAsync(connection, schema, "config_transport", "use_ipv6", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
             await AddColumnAsync(connection, schema, "config_transport", "ipv6_mode", "INTEGER", ct).ConfigureAwait(false);
 
+            await AddColumnAsync(connection, schema, "config_transport", "client_choices", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+
             if (LegacyIpv6Mode is { } legacyMode)
             {
                 var ipv6Command = connection.CreateCommand();
@@ -409,6 +413,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             // the server gave it, a local one an id of its own.
             await AddColumnAsync(connection, schema, "routing_lists", "uid", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
             await FreeRoutingListNamesAsync(connection, ct).ConfigureAwait(false);
+            await EnsureRoutingListTotalsAsync(connection, ct).ConfigureAwait(false);
             await ExecuteAsync(
                 connection,
                 """
@@ -426,11 +431,16 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
 
             // Why the server of a config keeps the subscription off.
             await AddColumnAsync(connection, schema, "subscriptions", "fault", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
+            await AddColumnAsync(connection, schema, "subscriptions", "linked_applied_at", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
             await AddColumnAsync(connection, schema, "subscriptions", "fault_detail", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
 
             // Whether the server keeps a list read-only, and the configuration whose server last handed the list out.
             await AddColumnAsync(connection, schema, "routing_list_origins", "read_only", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
             await AddColumnAsync(connection, schema, "routing_list_origins", "config", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
+
+            await AddColumnAsync(connection, schema, "geo_sources", "default_key", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
+            await AddColumnAsync(connection, schema, "geo_sources", "pin", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
+            await AddColumnAsync(connection, schema, "geo_sources", "expected_sha256", "TEXT NOT NULL DEFAULT ''", ct).ConfigureAwait(false);
 
             await DropProfilesAsync(connection, ct).ConfigureAwait(false);
 
@@ -438,6 +448,46 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
 
             await SetUserVersionAsync(connection, ct).ConfigureAwait(false);
         }
+    }
+
+    // Keep catalogue reads off the materialized JSON pages.
+    private static Task EnsureRoutingListTotalsAsync(SqliteConnection connection, CancellationToken ct)
+    {
+        const string totals = """
+            INSERT OR REPLACE INTO routing_list_totals (list_id, route_count, domain_count)
+            SELECT id,
+                   CASE WHEN json_valid(routes_json) THEN json_array_length(routes_json) ELSE 0 END
+                 + CASE WHEN json_valid(direct_routes_json) THEN json_array_length(direct_routes_json) ELSE 0 END
+                 + CASE WHEN json_valid(block_routes_json) THEN json_array_length(block_routes_json) ELSE 0 END,
+                   CASE WHEN json_valid(domains_json) THEN json_array_length(domains_json) ELSE 0 END
+                 + CASE WHEN json_valid(direct_domains_json) THEN json_array_length(direct_domains_json) ELSE 0 END
+                 + CASE WHEN json_valid(block_domains_json) THEN json_array_length(block_domains_json) ELSE 0 END
+            FROM routing_lists
+            """;
+        const string schema = $"""
+            CREATE INDEX IF NOT EXISTS routing_lists_catalog ON routing_lists (sort_order, name, id);
+            CREATE TABLE IF NOT EXISTS routing_list_totals (
+                list_id      INTEGER PRIMARY KEY,
+                route_count  INTEGER NOT NULL,
+                domain_count INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS routing_list_totals_insert AFTER INSERT ON routing_lists
+            BEGIN
+                {totals} WHERE id = NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS routing_list_totals_update
+            AFTER UPDATE OF routes_json, domains_json, direct_routes_json, direct_domains_json,
+                            block_routes_json, block_domains_json ON routing_lists
+            BEGIN
+                {totals} WHERE id = NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS routing_list_totals_delete AFTER DELETE ON routing_lists
+            BEGIN
+                DELETE FROM routing_list_totals WHERE list_id = OLD.id;
+            END;
+            {totals} WHERE NOT EXISTS (SELECT 1 FROM routing_list_totals t WHERE t.list_id = routing_lists.id);
+            """;
+        return ExecuteAsync(connection, schema, ct);
     }
 
     private static async Task MigrateRoutingSelectionsAsync(SqliteConnection connection, CancellationToken ct)
@@ -1102,7 +1152,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             var command = connection.CreateCommand();
             await using (command.ConfigureAwait(false))
             {
-                command.CommandText = "SELECT use_ws, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, ws_host, ws_port, allow_signal, hold_traffic, services_port, ipv6_mode FROM config_transport WHERE name = $name;";
+                command.CommandText = "SELECT use_ws, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, ws_host, ws_port, allow_signal, hold_traffic, services_port, ipv6_mode, client_choices FROM config_transport WHERE name = $name;";
                 command.Parameters.AddWithValue("$name", name);
 
                 var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -1113,7 +1163,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                         return null;
                     }
 
-                    return new ConfigTransport(name, reader.GetInt32(0) != 0, reader.GetInt32(1), reader.GetInt32(2) != 0, MtuModes.From(reader.GetInt32(3)), reader.GetInt32(4) != 0, reader.GetInt32(5) != 0, reader.GetInt32(6) != 0, reader.GetInt32(7) != 0, reader.GetString(8), reader.GetInt32(9), reader.GetInt32(10) != 0, reader.GetInt32(11) != 0) { ServicesPort = reader.GetInt32(12), Ipv6Mode = reader.IsDBNull(13) ? LegacyIpv6Mode : Enum.IsDefined((Ipv6Mode)reader.GetInt32(13)) ? (Ipv6Mode)reader.GetInt32(13) : Ipv6Mode.Off };
+                    return new ConfigTransport(name, reader.GetInt32(0) != 0, reader.GetInt32(1), reader.GetInt32(2) != 0, MtuModes.From(reader.GetInt32(3)), reader.GetInt32(4) != 0, reader.GetInt32(5) != 0, reader.GetInt32(6) != 0, reader.GetInt32(7) != 0, reader.GetString(8), reader.GetInt32(9), reader.GetInt32(10) != 0, reader.GetInt32(11) != 0) { Choices = (ProfileChoice)reader.GetInt32(14), ServicesPort = reader.GetInt32(12), Ipv6Mode = reader.IsDBNull(13) ? LegacyIpv6Mode : Enum.IsDefined((Ipv6Mode)reader.GetInt32(13)) ? (Ipv6Mode)reader.GetInt32(13) : Ipv6Mode.Off };
                 }
             }
         }
@@ -1132,8 +1182,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             {
                 command.CommandText =
                     """
-                    INSERT INTO config_transport (name, use_ws, ws_host, ws_port, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, allow_signal, hold_traffic, services_port, ipv6_mode, updated_at)
-                    VALUES ($name, $use, $host, $port, $mtu, $v6, $mode, $router, $inbound, $network, $routing, $signal, $hold, $services, $ipv6mode, $updated)
+                    INSERT INTO config_transport (name, use_ws, ws_host, ws_port, mtu, use_ipv6, mtu_mode, use_router, allow_inbound, inbound_network, use_routing, allow_signal, hold_traffic, services_port, ipv6_mode, client_choices, updated_at)
+                    VALUES ($name, $use, $host, $port, $mtu, $v6, $mode, $router, $inbound, $network, $routing, $signal, $hold, $services, $ipv6mode, $choices, $updated)
                     ON CONFLICT(name) DO UPDATE SET
                         use_ws     = excluded.use_ws,
                         ws_host    = excluded.ws_host,
@@ -1149,6 +1199,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                         hold_traffic = excluded.hold_traffic,
                         services_port = excluded.services_port,
                         ipv6_mode = excluded.ipv6_mode,
+                        client_choices = excluded.client_choices,
                         updated_at = excluded.updated_at;
                     """;
                 command.Parameters.AddWithValue("$name", transport.Name);
@@ -1165,6 +1216,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 command.Parameters.AddWithValue("$signal", transport.AllowSignal ? 1 : 0);
                 command.Parameters.AddWithValue("$hold", transport.HoldTraffic ? 1 : 0);
                 command.Parameters.AddWithValue("$services", transport.ServicesPort);
+                var choices = (int)transport.Choices;
+                command.Parameters.AddWithValue("$choices", choices);
                 command.Parameters.AddWithValue("$ipv6mode", (transport.Ipv6Mode ?? LegacyIpv6Mode) is { } ipv6Mode ? (object)(int)ipv6Mode : DBNull.Value);
                 command.Parameters.AddWithValue("$updated", Timestamp());
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -1353,18 +1406,24 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             {
                 command.CommandText =
                     """
-                    INSERT INTO geo_sources (name, kind, url, position, updated_at)
-                    VALUES ($name, $kind, $url, $position, $updated)
+                    INSERT INTO geo_sources (name, kind, url, position, updated_at, default_key, pin, expected_sha256)
+                    VALUES ($name, $kind, $url, $position, $updated, $default, $pin, $expected)
                     ON CONFLICT(name) DO UPDATE SET
-                        kind       = excluded.kind,
-                        url        = excluded.url,
-                        position   = excluded.position,
-                        updated_at = excluded.updated_at;
+                        kind        = excluded.kind,
+                        url         = excluded.url,
+                        position    = excluded.position,
+                        updated_at  = excluded.updated_at,
+                        default_key = excluded.default_key,
+                        pin         = excluded.pin,
+                        expected_sha256 = excluded.expected_sha256;
                     """;
                 command.Parameters.AddWithValue("$name", source.Name);
                 command.Parameters.AddWithValue("$kind", source.Kind);
                 command.Parameters.AddWithValue("$url", source.Url);
                 command.Parameters.AddWithValue("$position", source.Position);
+                command.Parameters.AddWithValue("$default", source.DefaultKey);
+                command.Parameters.AddWithValue("$pin", source.Pin);
+                command.Parameters.AddWithValue("$expected", source.ExpectedSha256);
                 command.Parameters.AddWithValue("$updated", Timestamp());
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -1384,14 +1443,14 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             var command = connection.CreateCommand();
             await using (command.ConfigureAwait(false))
             {
-                command.CommandText = "SELECT name, kind, url, position FROM geo_sources ORDER BY position;";
+                command.CommandText = "SELECT name, kind, url, position, default_key, pin, expected_sha256 FROM geo_sources ORDER BY position, id;";
 
                 var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 await using (reader.ConfigureAwait(false))
                 {
                     while (await reader.ReadAsync(ct).ConfigureAwait(false))
                     {
-                        sources.Add(new GeoSource(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3)));
+                        sources.Add(new GeoSource(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetString(6)));
                     }
                 }
             }
@@ -1434,7 +1493,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 command.CommandText =
                     """
                     SELECT name, url, title, interval_hours, upload, download, total, expires_at, checked_at, last_error,
-                           revision, offered, pin, from_hello, fault, fault_detail
+                           revision, offered, pin, from_hello, fault, fault_detail, linked_applied_at
                     FROM subscriptions
                     ORDER BY name;
                     """;
@@ -1460,7 +1519,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                             reader.GetString(12),
                             reader.GetInt64(13) != 0,
                             reader.GetString(14),
-                            reader.GetString(15)));
+                            reader.GetString(15),
+                            ReadMoment(reader.GetString(16))));
                     }
                 }
             }
@@ -1482,8 +1542,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             {
                 command.CommandText =
                     """
-                    INSERT INTO subscriptions (name, url, title, interval_hours, upload, download, total, expires_at, checked_at, last_error, revision, offered, pin, from_hello, fault, fault_detail, created_at, updated_at)
-                    VALUES ($name, $url, $title, $interval, $upload, $download, $total, $expires, $checked, $error, $revision, $offered, $pin, $hello, $fault, $faultDetail, $updated, $updated)
+                    INSERT INTO subscriptions (name, url, title, interval_hours, upload, download, total, expires_at, checked_at, last_error, revision, offered, pin, from_hello, fault, fault_detail, linked_applied_at, created_at, updated_at)
+                    VALUES ($name, $url, $title, $interval, $upload, $download, $total, $expires, $checked, $error, $revision, $offered, $pin, $hello, $fault, $faultDetail, $applied, $updated, $updated)
                     ON CONFLICT(name) DO UPDATE SET
                         url            = excluded.url,
                         title          = excluded.title,
@@ -1500,6 +1560,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                         from_hello     = excluded.from_hello,
                         fault          = excluded.fault,
                         fault_detail   = excluded.fault_detail,
+                        linked_applied_at = excluded.linked_applied_at,
                         updated_at     = excluded.updated_at;
                     """;
                 command.Parameters.AddWithValue("$name", subscription.Name);
@@ -1510,6 +1571,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 command.Parameters.AddWithValue("$download", subscription.Download);
                 command.Parameters.AddWithValue("$total", subscription.Total);
                 command.Parameters.AddWithValue("$expires", WriteMoment(subscription.Expires));
+                var applied = WriteMoment(subscription.LinkedAppliedAt);
+                command.Parameters.AddWithValue("$applied", applied);
                 command.Parameters.AddWithValue("$checked", WriteMoment(subscription.CheckedAt));
                 command.Parameters.AddWithValue("$error", subscription.LastError);
                 command.Parameters.AddWithValue("$revision", subscription.Revision);
@@ -1522,6 +1585,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
+
+        SubscriptionsChanged?.Invoke();
     }
 
     /// <inheritdoc/>
@@ -1545,6 +1610,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
+
+        SubscriptionsChanged?.Invoke();
     }
 
     /// <inheritdoc/>
@@ -1614,6 +1681,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
+
+        SubscriptionsChanged?.Invoke();
     }
 
     /// <inheritdoc/>
@@ -1633,6 +1702,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
+
+        SubscriptionsChanged?.Invoke();
     }
 
     /// <inheritdoc/>
@@ -1653,12 +1724,30 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
+
+        SubscriptionsChanged?.Invoke();
     }
 
     /// <inheritdoc/>
-    public async Task SaveDomainResolutionAsync(string tunnel, DomainResolution resolution, long listId, CancellationToken ct = default)
+    public Task SaveDomainResolutionAsync(
+        string tunnel,
+        DomainResolution resolution,
+        long listId,
+        CancellationToken ct = default)
     {
-        var timestamp = Timestamp();
+        var time = resolution.ResolvedAt ?? DateTimeOffset.UtcNow;
+        var addresses = resolution.Ips.Select(ip => (ip, time)).ToArray();
+        return SaveRoutingAnswersAsync(tunnel, resolution.Domain, addresses, listId, ct);
+    }
+
+    /// <inheritdoc />
+    public async Task SaveRoutingAnswersAsync(
+        string tunnel,
+        string domain,
+        IReadOnlyList<(string Ip, DateTimeOffset ResolvedAt)> addresses,
+        long listId,
+        CancellationToken ct = default)
+    {
         var lease = await LeaseAsync(ct).ConfigureAwait(false);
         await using (lease.ConfigureAwait(false))
         {
@@ -1673,12 +1762,14 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                     delete.Transaction = transaction;
                     delete.CommandText = "DELETE FROM domain_ips WHERE tunnel = $tunnel AND domain = $domain;";
                     delete.Parameters.AddWithValue("$tunnel", tunnel);
-                    delete.Parameters.AddWithValue("$domain", resolution.Domain);
+                    delete.Parameters.AddWithValue("$domain", domain);
                     await delete.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                foreach (var ip in resolution.Ips)
+                foreach (var (ip, resolvedAt) in addresses)
                 {
+                    var utc = resolvedAt.ToUniversalTime();
+                    var timestamp = utc.ToString("O", CultureInfo.InvariantCulture);
                     var insert = connection.CreateCommand();
                     await using (insert.ConfigureAwait(false))
                     {
@@ -1690,7 +1781,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                             """;
                         insert.Parameters.AddWithValue("$tunnel", tunnel);
                         insert.Parameters.AddWithValue("$list", listId);
-                        insert.Parameters.AddWithValue("$domain", resolution.Domain);
+                        insert.Parameters.AddWithValue("$domain", domain);
                         insert.Parameters.AddWithValue("$ip", ip);
                         insert.Parameters.AddWithValue("$updated", timestamp);
                         await insert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -1807,7 +1898,24 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<DomainResolution>> ListDomainResolutionsAsync(string tunnel, CancellationToken ct = default)
+    public Task<IReadOnlyList<DomainResolution>> ListDomainResolutionsAsync(string tunnel, CancellationToken ct = default)
+    {
+        return ReadDomainResolutionsAsync(tunnel, null, ct);
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<DomainResolution>> ListRoutingAnswersAsync(
+        string tunnel,
+        long listId,
+        CancellationToken ct = default)
+    {
+        return ReadDomainResolutionsAsync(tunnel, listId, ct);
+    }
+
+    private async Task<IReadOnlyList<DomainResolution>> ReadDomainResolutionsAsync(
+        string tunnel,
+        long? listId,
+        CancellationToken ct)
     {
         var resolutions = new List<DomainResolution>();
 
@@ -1820,42 +1928,58 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
             await using (command.ConfigureAwait(false))
             {
                 // DISTINCT (domain, ip) across list ids: one /32 per domain even if several lists cache it.
-                command.CommandText = "SELECT domain, ip, MAX(updated_at) FROM domain_ips WHERE tunnel = $tunnel GROUP BY domain, ip ORDER BY domain, ip;";
+                command.CommandText = """
+                    SELECT domain, ip, MAX(updated_at) FROM domain_ips
+                    WHERE tunnel = $tunnel AND ($list IS NULL OR list_id = $list)
+                    GROUP BY domain, ip
+                    ORDER BY domain,
+                             CASE WHEN $list IS NOT NULL THEN instr(ip, ':') > 0 END,
+                             CASE WHEN $list IS NOT NULL THEN MAX(updated_at) END, ip;
+                    """;
+                var filter = (object?)listId ?? DBNull.Value;
+                command.Parameters.AddWithValue("$list", filter);
                 command.Parameters.AddWithValue("$tunnel", tunnel);
 
                 var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 await using (reader.ConfigureAwait(false))
                 {
-                    string? currentDomain = null;
+                    var currentDomain = default(string);
                     var currentIps = new List<string>();
-                    DateTimeOffset? currentResolvedAt = null;
+                    var currentResolvedAt = default(DateTimeOffset?);
+                    var currentIpv6 = false;
                     while (await reader.ReadAsync(ct).ConfigureAwait(false))
                     {
                         var domain = reader.GetString(0);
-                        if (domain != currentDomain)
+                        var ip = reader.GetString(1);
+                        var timestamp = reader.GetString(2);
+                        var resolvedAt = DateTimeOffset.Parse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+                        var ipv6 = ip.Contains(':');
+                        var separate = listId.HasValue && (ipv6 != currentIpv6 || resolvedAt != currentResolvedAt);
+                        if (domain != currentDomain || separate)
                         {
                             if (currentDomain is not null)
                             {
-                                resolutions.Add(new DomainResolution(currentDomain, currentIps, currentResolvedAt));
+                                var answer = new DomainResolution(currentDomain, currentIps, currentResolvedAt);
+                                resolutions.Add(answer);
                             }
 
                             currentDomain = domain;
                             currentIps = [];
-                            currentResolvedAt = null;
+                            currentResolvedAt = resolvedAt;
+                            currentIpv6 = ipv6;
                         }
 
-                        currentIps.Add(reader.GetString(1));
-                        // Resolved-at is the freshest write across the domain's IP rows.
-                        var rowResolvedAt = DateTimeOffset.Parse(reader.GetString(2), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-                        if (currentResolvedAt is null || rowResolvedAt > currentResolvedAt)
+                        currentIps.Add(ip);
+                        if (resolvedAt > currentResolvedAt)
                         {
-                            currentResolvedAt = rowResolvedAt;
+                            currentResolvedAt = resolvedAt;
                         }
                     }
 
                     if (currentDomain is not null)
                     {
-                        resolutions.Add(new DomainResolution(currentDomain, currentIps, currentResolvedAt));
+                        var answer = new DomainResolution(currentDomain, currentIps, currentResolvedAt);
+                        resolutions.Add(answer);
                     }
                 }
             }
@@ -2133,6 +2257,23 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                 command.Parameters.AddWithValue("$key", key);
                 command.Parameters.AddWithValue("$value", value);
                 command.Parameters.AddWithValue("$updated", Timestamp());
+                await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task ClearServerCacheAsync(string name, CancellationToken ct = default)
+    {
+        var lease = await LeaseAsync(ct).ConfigureAwait(false);
+        await using (lease.ConfigureAwait(false))
+        {
+            var command = lease.Connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = "DELETE FROM settings WHERE key IN ($offer, $address);";
+                command.Parameters.AddWithValue("$offer", ServerOfferStore.Key(name));
+                command.Parameters.AddWithValue("$address", ServerOfferStore.EndpointKey(name));
                 await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
@@ -2635,6 +2776,66 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
     }
 
     /// <inheritdoc/>
+    public async Task<bool> TryUpdateRoutingBucketsAsync(
+        RoutingListStamp expected,
+        RoutingList materialized,
+        CancellationToken ct = default)
+    {
+        var lease = await LeaseAsync(ct).ConfigureAwait(false);
+        await using var release = lease.ConfigureAwait(false);
+        var connection = lease.Connection;
+        var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using var releaseTransaction = transaction.ConfigureAwait(false);
+        var head = await ReadRoutingListHeadAsync(connection, expected.Id, ct, transaction).ConfigureAwait(false);
+        if (head is null || head.Value.Name != expected.Name || head.Value.Generation != expected.Generation)
+        {
+            return false;
+        }
+
+        var rules = await ReadRoutingListRulesAsync(connection, expected.Id, ct, transaction).ConfigureAwait(false);
+        if (!rules.SequenceEqual(expected.Rules))
+        {
+            return false;
+        }
+
+        var routes = JsonSerializer.Serialize(materialized.Routes);
+        var domains = JsonSerializer.Serialize(materialized.Domains);
+        var directRoutes = JsonSerializer.Serialize(materialized.DirectRoutes);
+        var directDomains = JsonSerializer.Serialize(materialized.DirectDomains);
+        var blockRoutes = JsonSerializer.Serialize(materialized.BlockRoutes);
+        var blockDomains = JsonSerializer.Serialize(materialized.BlockDomains);
+        var timestamp = Timestamp();
+        var command = connection.CreateCommand();
+        await using var releaseCommand = command.ConfigureAwait(false);
+        command.Transaction = transaction;
+        command.CommandText =
+            """
+            UPDATE routing_lists
+            SET routes_json = $routes, domains_json = $domains,
+                direct_routes_json = $directRoutes, direct_domains_json = $directDomains,
+                block_routes_json = $blockRoutes, block_domains_json = $blockDomains,
+                exclude_routes_json = '[]', exclude_domains_json = '[]',
+                generation = generation + 1, updated_at = $updated
+            WHERE id = $id AND (
+                routes_json <> $routes OR domains_json <> $domains
+                OR direct_routes_json <> $directRoutes OR direct_domains_json <> $directDomains
+                OR block_routes_json <> $blockRoutes OR block_domains_json <> $blockDomains
+                OR exclude_routes_json <> '[]' OR exclude_domains_json <> '[]');
+            """;
+        command.Parameters.AddWithValue("$routes", routes);
+        command.Parameters.AddWithValue("$domains", domains);
+        command.Parameters.AddWithValue("$directRoutes", directRoutes);
+        command.Parameters.AddWithValue("$directDomains", directDomains);
+        command.Parameters.AddWithValue("$blockRoutes", blockRoutes);
+        command.Parameters.AddWithValue("$blockDomains", blockDomains);
+        command.Parameters.AddWithValue("$updated", timestamp);
+        command.Parameters.AddWithValue("$id", expected.Id);
+        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <inheritdoc/>
     public async Task<RoutingList?> GetRoutingListAsync(long id, CancellationToken ct = default)
     {
         var lease = await LeaseAsync(ct).ConfigureAwait(false);
@@ -2685,11 +2886,16 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
     }
 
     // Reads a list's name and generation, leaving the materialized columns alone.
-    private static async Task<(string Name, long Generation)?> ReadRoutingListHeadAsync(SqliteConnection connection, long id, CancellationToken ct)
+    private static async Task<(string Name, long Generation)?> ReadRoutingListHeadAsync(
+        SqliteConnection connection,
+        long id,
+        CancellationToken ct,
+        SqliteTransaction? transaction = null)
     {
         var command = connection.CreateCommand();
         await using (command.ConfigureAwait(false))
         {
+            command.Transaction = transaction;
             command.CommandText = "SELECT name, generation FROM routing_lists WHERE id = $id;";
             command.Parameters.AddWithValue("$id", id);
             var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -2767,12 +2973,7 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                     """
                     SELECT rl.id, rl.name,
                            (SELECT COUNT(*) FROM routing_list_rules r WHERE r.list_id = rl.id),
-                           COALESCE(json_array_length(NULLIF(rl.routes_json, '')), 0)
-                             + COALESCE(json_array_length(NULLIF(rl.direct_routes_json, '')), 0)
-                             + COALESCE(json_array_length(NULLIF(rl.block_routes_json, '')), 0),
-                           COALESCE(json_array_length(NULLIF(rl.domains_json, '')), 0)
-                             + COALESCE(json_array_length(NULLIF(rl.direct_domains_json, '')), 0)
-                             + COALESCE(json_array_length(NULLIF(rl.block_domains_json, '')), 0),
+                           totals.route_count, totals.domain_count,
                            (SELECT COUNT(*) FROM routing_list_rules r WHERE r.list_id = rl.id AND r.role = 'Proxy'),
                            (SELECT COUNT(*) FROM routing_list_rules r WHERE r.list_id = rl.id AND r.role = 'Direct'),
                            (SELECT COUNT(*) FROM routing_list_rules r WHERE r.list_id = rl.id AND r.role = 'Block'),
@@ -2781,7 +2982,8 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
                            COALESCE(o.source, ''),
                            CASE WHEN COALESCE(o.pending, '') <> '' THEN 1 ELSE 0 END,
                            COALESCE(o.read_only, 0)
-                    FROM routing_lists rl
+                    FROM routing_lists rl INDEXED BY routing_lists_catalog
+                    JOIN routing_list_totals totals ON totals.list_id = rl.id
                     LEFT JOIN routing_settings rs ON rs.list_id = rl.id
                     LEFT JOIN routing_list_origins o ON o.list_id = rl.id
                     ORDER BY rl.sort_order, rl.name, rl.id;
@@ -3311,12 +3513,17 @@ public sealed partial class SqliteStateStore(string databasePath, bool legacyIpv
         return apps;
     }
 
-    private static async Task<IReadOnlyList<GeoRule>> ReadRoutingListRulesAsync(SqliteConnection connection, long listId, CancellationToken ct)
+    private static async Task<IReadOnlyList<GeoRule>> ReadRoutingListRulesAsync(
+        SqliteConnection connection,
+        long listId,
+        CancellationToken ct,
+        SqliteTransaction? transaction = null)
     {
         var rules = new List<GeoRule>();
         var command = connection.CreateCommand();
         await using (command.ConfigureAwait(false))
         {
+            command.Transaction = transaction;
             command.CommandText =
                 """
                 SELECT kind, value, role

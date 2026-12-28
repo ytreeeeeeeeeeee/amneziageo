@@ -9,6 +9,7 @@ namespace AmneziaGeo.Linux.App;
 internal static class ResolvConf
 {
     private const string DefaultPath = "/etc/resolv.conf";
+    private const string PeerPath = "/etc/ppp/resolv.conf";
     private const string StubPath = "/run/systemd/resolve/resolv.conf";
     private const string LinkMarker = "#" + BuildIdentity.LinuxPackage + "-link:";
 
@@ -22,6 +23,8 @@ internal static class ResolvConf
         : null;
 
     private static readonly string Path = CustomPath ?? DefaultPath;
+
+    internal static IReadOnlyList<string> WatchedFiles { get; } = [Path, PeerPath];
 
     // The copy of a container's own file stays inside that container.
     private static readonly string Backup = ContainerHost.Detected && CustomPath is null
@@ -206,7 +209,7 @@ internal static class ResolvConf
     /// </summary>
     public static IReadOnlyList<IPAddress> ReadPeerNameservers()
     {
-        return ReadNameservers("/etc/ppp/resolv.conf");
+        return ReadNameservers(PeerPath);
     }
 
     /// <summary>

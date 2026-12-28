@@ -2,7 +2,6 @@
 
   <!-- Builds amneziawg-go and stages the daemon binary next to the agent. -->
   <Import Project="..\Engine.targets" />
-  <Import Project="..\XHttp.targets" />
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -36,6 +35,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../tools/install.sh" LogicalName="LinuxInstaller.sh" />
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.95.1" />
   </ItemGroup>
 

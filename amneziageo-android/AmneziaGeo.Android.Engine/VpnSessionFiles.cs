@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AmneziaGeo.Decl;
+using AmneziaGeo.Geo;
 using AmneziaGeo.Ipc;
 
 namespace AmneziaGeo.Android.Engine;
@@ -31,12 +32,17 @@ public sealed record VpnRequest(
     bool HoldTraffic = true,
     string[]? VpnDns = null,
     bool VpnDnsNetwork = false,
-    string SessionId = "",
-    GeoRoutingPlan? Plan = null,
-    string? PlanStamp = null,
     ResolvedTransportProxy? TransportProxy = null,
+    string SessionId = "",
     string TransportProxyFault = "",
-    IReadOnlyList<ResolvedTransportProxy>? ProxyCandidates = null);
+    bool StartClaimed = false,
+    IReadOnlyList<ResolvedTransportProxy>? ProxyCandidates = null,
+    bool AllowSignalDisconnect = true,
+    LinkedVpnPlan? Linked = null,
+    ConfigDns? LinkedDns = null,
+    Ipv6Mode LinkedIpv6 = Ipv6Mode.Auto,
+    GeoRoutingPlan? Plan = null,
+    string? PlanStamp = null);
 
 // A staged session is private to its launch. The service promotes it with a same-directory rename.
 internal sealed class VpnSessionFiles(string directory)
@@ -100,7 +106,7 @@ internal sealed class VpnSessionFiles(string directory)
 
     private string StagedPath(string id) => Path.Combine(directory, StagedPrefix + id + ".json");
 
-    private static VpnRequest? ReadFile(string path)
+    internal static VpnRequest? ReadFile(string path)
     {
         if (!File.Exists(path))
         {

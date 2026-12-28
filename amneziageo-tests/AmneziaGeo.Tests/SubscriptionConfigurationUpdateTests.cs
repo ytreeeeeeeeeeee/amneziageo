@@ -1,5 +1,6 @@
 using AmneziaGeo.Decl;
 using AmneziaGeo.Geo;
+using AmneziaGeo.Ipc;
 using Xunit;
 
 #pragma warning disable xUnit1030
@@ -23,6 +24,8 @@ public sealed partial class SubscriptionRefreshTests
         _feed.Body = Body(changed, Config("laptop"));
 
         var updated = await _refresher.AutoRefreshAsync(Fresh().Name, started, default).ConfigureAwait(false);
+        Assert.Null(await ServerOfferStore.KeptAsync(_store, names[0], changed).ConfigureAwait(false));
+        await HelloRevisionAsync(names[0], changed).ConfigureAwait(false);
         var repeated = await _refresher.AutoRefreshAsync(Fresh().Name, started, default).ConfigureAwait(false);
 
         Assert.True(updated.Ok, updated.Error);
@@ -74,7 +77,7 @@ public sealed partial class SubscriptionRefreshTests
             return new(null, false);
         });
         var service = new SubscriptionService(
-            new GeoHttp(new System.Net.Http.HttpClient(_feed), Microsoft.Extensions.Logging.Abstractions.NullLogger<GeoHttp>.Instance),
+            SubscriptionHttp.For(_feed),
             _store, _library);
         var outcomes = new List<SubscriptionOutcome>();
 
@@ -88,6 +91,52 @@ public sealed partial class SubscriptionRefreshTests
         Assert.True(asked.Task.IsCompletedSuccessfully);
         Assert.Equal([name], Assert.Single(outcomes).Rewritten);
         Assert.True(SubscriptionMerge.SameText(_library.Text(name), changed));
+    }
+
+    [Fact]
+    public async Task ScheduledRefreshSelectsDueProfilesAndReturnsTheNextDeadline()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var now = DateTimeOffset.UtcNow;
+        var due = Fresh() with { IntervalHours = 1, CheckedAt = now.AddHours(-2) };
+        var recent = new Subscription("recent", "https://example.net:9080/sub/path/recent", CheckedAt: now.AddHours(-11));
+        var selected = Config("phone");
+        var other = Config("laptop");
+        await _store.SaveSubscriptionAsync(due, ct).ConfigureAwait(false);
+        await _store.SaveSubscriptionAsync(recent, ct).ConfigureAwait(false);
+        var dueMember = new SubscriptionMember(due.Name, "phone", "phone");
+        await _store.SaveSubscriptionMemberAsync(dueMember, ct).ConfigureAwait(false);
+        var recentMember = new SubscriptionMember(recent.Name, "laptop", "laptop");
+        await _store.SaveSubscriptionMemberAsync(recentMember, ct).ConfigureAwait(false);
+        await _store.SaveConfigAsync("phone", selected, ct).ConfigureAwait(false);
+        await _store.SaveConfigAsync("laptop", other, ct).ConfigureAwait(false);
+        await _library.AddAsync("phone", selected, ct).ConfigureAwait(false);
+        await _library.AddAsync("laptop", other, ct).ConfigureAwait(false);
+        _feed.Body = Body(selected);
+        var hellos = 0;
+        var offers = new ServerOffers(_store, ask: (_, _) =>
+        {
+            Interlocked.Increment(ref hellos);
+            var reply = new HelloReply(null, false);
+            return Task.FromResult(reply);
+        });
+        var service = new SubscriptionService(SubscriptionHttp.For(_feed), _store, _library);
+        var results = new List<SubscriptionOutcome>();
+        Task Applied(SubscriptionOutcome outcome)
+        {
+            results.Add(outcome);
+            return Task.CompletedTask;
+        }
+
+        var next = await service.RefreshDueAsync(12, offers, _ => Task.CompletedTask, Applied, ct).ConfigureAwait(false);
+
+        var result = Assert.Single(results);
+        Assert.True(result.Ack.Ok, result.Ack.Message);
+        Assert.Equal(due.Name, result.Name);
+        Assert.Equal(1, hellos);
+        Assert.Equal(1, _feed.Requests);
+        var expectedDeadline = now.AddHours(1);
+        Assert.Equal(expectedDeadline, next);
     }
 
     [Fact]
@@ -135,7 +184,7 @@ public sealed partial class SubscriptionRefreshTests
         {
             Assert.Contains(pending.Fields, field => field.EndsWith("." + key, StringComparison.OrdinalIgnoreCase));
         }
-        var restarted = new SubscriptionRefresher(new GeoHttp(new System.Net.Http.HttpClient(_feed), Microsoft.Extensions.Logging.Abstractions.NullLogger<GeoHttp>.Instance), _store, _library);
+        var restarted = new SubscriptionRefresher(SubscriptionHttp.For(_feed), _store, _library);
         var applied = await restarted.ApplyAsync(await Stored().ConfigureAwait(false), name, pending.Revision, default).ConfigureAwait(false);
         Assert.True(applied.Ok, applied.Error);
         Assert.Equal([name], applied.Rewritten);

@@ -30,9 +30,8 @@ internal static class SingleInstance
     // Set by the owning instance once an activation has actually surfaced the window.
     private const string ActivatedEventName = @"Local\" + BuildIdentity.Name + ".Ui.Activated";
 
-    // How long a launch waits for that confirmation before opening a window itself, and how often it looks.
+    // How long a launch waits for confirmation before opening a window itself.
     private static readonly TimeSpan _activationTimeout = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan _activationPoll = TimeSpan.FromMilliseconds(200);
 
     private static Mutex? _mutex;
     private static EventWaitHandle? _activate;
@@ -115,14 +114,10 @@ internal static class SingleInstance
         acknowledged?.Reset();
         SignalExistingInstance(ActivateEventName);
 
-        var waited = Stopwatch.StartNew();
-        while (waited.Elapsed < _activationTimeout)
+        if (WaitForAcknowledgement(acknowledged))
         {
-            if (WaitForAcknowledgement(acknowledged, _activationPoll))
-            {
-                ClientLog.Info("the running instance surfaced its window");
-                return true;
-            }
+            ClientLog.Info("the running instance surfaced its window");
+            return true;
         }
 
         if (RaiseWindowOfRunningInstance())
@@ -135,16 +130,16 @@ internal static class SingleInstance
         return false;
     }
 
-    // Waits out one poll interval; returns whether the running instance confirmed within it.
-    private static bool WaitForAcknowledgement(EventWaitHandle? acknowledged, TimeSpan interval)
+    // Waits for the owning instance to confirm activation.
+    private static bool WaitForAcknowledgement(EventWaitHandle? acknowledged)
     {
         if (acknowledged is null)
         {
-            Thread.Sleep(interval);
+            Thread.Sleep(_activationTimeout);
             return false;
         }
 
-        return acknowledged.WaitOne(interval);
+        return acknowledged.WaitOne(_activationTimeout);
     }
 
     // Brings up the window of another GUI process, for an owner that has one but never answered (still starting,

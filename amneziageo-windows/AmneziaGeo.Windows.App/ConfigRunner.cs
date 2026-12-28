@@ -13,7 +13,7 @@ namespace AmneziaGeo.Windows.App;
 /// <summary>
 /// Runs the selected config and re-runs on each change.
 /// </summary>
-internal sealed class ConfigRunner(
+internal sealed partial class ConfigRunner(
     ServiceManager serviceManager,
     UapiClient uapi,
     NetworkReconciler reconciler,
@@ -22,10 +22,11 @@ internal sealed class ConfigRunner(
     ActiveTunnelScope activeScope,
     TunnelDutyRoster roster,
     GeoConfigurator geo,
-    IGeoFileStore geoFiles,
     AgentStatusBroker broker,
     RouteManager routes,
     SessionBook sessions,
+    DnsConfigurator dns,
+    ILogger<WindowsFirewall> guardLogger,
     ILogger<ConfigRunner> logger)
 {
     private IStateStore store => activeScope.Store;
@@ -38,11 +39,13 @@ internal sealed class ConfigRunner(
 
     // How often the tunnel process is asked about the server during an attempt.
     private static readonly TimeSpan _statusPoll = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan _serviceStatusRetry = TimeSpan.FromSeconds(1);
+    private const int WintunQuickRetryLimit = 2;
     private static readonly TimeSpan _proxyAttemptTime = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan _proxyCycleTime = TimeSpan.FromSeconds(70);
 
-    // How often the way to the server is looked for while there is none.
     private static readonly TimeSpan _networkLook = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan _networkLookLimit = TimeSpan.FromSeconds(16);
 
     // Stop budget before the tunnel process is killed outright.
     private static readonly TimeSpan _stopTimeout = TimeSpan.FromSeconds(15);
@@ -55,7 +58,6 @@ internal sealed class ConfigRunner(
 
     private string _config = string.Empty;
     private AppSettings _settings = new();
-    private LastAddress? _lastAddress;
 
     // Liveness tracking. -1 forces the first poll after (re)connect to seed the baseline rather than count as
     // progress.
@@ -105,6 +107,10 @@ internal sealed class ConfigRunner(
 
     // The listener the server of the session takes the tunnel down through.
     private CancellationTokenSource? _signalRun;
+    private readonly object _signalGate = new();
+    private ServerOffers? _connectedOffers;
+    private Action<string>? _received;
+    private SignalPlace? _listening;
 
     /// <summary>
     /// Runs sessions per target change.
@@ -117,6 +123,7 @@ internal sealed class ConfigRunner(
         }
         finally
         {
+            EndHandoff();
             await LeaveAsync().ConfigureAwait(false);
         }
     }
@@ -162,6 +169,7 @@ internal sealed class ConfigRunner(
 
                 if (!control.Running)
                 {
+                    EndHandoff();
                     await TeardownForDisconnectAsync(config);
                     await IdleAsync(linked.Token);
                     continue;
@@ -262,7 +270,10 @@ internal sealed class ConfigRunner(
 
         _launchStreak = 0;
         await SetStateAsync("connecting");
-        var dialled = await ConnectWithRetryAsync(config, ct);
+        broker.RefreshConnectedOffer(config, ct);
+        _linkedPeer = null;
+        _failedNode = null;
+        var dialled = await ConnectWithRetryAsync(config, ct).ConfigureAwait(false);
         if (!dialled.Ok)
         {
             return;
@@ -280,8 +291,7 @@ internal sealed class ConfigRunner(
         _recovery = new LinkRecovery(_ladder, _settings.DeadThresholdSeconds);
         _hold.Raised();
         _ = KeepBasesAsync(ct);
-        await StartLossProbeAsync(config, ct);
-        await StartSignalAsync(config, ct);
+        await MonitorPeerAsync(config, ct).ConfigureAwait(false);
 
         try
         {
@@ -327,11 +337,27 @@ internal sealed class ConfigRunner(
                 }
 
                 var gone = repair != RecoveryStep.Restart && await FrontGoneAsync(config, ct).ConfigureAwait(false);
-                if (repair != RecoveryStep.Restart && !gone)
+                var switchNode = (repair == RecoveryStep.Restart || gone || _recovery.Stuck)
+                    && await HasAlternativeAsync(config, ct).ConfigureAwait(false);
+                if (repair != RecoveryStep.Restart && !gone && !switchNode)
                 {
-                    await RepairAsync(config, repair, ct);
+                    await RepairAsync(config, repair, ct).ConfigureAwait(false);
                     continue;
                 }
+
+                if (switchNode && _hold.Active)
+                {
+                    _handoff = WindowsFirewall.HoldAcrossDial(guardLogger);
+                    if (_handoff is null && !_serviceLost)
+                    {
+                        await RepairAsync(config, repair, ct).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+
+                _failedNode = _linkedPeer?.Id ?? LinkedVpn.Original;
+                StopLossProbe();
+                _linkedPeer = null;
 
                 if (gone)
                 {
@@ -364,7 +390,7 @@ internal sealed class ConfigRunner(
                     config = current;
                 }
 
-                var redialled = await ConnectWithRetryAsync(config, ct);
+                var redialled = await ConnectWithRetryAsync(config, ct).ConfigureAwait(false);
                 if (!redialled.Ok)
                 {
                     return;
@@ -378,17 +404,15 @@ internal sealed class ConfigRunner(
                 _lastTxBytes = -1;
                 _hold.Raised();
                 _ = KeepBasesAsync(ct);
-                await StartSignalAsync(config, ct);
+                await MonitorPeerAsync(config, ct).ConfigureAwait(false);
 
                 // The session that follows is a new one: it is judged from the bottom of the ladder again.
                 _recovery.Reset();
-                _loss?.Reset();
             }
         }
         finally
         {
-            StopSignal();
-            control.SetProbe(null);
+            StopLossProbe();
             sessions.Of(config).Closed();
 
             // A user disconnect announces "disconnecting", then tears down and reports the outcome (clean, or a
@@ -414,14 +438,69 @@ internal sealed class ConfigRunner(
     // it survives a signal-driven supervisor re-entry.
     private async Task<(bool Ok, string Config)> ConnectWithRetryAsync(string config, CancellationToken ct)
     {
+        using var probing = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var path = new AgentControl.RetryPathStatus(config, ct);
+        control.RetryPath = path;
+        var token = probing.Token;
+        _ = Task.Run(() => MonitorRetryPathAsync(path, token), token);
+        try
+        {
+            return await ConnectWithRetryAsync(config, path, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            control.RetryPath = null;
+            probing.Cancel();
+        }
+    }
+
+    private async Task MonitorRetryPathAsync(AgentControl.RetryPathStatus path, CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var target = path.Target;
+                var bind = PhysicalPath.RetryBypass();
+                var targets = UnderlayReady() && bind is not null
+                    ? await RetryProbeTargets.ForConfigAsync(store, target, ct).ConfigureAwait(false) : [];
+                var issue = await DialPathProbe.CheckAsync(targets, bind, ct).ConfigureAwait(false);
+                if (string.Equals(path.Target, target, StringComparison.Ordinal))
+                {
+                    path.Issue = issue;
+                }
+                await Task.Delay(DialPathProbe.CheckInterval, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            path.Issue = DialPathIssue.None;
+            logger.LogDebug(ex, "{Config}: the connection path could not be checked", path.Target);
+        }
+    }
+
+    private async Task<(bool Ok, string Config)> ConnectWithRetryAsync(string config, AgentControl.RetryPathStatus path, CancellationToken ct)
+    {
         while (!ct.IsCancellationRequested)
         {
             var candidates = default(IReadOnlyList<ProxyReference>);
             var network = default(NetworkTarget);
+            var cacheStore = store;
+            var generation = ServerOfferStore.CacheGeneration(cacheStore, config);
+            var nodes = Array.Empty<LinkedVpnNode>();
             try
             {
-                candidates = await TransportProxyCatalog.For(store).FailoverAsync(config, ct).ConfigureAwait(false);
-                network = await WaitForNetworkAsync(config, ct, automatic: candidates is not null).ConfigureAwait(false);
+                nodes = await VpnNodesAsync(config, ct).ConfigureAwait(false);
+                if (nodes.Length < 2)
+                {
+                    candidates = await TransportProxyCatalog.For(store).FailoverAsync(config, ct).ConfigureAwait(false);
+                }
+
+                network = await WaitForNetworkAsync(config, ct, automatic: nodes.Length > 1 || candidates is not null).ConfigureAwait(false);
                 if (network is null)
                 {
                     return (false, config);
@@ -436,11 +515,19 @@ internal sealed class ConfigRunner(
                 return (false, config);
             }
 
-            var outcome = candidates is null
-                ? await TryAddressesAsync(config, network, ct).ConfigureAwait(false)
-                : await TryProxyCandidatesAsync(config, candidates, ct).ConfigureAwait(false);
+            if (generation != ServerOfferStore.CacheGeneration(cacheStore, config))
+            {
+                continue;
+            }
+
+            var outcome = nodes.Length > 1
+                ? await TryVpnNodesAsync(config, nodes, cacheStore, generation, ct).ConfigureAwait(false)
+                : candidates is null
+                    ? await TryAddressesAsync(config, network, cacheStore, generation, ct).ConfigureAwait(false)
+                    : await TryProxyCandidatesAsync(config, candidates, ct).ConfigureAwait(false);
             if (outcome.Ok)
             {
+                EndHandoff();
                 control.ClearRetry();
                 _launchStreak = 0;
                 return (true, config);
@@ -452,7 +539,7 @@ internal sealed class ConfigRunner(
             }
 
             _launchStreak = outcome.Reason == ConnectFailureReason.ServiceLaunchFailed ? _launchStreak + 1 : 0;
-            if (!ConnectRetry.IsTransient(outcome.Reason) || _launchStreak > LaunchStreakLimit)
+            if (_handoff is null && (!ConnectRetry.IsTransient(outcome.Reason) || _launchStreak > LaunchStreakLimit))
             {
                 logger.LogWarning("could not connect through {Config}: {Reason} {Detail}; a retry does not get past this, so dialling stops here", config, outcome.Reason, outcome.Detail);
                 Stop(config);
@@ -461,6 +548,7 @@ internal sealed class ConfigRunner(
                 return (false, config);
             }
 
+            path.Failures = DialPathProbe.IsNetworkFailure(outcome.Reason) ? path.Failures + 1 : 0;
             var attempt = control.NextRetry();
             var delay = ConnectRetry.Delay(attempt, _settings.PeriodicReconnect, _settings.PeriodicReconnectIntervalSeconds);
             if (outcome.Reason == ConnectFailureReason.EngineStopped)
@@ -485,6 +573,9 @@ internal sealed class ConfigRunner(
                 Stop(config);
                 await ProjectRoutingAsync(renamed, ct);
                 config = renamed;
+                path.Failures = 0;
+                path.Target = renamed;
+                path.Issue = DialPathIssue.None;
             }
         }
 
@@ -509,38 +600,72 @@ internal sealed class ConfigRunner(
         }
     }
 
-    // Holds the dial while this machine has no way to the server beside the tunnels; a network change or the next
-    // look ends each wait.
-    private async Task<NetworkTarget?> WaitForNetworkAsync(string member, CancellationToken ct, bool automatic)
+    private async Task<NetworkTarget?> WaitForNetworkAsync(
+        string member,
+        CancellationToken ct,
+        bool automatic)
     {
-        var server = automatic ? new NetworkTarget(string.Empty, [], false) : await ServerAddressAsync(member, ct).ConfigureAwait(false);
-        if (OnNetwork(server))
+        var watch = default(Stopwatch);
+        var delay = _networkLook;
+        while (!ct.IsCancellationRequested)
         {
-            return server;
+            var wake = control.BeginRetryWait(waitingForNetwork: true);
+            try
+            {
+                var server = automatic ? new NetworkTarget(string.Empty, [], false) : await ServerAddressAsync(member, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                if (OnNetwork(server))
+                {
+                    if (watch is not null)
+                    {
+                        var seconds = (int)watch.Elapsed.TotalSeconds;
+                        logger.LogInformation("{Member}: a way to the server is there after {Sec}s, so the tunnel is started", member, seconds);
+                    }
+
+                    return server;
+                }
+
+                if (watch is null)
+                {
+                    LogNetworkWait(member, server.Address);
+                    watch = Stopwatch.StartNew();
+                }
+
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, wake);
+                await DelayAsync(delay, linked.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                control.EndRetryWait();
+            }
+
+            if (wake.IsCancellationRequested)
+            {
+                delay = _networkLook;
+            }
+            else if (delay < _networkLookLimit)
+            {
+                delay *= 2;
+            }
         }
 
-        if (server.Address is null)
+        return null;
+    }
+
+    private void LogNetworkWait(string member, IPAddress? address)
+    {
+        if (address is null)
         {
             logger.LogInformation("{Member}: this machine is not on a network yet, so the tunnel is not started; it is dialled as soon as one is there", member);
         }
         else
         {
-            logger.LogInformation("{Member}: this machine has no way to the server {Server} yet, so the tunnel is not started; it is dialled as soon as there is one", member, server.Address);
+            logger.LogInformation("{Member}: this machine has no way to the server {Server} yet, so the tunnel is not started; it is dialled as soon as there is one", member, address);
         }
-
-        var watch = Stopwatch.StartNew();
-        while (!ct.IsCancellationRequested)
-        {
-            await WaitRetryAsync(_networkLook, ct).ConfigureAwait(false);
-            server = automatic ? new NetworkTarget(string.Empty, [], false) : await ServerAddressAsync(member, ct).ConfigureAwait(false);
-            if (OnNetwork(server))
-            {
-                logger.LogInformation("{Member}: a way to the server is there after {Sec}s, so the tunnel is started", member, (int)watch.Elapsed.TotalSeconds);
-                return server;
-            }
-        }
-
-        return null;
     }
 
     // Whether the server is reachable beside the tunnels; with its address unknown, whether this machine is on a
@@ -552,7 +677,7 @@ internal sealed class ConfigRunner(
 
     // Resolves the network destination of the member's transport.
     private Task<NetworkTarget> ServerAddressAsync(string member, CancellationToken ct) =>
-        NetworkTargetAsync(store, member, TunnelEndpoint.ResolveAsync, ct);
+        NetworkTargetAsync(store, member, ResolveDialAsync, ct);
 
     /// <summary>
     /// Resolves the selected carrier or the direct UDP destination.
@@ -635,17 +760,17 @@ internal sealed class ConfigRunner(
         return current;
     }
 
-    // The server is asked before the list is cut, so a ban it sets holds from this connect on.
     private async Task ProjectRoutingAsync(string config, CancellationToken ct)
     {
         var text = await store.GetConfigTextAsync(config, ct).ConfigureAwait(false);
         var offers = new ServerOffers(
             store,
             OfferNote,
-            geo: new GeoConfigurator(store, geoFiles),
+            geo: geo,
             fetch: broker.FetchOffered,
             rerouted: () => broker.RerouteOthers(config),
-            take: broker.TakeReadOnlyVersionsAsync);
+            take: broker.TakeReadOnlyVersionsAsync,
+            assignDefault: false);
         await offers.BeforeConnectAsync(config, text, null, ct).ConfigureAwait(false);
         while ((await ServerOfferStore.ReadAsync(store, config, text, ct)).PresetsOnly
             && await ServerListsOnly.OfAsync(store, config, text, ct) is null)
@@ -685,12 +810,16 @@ internal sealed class ConfigRunner(
 
         try
         {
-            await store.SaveTunnelStateAsync(new TunnelState(_config, status, DateTimeOffset.UtcNow));
-            control.SignalStatus();
+            var state = new TunnelState(_config, status, DateTimeOffset.UtcNow);
+            await store.SaveTunnelStateAsync(state).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "the connection state could not be saved; the app may show an out-of-date state until the next change");
+        }
+        finally
+        {
+            control.SignalStatus();
         }
     }
 
@@ -741,29 +870,27 @@ internal sealed class ConfigRunner(
     }
 
     // Outcome of a single connect attempt with its classified reason.
-    private sealed record ConnectOutcome(bool Ok, ConnectFailureReason Reason, string Detail)
+    private sealed record ConnectOutcome(bool Ok, ConnectFailureReason Reason, string Detail, bool WintunCreationFailed = false)
     {
         public static readonly ConnectOutcome Success = new(true, ConnectFailureReason.Unknown, string.Empty);
         public static readonly ConnectOutcome Cancelled = new(false, ConnectFailureReason.Unknown, string.Empty);
     }
 
-    private sealed record LastAddress(string Network, string Host, bool Proxied, IPAddress Address);
-
-    private async Task<ConnectOutcome> TryAddressesAsync(string member, NetworkTarget target, CancellationToken ct, bool rotate = false)
+    private async Task<ConnectOutcome> TryAddressesAsync(string member, NetworkTarget target, IStateStore cacheStore, long generation, CancellationToken ct, bool rotate = false)
     {
         if (target.Addresses.Count == 0)
         {
             var unnamed = await TryConnectAsync(member, string.Empty, ct, rotate).ConfigureAwait(false);
             if (unnamed.Ok && Dialled(member) is { } dialled && target.Host.Length > 0)
             {
-                await RememberEndpointAsync(member, target.Host, dialled, ct).ConfigureAwait(false);
+                await RememberEndpointAsync(member, target, string.Empty, dialled, cacheStore, generation, ct).ConfigureAwait(false);
             }
 
             return unnamed;
         }
 
-        var network = target.Addresses.Count > 1 ? UnderlaySignature() : string.Empty;
-        var remembered = _lastAddress is { } last && network.Length > 0 && last.Network == network
+        var network = _dialNode is null && target.Addresses.Count > 1 ? UnderlaySignature() : string.Empty;
+        var remembered = ServerOfferStore.ReadAddressHint(cacheStore, member) is { } last && network.Length > 0 && last.Network == network
             && string.Equals(last.Host, target.Host, StringComparison.OrdinalIgnoreCase) && last.Proxied == target.Proxied
                 ? last.Address
                 : null;
@@ -776,14 +903,9 @@ internal sealed class ConfigRunner(
             outcome = await TryConnectAsync(member, TunnelEndpoint.Write(target.Host, address), ct, rotate).ConfigureAwait(false);
             if (outcome.Ok)
             {
-                if (network.Length > 0)
+                if (_dialNode is null)
                 {
-                    _lastAddress = new LastAddress(network, target.Host, target.Proxied, address);
-                }
-
-                if (!target.Proxied)
-                {
-                    await RememberEndpointAsync(member, target.Host, address, ct).ConfigureAwait(false);
+                    await RememberEndpointAsync(member, target, network, address, cacheStore, generation, ct).ConfigureAwait(false);
                 }
 
                 return outcome;
@@ -814,15 +936,29 @@ internal sealed class ConfigRunner(
     internal static bool TryAnotherAddress(ConnectFailureReason reason) =>
         reason is ConnectFailureReason.NoHandshake or ConnectFailureReason.Timeout or ConnectFailureReason.UnderlayUnreachable;
 
-    private async Task RememberEndpointAsync(string member, string host, IPAddress address, CancellationToken ct)
+    private async Task RememberEndpointAsync(string member, NetworkTarget target, string network, IPAddress address, IStateStore cacheStore, long generation, CancellationToken ct)
     {
         try
         {
-            await store.SetSettingAsync(TunnelPaths.EndpointIpKey(member), TunnelEndpoint.Write(host, address), ct).ConfigureAwait(false);
+            using var cache = await ServerOfferStore.EnterCacheWriteAsync(cacheStore, member, generation, ct).ConfigureAwait(false);
+            if (cache is null)
+            {
+                return;
+            }
+
+            if (network.Length > 0)
+            {
+                ServerOfferStore.KeepAddressHint(cacheStore, member, new ServerOfferStore.AddressHint(network, target.Host, target.Proxied, address));
+            }
+
+            if (!target.Proxied)
+            {
+                await cacheStore.SetSettingAsync(TunnelPaths.EndpointIpKey(member), TunnelEndpoint.Write(target.Host, address), ct).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning(ex, "{Member}: the working address of {Host} could not be saved", member, host);
+            logger.LogWarning(ex, "{Member}: the working address of {Host} could not be saved", member, target.Host);
         }
     }
 
@@ -832,14 +968,16 @@ internal sealed class ConfigRunner(
         var catalog = TransportProxyCatalog.For(store);
         var outcome = await ProxyFailover.RunAsync(candidates, async (reference, token) =>
         {
+            var cacheStore = store;
+            var generation = ServerOfferStore.CacheGeneration(cacheStore, member);
             var candidate = await catalog.ResolveCandidateAsync(member, reference, token).ConfigureAwait(false);
             var host = candidate.Record.Proxy.Host;
-            var addresses = TunnelEndpoint.Ordered(await TunnelEndpoint.ResolveAsync(host, token).ConfigureAwait(false));
+            var addresses = TunnelEndpoint.Ordered(await ResolveDialAsync(host, token).ConfigureAwait(false));
             await store.SetSettingAsync(key, JsonSerializer.Serialize(reference), token).ConfigureAwait(false);
             var raised = false;
             try
             {
-                var result = await TryAddressesAsync(member, new NetworkTarget(host, addresses, true), token, rotate: true).ConfigureAwait(false);
+                var result = await TryAddressesAsync(member, new NetworkTarget(host, addresses, true), cacheStore, generation, token, rotate: true).ConfigureAwait(false);
                 raised = result.Ok;
                 return raised ? DialOutcome.Raised : DialOutcome.Failed(result.Reason, result.Detail);
             }
@@ -860,6 +998,43 @@ internal sealed class ConfigRunner(
 
     private async Task<ConnectOutcome> TryConnectAsync(string member, string dialEndpoint, CancellationToken ct, bool rotate)
     {
+        for (var retries = 0; ; retries++)
+        {
+            var outcome = await TryConnectOnceAsync(member, dialEndpoint, ct, rotate).ConfigureAwait(false);
+            var retry = retries + 1;
+            var delay = WintunRetryDelay(retry, outcome.WintunCreationFailed);
+            if (delay is null || ct.IsCancellationRequested)
+            {
+                return outcome;
+            }
+
+            await Task.Delay(delay.Value, ct).ConfigureAwait(false);
+            var service = serviceManager.QueryState(member);
+            var turnPath = TunnelPaths.TurnFile(member);
+            if (service != "STOPPED" || TunnelTurn.WaitFree(turnPath, TimeSpan.Zero) is null)
+            {
+                return outcome;
+            }
+
+            logger.LogWarning("{Member}: restarting after Wintun creation failure, retry {Retry}/{Limit} after {DelayMs} ms",
+                member, retry, WintunQuickRetryLimit, delay.Value.TotalMilliseconds);
+        }
+    }
+
+    internal static TimeSpan? WintunRetryDelay(int retry, bool wintunCreationFailed)
+    {
+        return wintunCreationFailed && retry is > 0 and <= WintunQuickRetryLimit
+            ? TimeSpan.FromSeconds(retry)
+            : null;
+    }
+
+    private async Task<ConnectOutcome> TryConnectOnceAsync(
+        string member,
+        string dialEndpoint,
+        CancellationToken ct,
+        bool rotate)
+    {
+        ct.ThrowIfCancellationRequested();
         if (!rotate)
         {
             await store.SetSettingAsync(TunnelPaths.ProxyAttemptKey(member), string.Empty, ct).ConfigureAwait(false);
@@ -869,6 +1044,15 @@ internal sealed class ConfigRunner(
         await store.SetSettingAsync(TunnelPaths.ConnectMessageKey(member), string.Empty, ct);
         await store.SetSettingAsync(TunnelPaths.ConnectReasonKey(member), string.Empty, ct);
         await store.SetSettingAsync(TunnelPaths.DialEndpointKey(member), dialEndpoint, ct).ConfigureAwait(false);
+        var nodeKey = TunnelPaths.VpnNodeKey(member);
+        if (_dialNode is { } linked)
+        {
+            await store.SetSettingAsync(nodeKey, linked.Id, ct).ConfigureAwait(false);
+        }
+        else if (await store.GetSettingAsync(nodeKey, ct).ConfigureAwait(false) is not null)
+        {
+            await store.RemoveSettingAsync(nodeKey, ct).ConfigureAwait(false);
+        }
 
         // Hand the tunnel what it is on the hook for; it reads this at bring-up. The only tunnel on a machine
         // holds every duty, which is what it has always done.
@@ -899,7 +1083,11 @@ internal sealed class ConfigRunner(
 
         logger.LogInformation("{Member}: starting the tunnel process", member);
         _launched = member;
+        var attempt = DateTime.UtcNow;
         var created = serviceManager.CreateService(member, activeScope.OwnerRoot);
+        var serviceName = TunnelPaths.ServiceName(member);
+        using var service = new ServiceStatusWatch(serviceName);
+        var launchUtc = DateTime.UtcNow;
         var startedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var started = await StartServiceAsync(member, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested)
@@ -917,12 +1105,35 @@ internal sealed class ConfigRunner(
         var window = new ConnectWindow(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(_settings.ConnectTimeoutSeconds), _noResponseWindow);
         var sawService = false;
         var serverSilent = false;
+        var wintunFailed = false;
+        var startAccepted = created == 0 && (started is 0 or ScStartTimeout);
         var lastHeartbeat = window.Started;
+        var startupPid = 0u;
         while (!window.Over(DateTimeOffset.UtcNow))
         {
             if (ct.IsCancellationRequested)
             {
                 return ConnectOutcome.Cancelled;
+            }
+
+            if (startupPid == 0)
+            {
+                var startup = service.Read();
+                if (startAccepted && !sawService && HasWintunCreationFailure(serviceName, startup))
+                {
+                    wintunFailed = true;
+                    break;
+                }
+
+                startupPid = startup?.RunningPid ?? 0;
+                if (startupPid != 0)
+                {
+                    using var generation = OpenStartedProcess(service, startupPid, launchUtc);
+                    if (generation is null)
+                    {
+                        startupPid = 0;
+                    }
+                }
             }
 
             var failure = await store.GetSettingAsync(TunnelPaths.ConnectReasonKey(member), ct).ConfigureAwait(false);
@@ -935,7 +1146,17 @@ internal sealed class ConfigRunner(
                 }
             }
 
-            if (uapi.TryGetPeerStatus(member) is { } status)
+            var remaining = window.Remaining(DateTimeOffset.UtcNow);
+            if (startupPid == 0)
+            {
+                var wait = remaining < _serviceStatusRetry ? remaining : _serviceStatusRetry;
+                await service.WaitAsync(wait, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            var pipeWait = remaining < _statusPoll ? remaining : _statusPoll;
+            var peerStatus = await uapi.ReadStartupPeerAsync(member, startupPid, pipeWait, ct).ConfigureAwait(false);
+            if (peerStatus is { } status)
             {
                 var now = DateTimeOffset.UtcNow;
                 window.Answer(now);
@@ -945,8 +1166,26 @@ internal sealed class ConfigRunner(
                     member, LastHandshake(status.HandshakeSec), status.TxBytes, status.RxBytes, elapsed);
                 if (status.HandshakeSec >= startedAt)
                 {
-                    logger.LogInformation("{Member}: the server answered after {Ms} ms, the tunnel is up", member, elapsed);
-                    return ConnectOutcome.Success;
+                    using var process = OpenStartedProcess(service, startupPid, launchUtc);
+                    if (process is null)
+                    {
+                        startupPid = 0;
+                    }
+                    else
+                    {
+                        if ((_dialNode is not null || _handoff is not null)
+                            && !await AcceptVpnPeerAsync(member, service, process, startupPid, ct).ConfigureAwait(false))
+                        {
+                            service.Dispose();
+                            Halt(member);
+                            return new ConnectOutcome(false, ConnectFailureReason.UnderlayUnreachable, "VPN switch was not confirmed.");
+                        }
+
+                        ct.ThrowIfCancellationRequested();
+                        logger.LogInformation("{Member}: the server answered after {Ms} ms, the tunnel is up", member, elapsed);
+                        control.SetProtection(member, null, ct);
+                        return ConnectOutcome.Success;
+                    }
                 }
 
                 // Service responded: distinguishes launch failure from silent server.
@@ -975,12 +1214,14 @@ internal sealed class ConfigRunner(
             }
             else
             {
-                // Service not up yet; Trace only.
+                startupPid = 0;
                 logger.LogTrace("{Member}: tunnel service not responding over UAPI yet ({Sec}s)",
                     member, (int)(DateTimeOffset.UtcNow - window.Started).TotalSeconds);
             }
 
-            await DelayAsync(_statusPoll, ct);
+            remaining = window.Remaining(DateTimeOffset.UtcNow);
+            var delay = remaining < _statusPoll ? remaining : _statusPoll;
+            await DelayAsync(delay, ct).ConfigureAwait(false);
         }
 
         if (ct.IsCancellationRequested)
@@ -988,7 +1229,35 @@ internal sealed class ConfigRunner(
             return ConnectOutcome.Cancelled;
         }
 
-        var outcome = await ClassifyFailureAsync(member, sawService, serverSilent, startFailed, created, started, ct);
+        if (startAccepted && !sawService && !wintunFailed)
+        {
+            var finalStartup = service.Read();
+            wintunFailed = HasWintunCreationFailure(serviceName, finalStartup);
+        }
+
+        service.Dispose();
+        if (wintunFailed)
+        {
+            var untilUtc = DateTime.UtcNow;
+            var spent = untilUtc - launchUtc;
+            var detail = ServiceExit.WintunCreationFault;
+            logger.LogError("{Member}: tunnel service stopped after {ElapsedMs:F0} ms with {Fault} (SCM Win32 1066, service exit 3)",
+                member, spent.TotalMilliseconds, detail);
+            var failures = WintunStartupEvents.Read(launchUtc, untilUtc, logger);
+            foreach (var failure in failures)
+            {
+                logger.LogError("{Member}: Kernel-PnP event 411 during this launch, Wintun {Adapter}, problem 0x{Problem:X}, NTSTATUS 0x{Status:X8}",
+                    member, failure.Adapter, failure.Problem, failure.Status);
+            }
+
+            Halt(member);
+            return new ConnectOutcome(false, ConnectFailureReason.EngineStopped, detail, WintunCreationFailed: true);
+        }
+
+        var outcome = await ClassifyFailureAsync(member, sawService, serverSilent, startFailed, created, started, ct).ConfigureAwait(false);
+        var serviceCode = sawService ? 0 : started == 0 ? created : started;
+        var silent = serverSilent && outcome.Reason == ConnectFailureReason.NoHandshake;
+        await CheckProtectionAsync(member, attempt, serviceCode, silent, ct).ConfigureAwait(false);
         // A retryable failure keeps the service installed, so the next attempt only restarts it instead of
         // reinstalling a fresh service on every pass (#206).
         if (rotate || ConnectRetry.IsTransient(outcome.Reason))
@@ -1001,6 +1270,39 @@ internal sealed class ConfigRunner(
         }
 
         return outcome;
+    }
+
+    private static bool HasWintunCreationFailure(string serviceName, ServiceStatusWatch.Snapshot? startup)
+    {
+        if (startup is { } status)
+        {
+            return status.State == ServiceStatusWatch.State.Stopped &&
+                ServiceExit.IsWintunCreationFailure(status.Win32ExitCode, status.ServiceExitCode);
+        }
+
+        var (win32, specific) = ServiceExit.Read(serviceName);
+        return ServiceExit.IsWintunCreationFailure(win32, specific);
+    }
+
+    private Process? OpenStartedProcess(ServiceStatusWatch service, uint pid, DateTime launchUtc)
+    {
+        var process = default(Process);
+        try
+        {
+            process = Process.GetProcessById((int)pid);
+            var started = process.StartTime.ToUniversalTime();
+            if (started >= launchUtc && service.Read()?.RunningPid == pid && !process.HasExited)
+            {
+                return process;
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            logger.LogDebug(ex, "the tunnel process {Pid} is no longer available", pid);
+        }
+
+        process?.Dispose();
+        return null;
     }
 
     // Classifies a failed connect attempt; the service's own stored reason wins over an inferred one.
@@ -1159,22 +1461,15 @@ internal sealed class ConfigRunner(
 
         _unreadable = 0;
 
-        // Hand the keepalive view to the snapshot: the UI colours the connect control from it. Only a moved
-        // step is worth a push; the seconds in between change nothing on screen.
+        // The window samples current link metrics on its own cadence.
         var handshakeAge = status.HandshakeSec > 0
             ? HandshakeAge.Step(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - status.HandshakeSec)
             : -1;
-        if (control.SetHandshakeAge(handshakeAge))
-        {
-            control.SignalStatus();
-        }
+        control.SetHandshakeAge(handshakeAge);
 
         var reading = _meter.Sample(status.RxBytes, status.TxBytes, status.HandshakeSec, _loss?.Percent ?? LinkHealth.LossUnknown, _loss?.RttMs ?? -1, _loss?.Streak ?? 0, _loss?.Now);
         LogLink(member, reading);
-        if (control.SetLink(reading))
-        {
-            control.SignalStatus();
-        }
+        control.SetLink(reading);
 
         var moved = new LinkSample(
             status.TxBytes > _lastTxBytes,
@@ -1223,9 +1518,10 @@ internal sealed class ConfigRunner(
             return rebound;
         }
 
-        var text = await store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty;
-        var declared = WgConfigEditor.GetEndpoint(text);
-        var key = WgConfigEditor.GetPeerPublicKey(text);
+        var peer = _linkedPeer;
+        var text = peer is null ? await store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty : string.Empty;
+        var declared = peer is null ? WgConfigEditor.GetEndpoint(text) : peer.Endpoint;
+        var key = peer is null ? WgConfigEditor.GetPeerPublicKey(text) : peer.PublicKey;
         if (string.IsNullOrEmpty(declared) || string.IsNullOrEmpty(key))
         {
             return false;
@@ -1270,14 +1566,15 @@ internal sealed class ConfigRunner(
     {
         try
         {
+            var linked = _linkedPeer;
             var text = await store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty;
             var transport = await store.GetConfigTransportAsync(config, ct).ConfigureAwait(false);
-            var front = transport?.UseWebSocket == true
+            var front = linked is null && transport?.UseWebSocket == true
                 ? WsEndpoint.Of(text, await ServerOfferStore.ReadAsync(store, config, text, ct).ConfigureAwait(false), transport)
                 : null;
             var server = front is { } carrier
                 ? await AddressAsync(carrier.Host, ct).ConfigureAwait(false)
-                : Dialled(config) ?? (await ServerAddressAsync(config, ct).ConfigureAwait(false)).Address;
+                : Dialled(config) ?? (linked is null ? (await ServerAddressAsync(config, ct).ConfigureAwait(false)).Address : null);
             var age = uapi.TryGetPeerStatus(config) is { HandshakeSec: > 0 } peer
                 ? (int)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - peer.HandshakeSec)
                 : -1;
@@ -1285,7 +1582,7 @@ internal sealed class ConfigRunner(
                 PhysicalPath.InterfaceIndex() is not null,
                 PhysicalPath.Gateway(server?.ToString()),
                 server,
-                front?.Port ?? ConfigServices.Target(text)?.Port ?? 0,
+                front?.Port ?? TunnelEndpoint.Parse(linked?.Endpoint)?.Port ?? ConfigServices.Target(text)?.Port ?? 0,
                 _bases,
                 age,
                 PhysicalPath.Bypass());
@@ -1397,35 +1694,151 @@ internal sealed class ConfigRunner(
     // Starts this session's loss probe: a target inside the tunnel is echoed every few seconds, and what fails to come
     // back is the loss the screen shows. The resolvers follow the peer, which a configuration carving out the
     // local networks routes out of the tunnel: nothing answers there, and the session then measures nothing at all.
-    private async Task StartLossProbeAsync(string config, CancellationToken ct)
+    private async Task MonitorPeerAsync(string config, CancellationToken ct)
     {
-        var text = await store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty;
-        // The config's own rekey schedule sets the handshake rate its session is judged by.
-        _meter.ChurnPerMinute = LinkHealth.ChurnPerMinuteFor(WgConfigEditor.GetRekeyAfterSeconds(text));
-        var probe = new LinkLossProbe(LinkLossProbe.Targets(WgConfigEditor.GetAddresses(text), WgConfigEditor.GetDns(text)), echo: TunnelEcho.From(WgConfigEditor.GetAddresses(text)));
+        var peer = _linkedPeer;
+        var place = await SignalForAsync(config, ct).ConfigureAwait(false);
+        var text = peer is null ? await store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty : string.Empty;
+        var addresses = peer?.Addresses ?? WgConfigEditor.GetAddresses(text);
+        var servers = peer?.Dns ?? WgConfigEditor.GetDns(text);
+        _meter.ChurnPerMinute = LinkHealth.ChurnPerMinuteFor(peer?.RekeySeconds ?? WgConfigEditor.GetRekeyAfterSeconds(text));
+        var probe = new LinkLossProbe(LinkLossProbe.Targets(addresses, servers), echo: TunnelEcho.From(addresses));
+        _lossRun = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = _lossRun.Token;
         _loss = probe;
         control.SetProbe(probe);
-        _ = Task.Run(() => probe.RunAsync(ct), ct);
+        _ = Task.Run(() => probe.RunAsync(token), token);
+        _ = Task.Run(() => MonitorProtectionAsync(config, token), token);
+        if (peer is null)
+        {
+            var offers = broker.ConnectedOffers;
+            var updates = new SemaphoreSlim(1, 1);
+            void Received(string name)
+            {
+                if (name == config && !token.IsCancellationRequested)
+                {
+                    _ = Task.Run(() => FollowOfferAsync(config, offers, updates, token), token);
+                }
+            }
+
+            _connectedOffers = offers;
+            _received = Received;
+            offers.Received += Received;
+            StartSignal(config, place, token);
+            Received(config);
+            broker.RefreshConnectedOffer(config, token);
+        }
+    }
+
+    private void StopLossProbe()
+    {
+        if (_connectedOffers is { } offers)
+        {
+            offers.Received -= _received;
+            _connectedOffers = null;
+            _received = null;
+        }
+
+        lock (_signalGate)
+        {
+            _lossRun?.Cancel();
+            StopSignal();
+        }
+
+        _lossRun?.Dispose();
+        _lossRun = null;
+        _loss = null;
+        control.SetProbe(null);
     }
 
     // Listens for the signal of the server of this session to disconnect, at the addresses the tunnel gave the
     // machine.
-    private async Task StartSignalAsync(string config, CancellationToken ct)
+    private async Task<SignalPlace?> SignalForAsync(string config, CancellationToken ct)
     {
-        StopSignal();
-        var text = await store.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty;
-        var offer = await ServerOfferStore.ReadAsync(store, config, text, ct).ConfigureAwait(false);
-        var transport = await store.GetConfigTransportAsync(config, ct).ConfigureAwait(false);
-        if (TunnelSignal.Of(offer, text, Ipv6Plan.Enabled(transport, text), transport?.AllowSignal ?? true) is not { } place)
+        if (_linkedPeer is not null)
         {
-            return;
+            return null;
         }
 
+        var scoped = store;
+        var text = await scoped.GetConfigTextAsync(config, ct).ConfigureAwait(false) ?? string.Empty;
+        var offer = await ServerOfferStore.ReadAsync(scoped, config, text, ct).ConfigureAwait(false);
+        var transport = await scoped.GetConfigTransportAsync(config, ct).ConfigureAwait(false);
+        return TunnelSignal.Of(offer, text, Ipv6Plan.Enabled(transport, text), transport?.AllowSignal ?? true);
+    }
+
+    private async Task FollowOfferAsync(
+        string config,
+        ServerOffers offers,
+        SemaphoreSlim updates,
+        CancellationToken ct)
+    {
+        try
+        {
+            await updates.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (offers != broker.ConnectedOffers || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var reply = RuntimeSnapshotPipe.Send(config, RuntimeSnapshotPipe.OpOffer, logger);
+                if (reply == "ok" && !ct.IsCancellationRequested)
+                {
+                    var wanted = await SignalForAsync(config, ct).ConfigureAwait(false);
+                    if (offers == broker.ConnectedOffers)
+                    {
+                        StartSignal(config, wanted, ct);
+                    }
+                }
+            }
+            finally
+            {
+                updates.Release();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "{Config}: could not refresh live service addresses", config);
+        }
+    }
+
+    private void StartSignal(string config, SignalPlace? place, CancellationToken ct)
+    {
+        lock (_signalGate)
+        {
+            if (ct.IsCancellationRequested || TunnelSignal.Same(_listening, place))
+            {
+                return;
+            }
+
+            StopSignal();
+            if (place is null)
+            {
+                return;
+            }
+
+            _listening = place;
+            Listen(config, place, ct);
+        }
+    }
+
+    private void Listen(string config, SignalPlace place, CancellationToken ct)
+    {
         var run = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var session = run.Token;
         _signalRun = run;
         _ = Task.Run(
-            () => ServerSignal.ListenAsync(place, () => ServerAskedDownAsync(config, session), (message, ex) => OfferNote($"{config}: {message}", ex), session),
+            () => ServerSignal.ListenAsync(place, () => ServerAskedDownAsync(config, session),
+                (message, ex) => OfferNote($"{config}: {message}", ex), session, () =>
+                {
+                    broker.RefreshConnectedOffer(config, session);
+                    return Task.CompletedTask;
+                }),
             CancellationToken.None);
     }
 
@@ -1435,6 +1848,7 @@ internal sealed class ConfigRunner(
         _signalRun?.Cancel();
         _signalRun?.Dispose();
         _signalRun = null;
+        _listening = null;
     }
 
     // Takes the machine off the tunnel on the signal of its server, the way its user does.
@@ -1531,36 +1945,57 @@ internal sealed class ConfigRunner(
     // Stops the tunnel service.
     private void StopService(string member)
     {
-        if (serviceManager.IsStarting(member))
+        var serviceName = TunnelPaths.ServiceName(member);
+        using var service = new ServiceStatusWatch(serviceName);
+        SendStop(service.Read());
+        var watch = Stopwatch.StartNew();
+        var nextStop = _stopRetry;
+        while (watch.Elapsed < _stopTimeout)
         {
-            RuntimeSnapshotPipe.CancelStartupAsync(member, logger).GetAwaiter().GetResult();
-        }
-
-        serviceManager.StopQuiet(member);
-        var deadline = DateTimeOffset.UtcNow + _stopTimeout;
-        var lastStop = DateTimeOffset.UtcNow;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (serviceManager.QueryState(member) is "STOPPED" or "ABSENT")
+            var status = service.Read();
+            if (Stopped(status))
             {
                 return;
             }
 
-            if (DateTimeOffset.UtcNow - lastStop >= _stopRetry)
+            var now = watch.Elapsed;
+            if (now >= nextStop)
             {
-                lastStop = DateTimeOffset.UtcNow;
-                if (serviceManager.IsStarting(member))
-                {
-                    RuntimeSnapshotPipe.CancelStartupAsync(member, logger).GetAwaiter().GetResult();
-                }
-
-                serviceManager.StopQuiet(member);
+                SendStop(status);
+                nextStop = now + _stopRetry;
             }
 
-            Thread.Sleep(300);
+            var recheck = nextStop < _stopTimeout ? nextStop : _stopTimeout;
+            var wait = recheck - watch.Elapsed;
+            if (wait > TimeSpan.Zero)
+            {
+                service.Wait(wait);
+            }
         }
 
-        KillService(member);
+        var finalStatus = service.Read();
+        if (!Stopped(finalStatus))
+        {
+            KillService(member);
+        }
+
+        bool Stopped(ServiceStatusWatch.Snapshot? status)
+        {
+            return status is { State: ServiceStatusWatch.State.Stopped } ||
+                status is null && serviceManager.QueryState(member) is ("STOPPED" or "ABSENT");
+        }
+
+        void SendStop(ServiceStatusWatch.Snapshot? status)
+        {
+            var starting = status is { State: ServiceStatusWatch.State.StartPending } ||
+                status is null && serviceManager.IsStarting(member);
+            if (starting)
+            {
+                RuntimeSnapshotPipe.CancelStartupAsync(member, logger).GetAwaiter().GetResult();
+            }
+
+            serviceManager.StopQuiet(member);
+        }
     }
 
     private void KillService(string member)

@@ -54,10 +54,25 @@ public sealed class TunnelProxyFailureBoundaryTests
         var selected = new ResolvedTransportProxy(new CatalogTransportProxy(new(Guid.NewGuid().ToString("D"), proxy.Id), proxy), "qa", "udp.example", 51820);
         var serving = mode == "schema" ? Task.CompletedTask : ResetAsync(listener, certificate, deadline.Token);
         var runner = Runner(null!);
-        var error = await Assert.ThrowsAsync<ConnectFailureException>(() => InvokeAsync(runner, "StartCarrierAsync",
-            ["qa", selected, null, IPAddress.Loopback, false, "", "", deadline.Token])).ConfigureAwait(false);
+        var transport = WindowsProxyTransport.For(proxy.Transport)!;
+        var start = new ProxyTransportStart(selected, IPAddress.Loopback, "qa", "", null!, NullLogger.Instance);
+        var error = await Assert.ThrowsAsync<ConnectFailureException>(() => runner.StartCarrierAsync(transport, start, deadline.Token)).ConfigureAwait(false);
         Assert.Equal(reason, error.Reason);
-        Assert.Equal(code, error.Message);
+        var fault = Assert.IsType<TransportProxyFault>(error.InnerException);
+        Assert.Equal(code, fault.Code);
+        var expected = mode switch
+        {
+            "tls" => new TransportProxyDiagnostic("tls", "certificate-pin"),
+            "reset" => new TransportProxyDiagnostic("connect", "connection-refused"),
+            _ => null,
+        };
+        Assert.Equal(expected, fault.Diagnostic);
+        Assert.Equal((code, expected), TransportProxyDiagnostic.Decode(error.Message));
+        Assert.Equal(expected?.Encode(code) ?? code, error.Message);
+        Assert.DoesNotContain(proxy.Auth.Credential, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(pin, error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(proxy.Host, error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(selected.TargetHost, error.Message, StringComparison.OrdinalIgnoreCase);
         await serving.ConfigureAwait(false);
         if (mode == "schema")
         {
@@ -96,7 +111,7 @@ public sealed class TunnelProxyFailureBoundaryTests
         }
     }
 
-    internal static TunnelRunner Runner(IStateStore store) => new(store, null!, null!, null!, null!, null!, null!, null!, null!, null!,
+    internal static TunnelRunner Runner(IStateStore store) => new(store, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
         NullLoggerFactory.Instance, NullLogger<TunnelRunner>.Instance);
 
     internal static Task InvokeAsync(TunnelRunner runner, string method, object?[] arguments) =>

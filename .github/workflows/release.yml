@@ -16,11 +16,11 @@ name: build & sign release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '!v*-test*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag: vX.Y.Z.0, vX.Y.Z.W-beta.N or vX.Y.Z.W-test.N'
+        description: 'Release tag: vX.Y.Z.0 or vX.Y.Z.W-beta.N'
         required: true
         type: string
 
@@ -98,7 +98,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0   # engine version = `git describe --tags` of the amneziawg-windows submodule
 
-      - name: Setup HTTP GET Go toolchain
+      - name: Setup Go for Windows native builds
         uses: actions/setup-go@v7
         with:
           go-version: '1.27.3'
@@ -115,10 +115,7 @@ jobs:
         shell: pwsh
         run: ./amneziageo-windows/tools/build-engine-win7.ps1 -Arch ${{ matrix.arch }}
 
-      - name: Build the access point gateway (gateway.exe)
-        # gateway.exe is a build output of the gateway Go module, which stands on the sing-tun
-        # submodule; it is gitignored and the App project stops the build without it. Go comes from
-        # the runner's PATH, and failing that from the .deps the engine build above filled.
+      - name: Build the gateway stack (AmneziaGeo.Gateway.dll)
         shell: pwsh
         run: ./amneziageo-windows/tools/build-gateway.ps1 -Arch ${{ matrix.arch }}
 
@@ -370,7 +367,7 @@ jobs:
 
   # Publishes the GitHub Release that the app's auto-update reads. update.json + the installers, packages
   # and the APKs, with the patches beside them, are attached as assets. A stable client polls
-  # https://github.com/<repo>/releases/latest/download/update.json; a beta or test client finds the newest
+  # https://github.com/<repo>/releases/latest/download/update.json; a beta client finds the newest
   # release its channel takes via the releases API. Either way the client builds its own installer name
   # (AmneziaGeo-<version>-<its build target>.exe) from the manifest version, so each arch/payload downloads
   # its own file; `setup` stays as a legacy fallback.
@@ -546,8 +543,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${RELEASE_TAG}"
-          # A suffixed tag (a beta v1.2.3.4-beta.1 or a test build v1.2.3.4-test.1) ships as a prerelease so it never
-          # becomes the stable "latest"; only beta and test builds discover it, via the GitHub releases API, each
-          # by the suffix of its channel. Plain tags mark --latest.
+          # Beta tags ship as prereleases. Plain tags mark --latest.
           if [[ "$TAG" == *-* ]]; then CHANNEL="--prerelease --latest=false"; else CHANNEL="--latest"; fi
           gh release create "$TAG" $CHANNEL --target "$SOURCE_COMMIT" --title "AmneziaGeo ${TAG#v}" --notes-file notes.md release/*

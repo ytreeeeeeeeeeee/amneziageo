@@ -1,6 +1,6 @@
 # AmneziaGeo
 
-[English](README.md) | **Русский**
+[English](README.md) | **Русский** | [简体中文](README.zh-CN.md)
 
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-0078D6)
 ![engine](https://img.shields.io/badge/engine-AmneziaWG-2E7D32)
@@ -24,6 +24,8 @@ Windows 7, 10 и 11 (x64 и ARM64), Linux (пакеты deb для amd64 и arm6
 
 Пакеты для установки доступны в [релизах форка](https://github.com/ytreeeeeeeeeeee/amneziageo/releases).
 
+В Linux консольный и графический клиенты работают через `amneziawg-go` и системный TUN. Устанавливать `amneziawg-dkms` для них не требуется. Если установка остановилась из-за незавершённого обновления системы, проверьте `sudo dpkg --audit`. При ошибке обновления ядра проверьте initrd и запись GRUB до перезагрузки. После исправления повторите установку.
+
 Для Android публикуются два APK. Оба поддерживают телефоны, планшеты, телевизоры Android TV и ТВ-приставки:
 
 | Устройства | Окончание имени APK |
@@ -40,6 +42,10 @@ Windows 7, 10 и 11 (x64 и ARM64), Linux (пакеты deb для amd64 и arm6
 ## Сервер
 
 **[AmneziaGeo Server](https://github.com/ytreeeeeeeeeeee/amneziageo_server/blob/master/README.ru.md)** - панель управления своим сервером AmneziaWG на Linux: клиенты с конфигурациями, QR-кодами и подписками, шаблоны, маршрутизация по гео-базам и доменам через другие серверы, резолвер для клиентов. Гео-источники, списки маршрутизации и подписку такого сервера клиент читает сам; любой другой сервер AmneziaWG тоже подходит. Установка и настройка - на **[сайте документации сервера](https://bor-project.github.io/amneziageo_server/index.ru.html)**.
+
+## Связь с автором
+
+[bor.project.mail@gmail.com](mailto:bor.project.mail@gmail.com)
 
 ## Поддержать проект
 

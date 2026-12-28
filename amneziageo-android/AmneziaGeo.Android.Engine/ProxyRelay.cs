@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Channels;
 using AmneziaGeo.Geo;
 using AmneziaGeo.Ipc;
 using AmneziaGeo.Routing;
@@ -27,8 +28,6 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     // byte path; a destination's share stays exact either way, only its rate settles a fraction of a second later.
     private const int CountEvery = 262144;
     private const int ConnectTimeoutMs = 8000;
-    private const int MinSweepMs = 5_000;
-    private const int MaxSweepMs = 60_000;
     private const int MaxEntries = 4096;
     private const int TopHosts = 6;
     private const int SessionRows = SessionReport.MaxRows;
@@ -47,6 +46,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     private readonly ConcurrentDictionary<Socket, (int Source, uint Address, int Port)?> _open = new();
     private readonly ConcurrentDictionary<(int Source, uint Address, int Port), byte> _approved = new();
     private readonly CancellationTokenSource _cts = new();
+    private readonly Channel<byte> _sweepWake = Channel.CreateBounded<byte>(1);
     private readonly Func<int, bool> _protect;
     private readonly Action<string> _log;
     private readonly Func<IPEndPoint, IPEndPoint, int> _caller;
@@ -57,6 +57,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     private readonly string _mode;
     private readonly string _rules;
     private long _idleTtlMs;
+    private long _nextSweep = long.MaxValue;
     private Socket? _listener;
     private long _accepted;
     private long _served;
@@ -149,11 +150,11 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
         var entry = Touch(host);
         if (entry.Verdict == RouteVerdict.Block)
         {
+            Release(entry);
             Interlocked.Increment(ref _blocked);
             return (null, ProxyOutcome.Blocked);
         }
 
-        Interlocked.Increment(ref entry.Live);
         var socket = await ConnectAsync(entry, port, string.Empty, ct).ConfigureAwait(false);
         if (socket is not null)
         {
@@ -173,10 +174,18 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     }
 
     // Lets a destination age again once nothing holds it.
-    private static void Release(Entry entry)
+    private void Release(Entry entry)
     {
-        Interlocked.Decrement(ref entry.Live);
-        Volatile.Write(ref entry.LastTouch, Environment.TickCount64);
+        lock (entry)
+        {
+            var now = Environment.TickCount64;
+            Volatile.Write(ref entry.LastTouch, now);
+            if (Interlocked.Decrement(ref entry.Live) == 0
+                && now + Volatile.Read(ref _idleTtlMs) < Volatile.Read(ref _nextSweep))
+            {
+                _sweepWake.Writer.TryWrite(0);
+            }
+        }
     }
 
     /// <summary>
@@ -368,7 +377,6 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     {
         var target = default(Socket);
         var entry = default(Entry);
-        var held = false;
         try
         {
             if (!FromSelf(client))
@@ -399,8 +407,6 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
                 return;
             }
 
-            Interlocked.Increment(ref entry.Live);
-            held = true;
             target = await ConnectAsync(entry, request.Port, app, ct).ConfigureAwait(false);
             if (target is null)
             {
@@ -435,10 +441,9 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
         }
         finally
         {
-            if (held)
+            if (entry is not null)
             {
-                Interlocked.Decrement(ref entry!.Live);
-                Volatile.Write(ref entry.LastTouch, Environment.TickCount64);
+                Release(entry);
             }
 
             Close(target);
@@ -610,9 +615,21 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     // Takes the entry a destination holds, deciding it on first contact and extending its life on every later one.
     private Entry Touch(string host)
     {
-        var entry = _entries.GetOrAdd(host, static (name, relay) => relay.Decide(name), this);
-        Volatile.Write(ref entry.LastTouch, Environment.TickCount64);
-        return entry;
+        while (true)
+        {
+            var entry = _entries.GetOrAdd(host, static (name, relay) => relay.Decide(name), this);
+            lock (entry)
+            {
+                if (!_entries.TryGetValue(host, out var current) || !ReferenceEquals(entry, current))
+                {
+                    continue;
+                }
+
+                Volatile.Write(ref entry.LastTouch, Environment.TickCount64);
+                Interlocked.Increment(ref entry.Live);
+                return entry;
+            }
+        }
     }
 
     // Decides a destination met for the first time.
@@ -641,6 +658,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     public void SetTtl(int seconds)
     {
         Volatile.Write(ref _idleTtlMs, Math.Max(1, seconds) * 1000L);
+        _sweepWake.Writer.TryWrite(0);
     }
 
     // Keeps what a dropped destination carried in the total.
@@ -649,47 +667,82 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
         Interlocked.Add(ref _retired, Volatile.Read(ref entry.Bytes));
     }
 
-    // Drops what nothing has used for the idle window; a destination with a live connection is never dropped.
     private async Task SweepAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        try
         {
-            var idleTtlMs = Volatile.Read(ref _idleTtlMs);
-            try
+            while (!ct.IsCancellationRequested)
             {
-                await Task.Delay((int)Math.Clamp(idleTtlMs / 5, MinSweepMs, MaxSweepMs), ct).ConfigureAwait(false);
-            }
-            catch (System.OperationCanceledException)
-            {
-                return;
-            }
-
-            var now = Environment.TickCount64;
-            foreach (var pair in _entries)
-            {
-                var entry = pair.Value;
-                if (Volatile.Read(ref entry.Live) > 0 || now - Volatile.Read(ref entry.LastTouch) < idleTtlMs)
+                _sweepWake.Reader.TryRead(out _);
+                Volatile.Write(ref _nextSweep, long.MaxValue);
+                var idleTtlMs = Volatile.Read(ref _idleTtlMs);
+                var now = Environment.TickCount64;
+                var next = long.MaxValue;
+                foreach (var pair in _entries)
                 {
+                    var entry = pair.Value;
+                    lock (entry)
+                    {
+                        if (entry.Live > 0)
+                        {
+                            continue;
+                        }
+
+                        var expires = Volatile.Read(ref entry.LastTouch) + idleTtlMs;
+                        if (expires > now)
+                        {
+                            next = Math.Min(next, expires);
+                        }
+                        else if (_entries.TryRemove(pair))
+                        {
+                            Retire(entry);
+                            Interlocked.Increment(ref _released);
+                            _log($"relay: {pair.Key} released after {idleTtlMs / 1000} s idle");
+                        }
+                    }
+                }
+
+                TrimEntries();
+                Volatile.Write(ref _nextSweep, next);
+                if (next == long.MaxValue)
+                {
+                    await _sweepWake.Reader.ReadAsync(ct).ConfigureAwait(false);
                     continue;
                 }
 
-                if (_entries.TryRemove(pair.Key, out _))
+                using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var delay = TimeSpan.FromMilliseconds(Math.Max(0, next - Environment.TickCount64));
+                wake.CancelAfter(delay);
+                try
                 {
-                    Retire(entry);
-                    Interlocked.Increment(ref _released);
-                    _log($"relay: {pair.Key} released after {idleTtlMs / 1000} s idle");
+                    await _sweepWake.Reader.ReadAsync(wake.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
                 }
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+    }
 
-            // A cache that outgrows its cap stops being a cache; the coldest go first.
-            if (_entries.Count > MaxEntries)
+    private void TrimEntries()
+    {
+        var excess = _entries.Count - MaxEntries;
+        if (excess <= 0)
+        {
+            return;
+        }
+
+        foreach (var pair in _entries.OrderBy(item => Volatile.Read(ref item.Value.LastTouch)).Take(excess))
+        {
+            var entry = pair.Value;
+            lock (entry)
             {
-                foreach (var pair in _entries.OrderBy(item => Volatile.Read(ref item.Value.LastTouch)).Take(_entries.Count - MaxEntries))
+                if (entry.Live == 0 && _entries.TryRemove(pair))
                 {
-                    if (Volatile.Read(ref pair.Value.Live) == 0 && _entries.TryRemove(pair.Key, out _))
-                    {
-                        Retire(pair.Value);
-                    }
+                    Retire(entry);
                 }
             }
         }
@@ -859,6 +912,7 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
     {
         /// <inheritdoc/>
         public Socket Socket { get; } = socket;
+        private int _disposed;
 
         /// <inheritdoc/>
         public void Count(int bytes)
@@ -869,8 +923,11 @@ internal sealed class ProxyRelay : IProxyOutbound, IDisposable
         /// <inheritdoc/>
         public void Dispose()
         {
-            Release(entry);
-            relay.Close(Socket);
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                relay.Release(entry);
+                relay.Close(Socket);
+            }
         }
     }
 

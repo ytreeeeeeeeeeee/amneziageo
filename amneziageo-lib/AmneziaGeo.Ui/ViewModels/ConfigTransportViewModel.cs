@@ -243,6 +243,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SignalSwitch))]
     [NotifyPropertyChangedFor(nameof(SignalMarkState))]
+    [NotifyPropertyChangedFor(nameof(SignalEditable))]
     private bool _signalOffered;
 
     // Whether a server of ours answered for the configuration.
@@ -284,6 +285,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(RoutingSwitch))]
     [NotifyPropertyChangedFor(nameof(RoutingSwitchTip))]
+    [NotifyPropertyChangedFor(nameof(RoutingEditable))]
     private bool _serverListsOnly;
 
     /// <summary>
@@ -298,7 +300,8 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// <summary>
     /// Why the routing switch stands where it is; none while it is free.
     /// </summary>
-    public string? RoutingSwitchTip => ServerListsOnly ? Loc.Instance.Get("Main_ServerListsOnly") : null;
+    public string? RoutingSwitchTip => ServerListsOnly ? Loc.Instance.Get("Main_ServerListsOnly")
+        : RoutingEditable ? null : Loc.Instance.Get("Transport_ManagedByServer");
 
     // The reach of the access the agent holds: the whole tunnel network or the server alone.
     private bool _inboundNetwork;
@@ -583,7 +586,7 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         // Any edit clears a stale validation / status line (#3).
         StatusMessage = string.Empty;
 
-        var dirty = ServicePortDirty || ProxySelectionDirty || UseWebSocket != _baseUseWebSocket
+        var dirty = ServicePortDirty || ProxySelectionDirty || _draftProxyPlanChanged || UseWebSocket != _baseUseWebSocket
             || !string.Equals(WebSocketHost, _baseWebSocketHost, StringComparison.Ordinal)
             || !string.Equals(WebSocketPort, _baseWebSocketPort, StringComparison.Ordinal)
             || AuthMode != _baseAuthMode
@@ -727,20 +730,20 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
     /// <inheritdoc />
     public bool CanCommit()
     {
-        if (ConfigTransport.PortOf(ServicesPort) < 0)
+        if (!IsXray && ConfigTransport.PortOf(ServicesPort) < 0)
         {
             StatusMessage = Loc.Instance.Get("Transport_InvalidPort");
             return false;
         }
 
-        if (UseWebSocket && WebSocketManual && ConfigTransport.PortOf(WebSocketPort) < 0)
+        if (!IsXray && UseWebSocket && WebSocketManual && ConfigTransport.PortOf(WebSocketPort) < 0)
         {
             StatusMessage = Loc.Instance.Get("Transport_InvalidPort");
             return false;
         }
 
         var mtuVal = Mtu.Trim();
-        if (!IsMtuReadOnly && mtuVal.Length > 0
+        if (!IsMtuReadOnly && (IsXray || mtuVal.Length > 0)
             && (!int.TryParse(mtuVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu) || mtu is < MtuModes.MinMtu or > MtuModes.MaxMtu))
         {
             StatusMessage = Loc.Instance.Get("Transport_InvalidMtu", MtuModes.MinMtu, MtuModes.MaxMtu);
@@ -777,6 +780,11 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
         IsBusy = true;
         try
         {
+            if (IsXray)
+            {
+                return await SaveProfileChoicesAsync();
+            }
+
             // A size travels only with the mode that takes one; the others keep whatever was stored.
             var mtuVal = IsMtuReadOnly ? string.Empty : Mtu.Trim();
             var network = WholeNetwork();
@@ -832,6 +840,11 @@ internal sealed partial class ConfigTransportViewModel : ViewModelBase, IEditSco
                 {
                     return false;
                 }
+            }
+
+            if (ack.Ok && !await SaveDraftProxyPlanAsync())
+            {
+                return false;
             }
 
             // Only a failure reason stays inline; a reconnect need shows as the mark by the connect control (RestartRequired).

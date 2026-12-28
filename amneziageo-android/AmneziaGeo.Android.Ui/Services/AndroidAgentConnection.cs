@@ -22,7 +22,7 @@ namespace AmneziaGeo.Android.Ui.Services;
 /// In-process agent for the Android head: persists configs, projects status snapshots, and drives
 /// the tunnel through <see cref="GeoVpnService"/>.
 /// </summary>
-internal sealed partial class AndroidAgentConnection : IAgentConnection
+internal sealed partial class AndroidAgentConnection : IAgentConnection, ILinkSampleSource, ILogFollowSource
 {
     private readonly Dictionary<string, string> _configs = new(StringComparer.Ordinal);
     private readonly ConfigNameClaims _configNames;
@@ -46,7 +46,6 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
     // How long a probe handed to the tunnel is waited for, and how often its result is looked for.
     private const int ProbeWaitMs = 40_000;
-    private const int ProbePollMs = 250;
 
     // How long the tunnel is waited for while it asks the server of a configuration before a switch.
     private const int SwitchWaitMs = 15_000;
@@ -60,7 +59,6 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
     // Leaves the start-up rush to the interface before the first geo check goes out.
     private const int GeoStartDelaySeconds = 5;
-    private const int GeoTickSeconds = 60;
 
     // The pause before a source a scheduled check did not reach is asked again, and how many times.
     private const int GeoRecheckMinutes = 10;
@@ -68,20 +66,22 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private const int MinGeoIntervalHours = 1;
     private const int MaxGeoIntervalHours = 24 * 7;
 
-    // Seconds between two looks at whose subscription interval has run out.
-    private const int SubscriptionTickSeconds = 900;
     private const int DefaultSubscriptionIntervalHours = 12;
 
     // How long the networks the device stands in are taken as read for the window.
     private const int LocalReadMs = 10_000;
-    private static readonly string AppVersion = ReadAppVersion();
+    internal static string AppVersion { get; } = ReadAppVersion();
 
     private readonly SqliteStateStore _store;
     private IReadOnlyList<TransportProxySummary> _transportProxies = [];
-    private IReadOnlyDictionary<string, TransportProxySelection> _transportSelections = new Dictionary<string, TransportProxySelection>();
+    private IReadOnlyDictionary<string, (TransportProxySelection Selection, ProxyFailoverPlan Plan)> _transportSelections =
+        new Dictionary<string, (TransportProxySelection, ProxyFailoverPlan)>();
     private readonly SemaphoreSlim _transportRefreshGate = new(1, 1);
+    private readonly SemaphoreSlim _offerRefreshGate = new(1, 1);
+    private string? _signalRebuilding;
     private readonly GeoConfigurator _geo;
     private readonly GeoFileUpdater _geoUpdater;
+    private readonly GeoProgressPublisher _geoProgress;
     private readonly AndroidGeoFileStore _geoFiles;
     private readonly GeoUpdateChecker _geoChecker;
     private readonly AndroidAgentLog _log;
@@ -116,11 +116,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private IReadOnlyDictionary<string, SubscriptionMember> _members = new Dictionary<string, SubscriptionMember>(StringComparer.Ordinal);
 
     // Subscriptions whose server holds another revision than the one read last.
-    private IReadOnlySet<string> _stale = new HashSet<string>(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, string> _stale = new Dictionary<string, string>(StringComparer.Ordinal);
     private IReadOnlyList<GeoSource> _geoSources = [];
     private IReadOnlyList<GeoFileMetadata> _geoFileMeta = [];
-    private readonly HashSet<string> _updatingSources = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string?> _sourceErrors = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _updatingSources = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _sourceErrors = new(StringComparer.Ordinal);
 
     // Per-source download volume while a base is being fetched.
     private readonly ConcurrentDictionary<string, GeoDownload> _sourceProgress = new(StringComparer.Ordinal);
@@ -137,8 +137,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private PendingLaunch? _pendingLaunch;
 
     private sealed record PendingLaunch(string Id, string Config, bool PlanAttributed, string DownNotice,
-        bool RestartRequired, IReadOnlyList<RoutingRuleSource> RoutingSources);
+        bool RestartRequired, IReadOnlyList<RoutingRuleSource> RoutingSources, VpnRequest? Previous);
     private readonly Handler _ticks = new(Looper.MainLooper!);
+    private readonly object _tickGate = new();
+    private int _watchGeneration;
+    private bool _watchScheduled;
 
     // Когда голова собирала снимок по показанию связи.
     private long _linkToldAt;
@@ -170,8 +173,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private bool _dialWanted;
 
     // Сколько ждать остановки туннеля перед подъёмом заново.
-    private const int RestartTickMs = 100;
-    private const int RestartWaitTicks = 50;
+    private static readonly TimeSpan RestartWait = TimeSpan.FromSeconds(5);
 
     // Setting keys of the retry, which this platform holds fixed.
     private const string PeriodicReconnectKey = "periodic-reconnect-enabled";
@@ -182,6 +184,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
     // Failed attempts in a row of the connect the tunnel is dialling.
     private int _retryAttempt;
+    private DialPathIssue _retryPathIssue;
     private bool _started;
 
     // Whether a listener was there when the agent announced itself.
@@ -199,14 +202,20 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     // Whether the plan in force adds the named applications to the rules by connection; read off the plan when the
     // process has not built one yet.
     private bool? _planAttributed;
-    private bool _geoAutoCheck = true;
-    private int _geoCheckIntervalHours = 24;
-    private bool _subscriptionAutoRefresh = true;
+    private volatile bool _geoAutoCheck = true;
+    private volatile int _geoCheckIntervalHours = 24;
+    private volatile bool _subscriptionAutoRefresh = true;
     private CancellationTokenSource? _subscriptionChecks;
-    private int _subscriptionIntervalHours = DefaultSubscriptionIntervalHours;
+    private volatile int _subscriptionIntervalHours = DefaultSubscriptionIntervalHours;
+    private readonly ScheduleSignal _subscriptionSchedule = new();
+    private readonly SemaphoreSlim _subscriptionMonitorGate = new(1, 1);
+    private readonly LinkedChangeMonitor _linkedSubscriptions = new();
+    private IReadOnlyList<(string Name, int Hours, DateTimeOffset? CheckedAt, string Offered)> _subscriptionDates = [];
     private DateTimeOffset _geoCheckedAt;
     private readonly GeoRecheck _geoRecheck = new(TimeSpan.FromMinutes(GeoRecheckMinutes), GeoRechecks);
     private readonly CancellationTokenSource _geoChecks = new();
+    private readonly ScheduleSignal _geoSchedule = new();
+    private readonly SemaphoreSlim _geoDownloadGate = new(1, 1);
     private bool _alwaysOn;
     private bool _alwaysOnLockdown;
     private LocalProxyOptions _proxyOptions = new();
@@ -217,6 +226,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     public event Action? Disconnected;
 
     public event Action<StatusSnapshot>? SnapshotReceived;
+
+    public event Action<LinkUpdate>? LinkSampleReceived;
 
     /// <summary>
     /// The in-process agent instance.
@@ -261,6 +272,15 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         _geo = new GeoConfigurator(_store, geoFiles);
         _log = new AndroidAgentLog(System.IO.Path.Combine(dir, "log.db"));
         _log.Context = NetworkContext;
+        _geoProgress = new GeoProgressPublisher(() =>
+        {
+            if (!_disposed)
+            {
+                PushSnapshot();
+            }
+
+            return Task.CompletedTask;
+        }, ex => _log.Warn("geo", "the rule database download status could not be sent", ex));
         _updater = new AndroidUpdater(_httpClient, _log, PushSnapshot, AppVersion, UpdateServers, Save);
         _offers = new ServerOffers(
             _store,
@@ -276,7 +296,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 : Task.FromResult(new HelloReply(null, false)),
             askManual: (point, ct) => ServerHello.AskAsync(point,
                 (context, token) => PastTunnel.ConnectProxyAsync(context.DnsEndPoint, token), ct),
-            assignDefault: false);
+            assignDefault: false,
+            runningProxy: VpnBridge.ReadRunningTransport);
         _loadTask = new(() => Task.Run(EnsureLoaded));
         _initTask = new(() => Task.Run(InitAsync));
     }
@@ -347,6 +368,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         _events = new VpnBridge.Listener { Handler = OnVpnEvent };
         VpnBridge.Listen(Application.Context, _events, VpnBridge.ActionEvent);
         MainActivity.Resumed += SyncTunnelState;
+        MainActivity.Resumed += _geoSchedule.Notify;
         MainActivity.ShownChanged += PaceWatch;
         MainActivity.ShownChanged += WatchLinks;
         MainActivity.ShownChanged += WatchSubscriptions;
@@ -355,8 +377,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         Connected?.Invoke();
         PushSnapshot();
         SyncTunnelState();
-        _ticks.PostDelayed(WatchTick, HeadPace.WatchMs(MainActivity.Shown));
         _ = EnsureInitAsync().ContinueWith(_ => PushSnapshot(), TaskScheduler.Default);
+        _ = _geoProgress.RunAsync(_geoChecks.Token);
         _ = CheckGeoUpdatesAsync(_geoChecks.Token);
         WatchSubscriptions(MainActivity.Shown);
     }
@@ -370,6 +392,13 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         return IpcMessage.TryParse(ack.Message, out var key, out var args)
             ? ack with { Message = Loc.Instance.Get(key, args) }
             : ack;
+    }
+
+    /// <inheritdoc/>
+    public Task LogUiStallAsync(string message)
+    {
+        _log.Debug("ui", message);
+        return Task.CompletedTask;
     }
 
     // Reads the version the package manager reports for this build.
@@ -402,12 +431,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         _connectPreparation.Invalidate();
         _geoChecks.Cancel();
         MainActivity.Resumed -= SyncTunnelState;
+        MainActivity.Resumed -= _geoSchedule.Notify;
         MainActivity.ShownChanged -= PaceWatch;
         MainActivity.ShownChanged -= WatchLinks;
         MainActivity.ShownChanged -= WatchSubscriptions;
         WatchSubscriptions(false);
         WatchLinks(false);
-        _ticks.RemoveCallbacksAndMessages(null);
+        VpnBridge.RequestWatch(Application.Context, string.Empty, null);
+        ScheduleTunnelWatch();
         if (_events is not null)
         {
             Application.Context.UnregisterReceiver(_events);
@@ -430,7 +461,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     {
         try
         {
-            WgConfigValidator.Validate(text);
+            ProfileImport.Validate(text);
             return null;
         }
         catch (WgConfigFormatException ex)
@@ -461,9 +492,10 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                     ? new Dictionary<string, RunningTransportProxy>(StringComparer.Ordinal) { [actualTargetName] = actualTransport } : null).ConfigureAwait(false))!;
 
             await RefreshTransportProxiesAsync().ConfigureAwait(false);
-            if (proxyAck.Ok && command.Op == IpcContract.OpProxyFailover && command.Args.Count == 2)
+            if (proxyAck.Ok && command.Op == IpcContract.OpProxyFailover && command.Args.Count is 2 or 3)
             {
-                if (_boundTarget == command.Args[0] && VpnBridge.ReadRequest() is { ProxyCandidates: null })
+                if (_boundTarget == command.Args[0] && VpnBridge.ReadRequest() is { ProxyCandidates: null }
+                    && await TransportProxyCatalog.For(_store).FailoverAsync(command.Args[0]).ConfigureAwait(false) is not null)
                 {
                     RequireRestart();
                 }
@@ -484,6 +516,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 if (args.Count < 2)
                 {
                     return Fail();
+                }
+
+                if (command.Op == IpcContract.OpImportConfig && XrayLinkCodec.IsImportBlocked(args[1]))
+                {
+                    return ProfileImport.XrayImportRefusal();
                 }
 
                 var rejected = RejectBadConfig(args[1]);
@@ -527,6 +564,24 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
             case IpcContract.OpListSubscriptions:
                 return await ListSubscriptionsAsync().ConfigureAwait(false);
+
+            case IpcContract.OpListVpnNodes:
+            case IpcContract.OpPrioritizeVpnNode:
+            {
+                await EnsureInitAsync().ConfigureAwait(false);
+                var configText = args.Count > 0 && args[0] is { Length: > 0 } name ? _configs.GetValueOrDefault(name) : null;
+                var ack = await Task.Run(() => VpnPriorityCommands.ExecuteAsync(_store, command, CancellationToken.None,
+                    _ => configText)).ConfigureAwait(false);
+                if (ack.Ok && command.Op == IpcContract.OpPrioritizeVpnNode)
+                {
+                    await RefreshRunningTransportAsync().ConfigureAwait(false);
+                }
+
+                return ack;
+            }
+
+            case IpcContract.OpResetHelloCache:
+                return await ResetHelloCacheAsync(args).ConfigureAwait(false);
 
             case IpcContract.OpApplyConfigUpdate:
                 return await ApplyConfigurationUpdateAsync(args).ConfigureAwait(false);
@@ -576,6 +631,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
             case IpcContract.OpUpdateSource:
                 return await UpdateSourceAsync(args);
+
+            case IpcContract.OpRestoreGeoDefaults:
+                await EnsureInitAsync().ConfigureAwait(false);
+                var restored = await GeoDefaults.RestoreAsync(_store, CancellationToken.None).ConfigureAwait(false);
+                return await UpdateSourcesAsync(restored).ConfigureAwait(false);
 
             case IpcContract.OpUpdateSources:
             case IpcContract.OpDownloadGeo:
@@ -634,6 +694,13 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             case IpcContract.OpSetWebSocket:
                 return await SetWebSocketAsync(args);
 
+            case IpcContract.OpSetProfileChoices:
+                await EnsureInitAsync().ConfigureAwait(false);
+                var choicesAck = await ProfileChoiceCommands.SetAsync(_store, args).ConfigureAwait(false);
+                await RefreshTransportsAsync().ConfigureAwait(false);
+                PushSnapshot();
+                return choicesAck;
+
             case IpcContract.OpSetServicesPort:
                 await EnsureInitAsync().ConfigureAwait(false);
                 var servicesAck = await ConfigServicePortCommands.SetAsync(_store, args, args.Count > 0 && _configs.ContainsKey(args[0])).ConfigureAwait(false);
@@ -670,7 +737,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
             case IpcContract.OpDownloadUpdate:
             {
-                var started = _updater.StartDownload(CancellationToken.None);
+                var version = args.Count > 0 ? args[0] : null;
+                var started = _updater.StartDownload(version, CancellationToken.None);
                 PushSnapshot();
                 return started;
             }
@@ -679,7 +747,10 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 return _updater.Cancel();
 
             case IpcContract.OpApplyUpdate:
-                return await _updater.InstallAsync(CancellationToken.None).ConfigureAwait(false);
+            {
+                var version = args.Count > 0 ? args[0] : null;
+                return await _updater.InstallAsync(version, CancellationToken.None).ConfigureAwait(false);
+            }
 
             // The agent owns the download here, so a client report changes nothing.
             case IpcContract.OpReportUpdateDownload:
@@ -715,6 +786,9 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             case IpcContract.OpLinkNow:
                 return LookAtLink();
 
+            case IpcContract.OpWatchLink:
+                return WatchLink(args);
+
             case IpcContract.OpProbeServers:
                 return await ProbeServersAsync(CancellationToken.None).ConfigureAwait(false);
 
@@ -749,9 +823,9 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         }
     }
 
-    internal Task<IpcAck> SetConnectionAsync(string desired, bool allowPermissionPrompt = true) => desired == "disconnect"
+    internal Task<IpcAck> SetConnectionAsync(string desired, bool allowPermissionPrompt = true, string? target = null) => desired == "disconnect"
         ? Task.FromResult(_connectPreparation.Disconnect(DisconnectTunnel).Ack)
-        : QueueConnectAsync(allowPermissionPrompt: allowPermissionPrompt);
+        : QueueConnectAsync(allowPermissionPrompt: allowPermissionPrompt, target: target);
 
     private Task<IpcAck> QueueConnectAsync(long? afterDisconnect = null, bool allowPermissionPrompt = true, string? target = null)
     {
@@ -774,11 +848,15 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         Save();
         _log.Info("agent", "disconnect requested");
 
-        // Revocation and promotion compete for one file. If promotion won, stop that committed session only.
+        _retryPathIssue = DialPathIssue.None;
         var committed = VpnBridge.ReadRequest();
         if (VpnBridge.IsRunning(Application.Context) && (committed is not null || _boundStatus == ConnectionStatus.Connected))
         {
-            VpnBridge.RequestStop(Application.Context, committed?.SessionId ?? string.Empty);
+            _active = false;
+            _boundStatus = ConnectionStatus.Disconnecting;
+            VpnBridge.ClearRequest();
+            VpnBridge.RequestStop(Application.Context, committed?.SessionId);
+            PushSnapshot();
         }
         else
         {
@@ -796,7 +874,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return true;
         }
 
-        if (!VpnBridge.DropStagedRequest(launch.Id))
+        if (!VpnBridge.TryRestoreStagedRequest(launch.Id, launch.Previous)
+            && VpnBridge.ReadRequest() is { StartClaimed: false } request && request.SessionId == launch.Id)
         {
             return false;
         }
@@ -915,6 +994,9 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         var front = selectedProxy.Proxy?.Record.Proxy.Transport == "websocket" ? WsEndpoint.From(selectedProxy.Proxy) : (WsEndpoint?)null;
         var ipv6 = Ipv6Plan.Enabled(transport, configText);
         var signal = TunnelSignal.Of(offer, configText, ipv6, transport?.AllowSignal != false);
+        var linked = selectedProxy.Proxy is null && candidates is null
+            ? await LinkedVpn.ExportAsync(_store, configName, configText, ct).ConfigureAwait(false)
+            : null;
         var request = new VpnRequest(configText, configName,
             session.Mode == "off" ? null : session.Mode, session.Mode == "off" ? null : session.Packages,
             transport?.Mtu ?? 0, ipv6, front?.Address(), front?.Port ?? 0,
@@ -926,42 +1008,45 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             HoldTraffic: transport?.HoldTraffic != false,
             VpnDns: vpnDns is null ? null : [.. vpnDns.Servers], VpnDnsNetwork: vpnDns?.Network == true,
             Plan: session.Plan, PlanStamp: session.Stamp,
-            TransportProxy: selectedProxy.Proxy, ProxyCandidates: candidates);
+            TransportProxy: selectedProxy.Proxy, ProxyCandidates: candidates, TransportProxyFault: selectedProxy.Fault,
+            AllowSignalDisconnect: signal?.AllowDisconnect ?? true, Linked: linked, LinkedDns: dns,
+            LinkedIpv6: Ipv6Modes.Of(transport));
         ct.ThrowIfCancellationRequested();
-        var id = VpnBridge.StageRequest(request);
-        var delivery = new PendingLaunch(id, configName, session.Plan.TunnelApps.Count > 0,
-            DownKey(configName, words), restart, session.Plan.Sources);
-        var started = false;
-        try
+        return _connectPreparation.Apply(() =>
         {
-            return _connectPreparation.Apply(() =>
+            if (selectedTarget != _selectedTarget || claimed.Read(configName) != configText)
             {
-                if (!string.Equals(selectedTarget, _selectedTarget, StringComparison.Ordinal))
-                {
-                    RestoreCancelledPreparation();
-                    return VpnConnectPreparation.Cancelled;
-                }
-
-                _log.Info("agent", $"connect requested: config '{configName}', app rules {AppRulesLine(session.Mode, session.Packages.Length, session.Plan.TunnelApps.Count > 0)}"
-                    + $"{BypassLine(session.Bypass.Length)}, plan {(session.Rebuilt ? "ready" : "unchanged")} in {System.Environment.TickCount64 - planStarted} ms");
-                if (!RevokePendingLaunch())
-                {
-                    throw new IOException("could not revoke the previous pending VPN launch");
-                }
-
-                StartService(id);
-                _pendingLaunch = delivery;
-                started = true;
-                return new IpcAck(true, "connecting");
-            }, ct);
-        }
-        finally
-        {
-            if (!started)
-            {
-                VpnBridge.DropStagedRequest(id);
+                RestoreCancelledPreparation();
+                return VpnConnectPreparation.Cancelled;
             }
-        }
+
+            _log.Info("agent", $"connect requested: config '{configName}', app rules {AppRulesLine(session.Mode, session.Packages.Length, session.Plan.TunnelApps.Count > 0)}"
+                + $"{BypassLine(session.Bypass.Length)}, plan {(session.Rebuilt ? "ready" : "unchanged")} in {System.Environment.TickCount64 - planStarted} ms");
+            if (!RevokePendingLaunch())
+            {
+                throw new IOException("could not revoke the previous pending VPN launch");
+            }
+
+            var staged = VpnBridge.TryStageRequest(request);
+            if (staged.Request is not { } wanted)
+            {
+                throw new IOException("could not stage the VPN session");
+            }
+
+            _pendingLaunch = new PendingLaunch(wanted.SessionId, configName, session.Plan.TunnelApps.Count > 0,
+                DownKey(configName, words), restart, session.Plan.Sources, staged.Previous);
+            try
+            {
+                StartService(wanted.SessionId, configName);
+            }
+            catch
+            {
+                RevokePendingLaunch();
+                throw;
+            }
+
+            return new IpcAck(true, "connecting");
+        }, ct);
     }
 
     private IpcAck ConnectStartFailed(bool restartRequired, Exception error)
@@ -1019,21 +1104,12 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private async Task<string> AskedAsync(string name, string text, ResolvedTransportProxy? selectedProxy, CancellationToken ct)
     {
         var front = selectedProxy?.Record.Proxy.Transport == "websocket" ? WsEndpoint.From(selectedProxy) : (WsEndpoint?)null;
-        var id = Guid.NewGuid().ToString("N");
-        VpnBridge.ClearSwitchResult();
-        VpnBridge.WriteSwitch(new SwitchRequest(text, name, front?.Address(), front?.Port ?? 0, front?.Offered ?? false, EngineLogLevel(_logLevel), selectedProxy, id));
-        try
-        {
-            VpnBridge.RequestSwitch(Application.Context);
-            return await SwitchGuard
-                .AwaitAsync(() => VpnBridge.ReadSwitchResult(id), SwitchWaitMs, ProbePollMs, pause => Task.Delay(pause, ct))
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            VpnBridge.ClearSwitchResult();
-            VpnBridge.ClearSwitch();
-        }
+        var request = new SwitchRequest(text, name, front?.Address(), front?.Port ?? 0, front?.Offered ?? false,
+            EngineLogLevel(_logLevel), selectedProxy);
+        var timeout = TimeSpan.FromMilliseconds(SwitchWaitMs);
+        var verdict = await VpnBridge.SendCommandAsync(Application.Context, VpnBridge.ActionSwitch, request, timeout, ct)
+            .ConfigureAwait(false);
+        return verdict?.Trim() ?? SwitchVerdict.Unknown;
     }
 
     // Puts the head back on the configuration the tunnel stands on: the server of the one asked for kept silent.
@@ -1086,12 +1162,13 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         };
     }
 
-    private static void StartService(string sessionId)
+    private static void StartService(string sessionId, string name)
     {
         var context = Application.Context;
         using var intent = new Intent(context, typeof(GeoVpnService));
         intent.SetAction(GeoVpnService.ActionConnect);
         intent.PutExtra(GeoVpnService.ExtraSessionId, sessionId);
+        intent.PutExtra(GeoVpnService.ExtraName, name);
         using var service = OperatingSystem.IsAndroidVersionAtLeast(26)
             ? context.StartForegroundService(intent)
             : context.StartService(intent);
@@ -1229,9 +1306,15 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return;
         }
 
-        if (VpnBridge.IsRunning(Application.Context))
+        var running = VpnBridge.IsRunning(Application.Context);
+        if (ReconcileDisconnect(running))
         {
-            VpnBridge.RequestState(Application.Context);
+            return;
+        }
+
+        if (running)
+        {
+            VpnBridge.RequestState(Application.Context, MainActivity.Shown);
             return;
         }
 
@@ -1279,28 +1362,56 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         }
     }
 
-    // Looks at the tunnel process and comes back after the pause.
-    private void WatchTick()
+    private void WatchTick(int generation)
     {
-        if (_disposed)
+        lock (_tickGate)
         {
-            return;
+            if (!_watchScheduled || generation != _watchGeneration)
+            {
+                return;
+            }
+
+            _watchScheduled = false;
         }
 
-        LookAtTunnel();
-        _ticks.PostDelayed(WatchTick, HeadPace.WatchMs(MainActivity.Shown));
+        if (WatchesTunnel)
+        {
+            LookAtTunnel();
+            ScheduleTunnelWatch();
+        }
     }
 
-    // Ставит взгляды на процесс туннеля на темп окна, которое пришло на экран или ушло с него.
+    private bool WatchesTunnel => _started && !_disposed
+        && (_active || _boundStatus == ConnectionStatus.Disconnecting);
+
     private void PaceWatch(bool shown)
     {
-        if (_disposed)
+        ScheduleTunnelWatch(reset: true);
+        if (WatchesTunnel)
         {
-            return;
+            VpnBridge.RequestState(Application.Context, shown);
         }
+    }
 
-        _ticks.RemoveCallbacksAndMessages(null);
-        _ticks.PostDelayed(WatchTick, HeadPace.WatchMs(shown));
+    private void ScheduleTunnelWatch(bool reset = false)
+    {
+        lock (_tickGate)
+        {
+            var watches = WatchesTunnel;
+            if (!reset && _watchScheduled == watches)
+            {
+                return;
+            }
+
+            _ticks.RemoveCallbacksAndMessages(null);
+            var generation = ++_watchGeneration;
+            _watchScheduled = watches;
+            if (watches)
+            {
+                var delay = HeadPace.WatchMs(MainActivity.Shown);
+                _ticks.PostDelayed(() => WatchTick(generation), delay);
+            }
+        }
     }
 
     /// <summary>
@@ -1314,7 +1425,19 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         }
     }
 
-    // Asks the tunnel to keep its echoes at the watched pace and answers with what it showed last.
+    private IpcAck WatchLink(IReadOnlyList<string> args)
+    {
+        if (args.Count == 0)
+        {
+            return Fail();
+        }
+
+        var name = MainActivity.Shown && _active && _boundTarget is { } bound
+            && args.Skip(1).Contains(bound, StringComparer.Ordinal) ? bound : null;
+        VpnBridge.RequestWatch(Application.Context, args[0], name);
+        return Ok();
+    }
+
     private IpcAck LookAtLink()
     {
         if (!_active || _boundTarget is not { Length: > 0 } name)
@@ -1322,7 +1445,6 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return new IpcAck(true, string.Empty);
         }
 
-        VpnBridge.RequestWatch(Application.Context);
         return new IpcAck(true, _linkNow.ToRow(name));
     }
 
@@ -1340,17 +1462,38 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         PushSnapshot();
     }
 
-    // Takes a session whose tunnel process is gone: raised again while the window is on the screen, shown as down
-    // otherwise.
-    private bool LookAtTunnel() => _connectPreparation.Apply(() =>
+    private bool ReconcileDisconnect(bool running)
     {
-        if (_connectPreparation.IsPending)
+        if (_boundStatus != ConnectionStatus.Disconnecting)
         {
             return false;
         }
 
+        if (running && VpnBridge.ReadStage() is not { Stage: VpnStage.Disconnected or VpnStage.Failed })
+        {
+            return false;
+        }
+
+        OnVpnStateChanged(VpnStage.Disconnected, null);
+        return true;
+    }
+
+    // Restores the VPN state after the tunnel process exits.
+    private bool LookAtTunnel()
+    {
+        if (_connectPreparation.IsPending || _pendingLaunch is not null)
+        {
+            return false;
+        }
+
+        var running = VpnBridge.IsRunning(Application.Context);
+        if (ReconcileDisconnect(running))
+        {
+            return true;
+        }
+
         var active = _active;
-        var step = _watch.Look(active, VpnBridge.IsRunning(Application.Context), active && StillWanted(), MainActivity.Shown,
+        var step = _watch.Look(active, running, active && StillWanted(), MainActivity.Shown,
             System.Environment.TickCount64);
         if (step is not { } taken)
         {
@@ -1372,7 +1515,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         }
 
         return true;
-    });
+    }
 
     // Whether the session that stood is still asked for: nobody took it down and the tunnel did not close it itself.
     private bool StillWanted() =>
@@ -1422,6 +1565,17 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return;
         }
 
+        if (intent.GetStringExtra(VpnBridge.ExtraRoutingChanged) is { Length: > 0 } config)
+        {
+            if (string.Equals(config, _boundTarget, StringComparison.Ordinal))
+            {
+                _offers.WarmFresh(config, _configs.GetValueOrDefault(config), OfferChangedAsync, CancellationToken.None,
+                    refreshed: () => FollowSignalAsync(config));
+            }
+
+            return;
+        }
+
         var trace = intent.GetStringExtra(VpnBridge.ExtraTrace);
         if (trace is not null)
         {
@@ -1451,9 +1605,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return;
         }
 
-        if (VpnBridge.ReadNow(intent) is { } shown)
+        if (VpnBridge.ReadLinkSample(intent) is { } sample)
         {
-            _linkNow = shown;
+            if (_active && sample.Config == _boundTarget)
+            {
+                _linkNow = sample.Now;
+                LinkSampleReceived?.Invoke(sample);
+            }
+
             return;
         }
 
@@ -1487,8 +1646,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             _appliedRoutingSources = launch.RoutingSources;
             _downNotice = launch.DownNotice;
         }
-        else if (launchId is not null && (!_dialWanted || _connectPreparation.IsPending
-            || VpnBridge.ReadRequest()?.SessionId != launchId))
+        else if (_connectPreparation.IsPending || launchId is not null
+            && (_dialWanted ? VpnBridge.ReadRequest()?.SessionId != launchId : stageValue != (int)VpnStage.Disconnected))
         {
             return;
         }
@@ -1508,10 +1667,20 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         _alwaysOnLockdown = intent.GetBooleanExtra(VpnBridge.ExtraLockdown, false);
         Heard(stage);
         OnVpnStateChanged(stage, intent.GetStringExtra(VpnBridge.ExtraDetail),
-            reason, intent.GetIntExtra(VpnBridge.ExtraRetry, 0));
+            reason, intent.GetIntExtra(VpnBridge.ExtraRetry, 0), ReadRetryPathIssue(intent));
     }
 
-    private void OnVpnStateChanged(VpnStage stage, string? detail, string? reason = null, int retry = 0)
+    private static DialPathIssue ReadRetryPathIssue(Intent intent)
+    {
+        var issue = (DialPathIssue)intent.GetIntExtra(VpnBridge.ExtraRetryPathIssue, 0);
+        return (issue is DialPathIssue.Server or DialPathIssue.Proxy)
+            && intent.GetStringExtra(VpnBridge.ExtraRetryPathSession) is { Length: > 0 } sessionId
+            && VpnBridge.ReadRequest()?.SessionId == sessionId
+            ? issue : DialPathIssue.None;
+    }
+
+    private void OnVpnStateChanged(VpnStage stage, string? detail, string? reason = null, int retry = 0,
+        DialPathIssue retryPathIssue = DialPathIssue.None)
     {
         if (stage is VpnStage.Connecting or VpnStage.Connected && !_dialWanted && !VpnBridge.HasRequest())
         {
@@ -1523,6 +1692,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         var session = string.IsNullOrEmpty(detail) ? _selectedTarget : detail;
         var again = stage == VpnStage.Connecting && retry > _retryAttempt;
         _retryAttempt = stage == VpnStage.Connecting ? retry : 0;
+        _retryPathIssue = stage == VpnStage.Connecting ? retryPathIssue : DialPathIssue.None;
         switch (stage)
         {
             case VpnStage.Connecting:
@@ -1532,17 +1702,20 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 break;
             case VpnStage.Connected:
                 _active = true;
-                if (_boundStatus != ConnectionStatus.Connected)
+                var connected = _boundStatus != ConnectionStatus.Connected || _boundTarget != session;
+                _boundStatus = ConnectionStatus.Connected;
+                _boundTarget = session;
+                if (connected)
                 {
+                    VpnBridge.RequestState(Application.Context, MainActivity.Shown);
                     FindAppsLater();
-                    if (!string.IsNullOrEmpty(session) && _transportSelections.GetValueOrDefault(session)?.Automatic == true)
+                    if (!string.IsNullOrEmpty(session))
                     {
-                        _offers.Warm([(session, _configs.GetValueOrDefault(session))], OfferChangedAsync);
+                        _offers.WarmFresh(session, _configs.GetValueOrDefault(session), OfferChangedAsync, CancellationToken.None,
+                            refreshed: () => FollowSignalAsync(session));
                     }
                 }
 
-                _boundStatus = ConnectionStatus.Connected;
-                _boundTarget = session;
                 ClearConnectFailure();
                 break;
             case VpnStage.Disconnected:
@@ -1787,6 +1960,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
     private void PushSnapshot()
     {
+        ScheduleTunnelWatch();
         _linkUntold = false;
         if (!_active)
         {
@@ -1797,7 +1971,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         var proxy = VpnBridge.ReadProxyState();
         var reach = ProxyReach(_proxyOptions.Enabled);
         LogProxyOffer(proxy.Running, reach);
-        var (updateSources, updateSource) = _updater.Sources();
+        var updateCheckCompleted = _updater.CheckCompleted;
+        var (updateSources, updateSource, updateFault) = _updater.Sources();
+        var selected = _selectedTarget ?? string.Empty;
+        var offer = _offered.GetValueOrDefault(selected) ?? ServerOffer.None;
+        var probe = ProbeOffer.From(selected, offer);
 
         var activeChanged = Latest?.Active != _active;
         Latest = new StatusSnapshot(
@@ -1808,13 +1986,15 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             Active: _active,
             BoundStatus: _boundStatus,
             RestartRequired: _restartRequired,
-            SelectedTarget: _selectedTarget ?? string.Empty,
+            SelectedTarget: selected,
             SelectedRoutingList: FirstEnabledRoutingList,
             Sources: BuildSources(),
             ConnectFailed: _connectFailed,
             ConnectFailReason: _connectFailReason,
             ConnectFailDetail: _connectFailDetail,
             RetryAttempt: _retryAttempt,
+            RetryPathIssue: _retryPathIssue,
+            RetryPathTarget: _retryPathIssue == DialPathIssue.None ? null : _boundTarget,
             PeriodicReconnect: true,
             PeriodicReconnectIntervalSeconds: ConnectRetry.CeilingSeconds,
             EngineVersion: AndroidBuild.EngineVersion,
@@ -1828,21 +2008,23 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             SubscriptionAutoRefresh: _subscriptionAutoRefresh,
             SubscriptionRefreshIntervalHours: _subscriptionIntervalHours,
             UpdateUrl: _updater.Url,
-            UpdateAvailable: _updater.Available,
+            UpdateAvailable: _updater.Available && _updater.OfferIsCurrent,
             UpdateVersion: _updater.Version,
             UpdateSetupUrl: _updater.SetupUrl,
             UpdateDescription: _updater.Description,
             AllowPrerelease: _updater.AllowPrerelease,
             UpdateChannel: _updater.Channel,
             ReleaseChannel: AndroidBuild.ReleaseChannel,
+            TestUpdateAvailable: _updater.TestUpdateAvailable,
+            TestUpdateUrl: _updater.TestUpdateAvailable ? _updater.TestUpdateUrl : string.Empty,
             UpdateSources: updateSources,
             UpdateSource: updateSource,
-            UpdateSourceError: _updater.Fault.Text,
-            UpdateSourceErrorSince: _updater.Fault.Since,
+            UpdateSourceError: updateFault.Text,
+            UpdateSourceErrorSince: updateFault.Since,
             UpdateSetupSha256: _updater.Sha256,
             UpdateSetupPath: _updater.SetupPath,
             UpdateDownloading: _updater.Downloading,
-            UpdateDownloaded: _updater.Downloaded,
+            UpdateDownloaded: _updater.Downloaded && _updater.OfferIsCurrent,
             UpdateDownloadPercent: _updater.Percent,
             UpdateDownloadFailed: _updater.Failed,
             UpdateCancelRequested: _updater.CancelRequested,
@@ -1871,7 +2053,12 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             RoutingSetRouteCount: _routingBudget?.Count,
             RoutingSetRouteLimit: _routingBudget?.Limit,
             WaitingForRoutingLists: _waitingForLists is not null,
-            TransportProxies: _transportProxies);
+            TransportProxies: _transportProxies)
+        {
+            SupportsLogFollow = true,
+            ProbeOffer = probe,
+            UpdateCheckCompleted = updateCheckCompleted
+        };
 
         SnapshotReceived?.Invoke(Latest);
         if (activeChanged)
@@ -1980,6 +2167,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             _ = Task.Delay(LinkSettleMs).ContinueWith(_ =>
             {
                 Interlocked.Exchange(ref _linksDue, 0);
+                _linkedSubscriptions.SignalChange();
                 RetellReach();
             }, TaskScheduler.Default);
         }
@@ -2030,17 +2218,23 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private ConfigEntry Entry(string name, string config)
     {
         var transport = _transports.GetValueOrDefault(name);
+        var (proxySelection, proxyPlan) = _transportSelections.GetValueOrDefault(name);
         var bound = _active && string.Equals(_boundTarget, name, StringComparison.Ordinal);
         var handshake = bound && _handshakeUnix > 0
             ? HandshakeAge.Step(Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - _handshakeUnix))
             : -1;
         var reading = bound ? _link : LinkReading.Empty;
         var member = _members.GetValueOrDefault(name);
+        var staleRevision = member is null ? null : _stale.GetValueOrDefault(member.Subscription);
         var shown = bound ? _linkNow : LinkNow.Unknown;
         var offer = _offered.GetValueOrDefault(name);
-        var vpnDns = VpnDns.Showing(_dns.GetValueOrDefault(name), offer?.Dns(), WgConfigEditor.GetDns(config), Beside());
+        var dns = _dns.GetValueOrDefault(name);
+        var settings = ClientProfileSettings.Resolve(name, config, transport, dns, offer);
+        transport = settings.Transport;
+        dns = settings.Dns;
+        var vpnDns = VpnDns.Showing(dns, offer?.Dns(), WgConfigEditor.GetDns(config), Beside());
         var offered = member is null ? null : offer?.Subscription();
-        return new ConfigEntry(name, WgConfigEditor.GetEndpoint(config) ?? string.Empty, false, StatusFor(name), [],
+        return new ConfigEntry(name, ProfileImport.Address(config), false, StatusFor(name), [],
             WebSocket: transport?.UseWebSocket ?? false,
             Mtu: transport?.Mtu ?? 0,
             UseIpv6: Ipv6Plan.Enabled(transport, config),
@@ -2063,15 +2257,16 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             RttMs: shown.RttMs,
             Subscription: member?.Subscription ?? string.Empty,
             SubscriptionGone: member is { Present: false },
-            SubscriptionStale: member is not null && _stale.Contains(member.Subscription),
+            SubscriptionStale: staleRevision is not null,
+            SubscriptionOfferedRevision: staleRevision,
             ConfigMtu: WgConfigEditor.GetMtu(config),
             MtuMode: transport?.MtuMode ?? MtuMode.Auto,
             ResolvedMtu: MtuPlan.ResolveForLearnedLink(transport, config),
             AllowSignal: transport?.AllowSignal ?? true,
             SignalOffered: offer?.SignalAllowed == true,
             HoldTraffic: transport?.HoldTraffic ?? true,
-            VpnDnsMode: _dns.GetValueOrDefault(name)?.VpnMode ?? VpnDnsMode.Default,
-            VpnDns: _dns.GetValueOrDefault(name)?.VpnServers ?? string.Empty,
+            VpnDnsMode: dns?.VpnMode ?? VpnDnsMode.Default,
+            VpnDns: dns?.VpnServers ?? string.Empty,
             VpnDnsShown: vpnDns.Shown,
             VpnDnsNetwork: vpnDns.Network,
             ServerDns: vpnDns.Server,
@@ -2081,17 +2276,20 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             ServerOurs: offer?.Ours == true,
             SubscriptionFault: offered?.Fault ?? string.Empty,
             SubscriptionDetail: offered?.Detail ?? string.Empty,
-            TransportProxy: _transportSelections.GetValueOrDefault(name)?.Reference,
-            TransportProxyChosen: _transportSelections.GetValueOrDefault(name)?.UserChosen ?? false,
+            TransportProxy: proxySelection?.Reference,
+            TransportProxyChosen: proxySelection?.UserChosen ?? false,
             RunningTransport: bound ? VpnBridge.ReadRunningTransport(name) : null,
-            TransportProxyEnabled: _transportSelections.GetValueOrDefault(name)?.Enabled ?? true,
-            TransportProxyAutomatic: _transportSelections.GetValueOrDefault(name)?.Automatic ?? false,
+            TransportProxyEnabled: proxySelection?.Enabled ?? true,
+            TransportProxyAutomatic: proxySelection?.Automatic ?? false,
+            IsXray: XrayLinkCodec.IsLink(config), LockedSettings: settings.Locked,
+            TransportProxyPlan: proxyPlan,
             ServicesPort: transport?.ServicesPort ?? 0, DefaultServicesPort: offer?.ServicesPort() is > 0 ? offer.ServicesPort() : ConfigServices.Port(config), Ipv6Mode: Ipv6Modes.Of(transport), Ipv6Available: Ipv6Plan.Available(config), Update: _configurationUpdates.GetValueOrDefault(name));
     }
 
     private string StatusFor(string target)
     {
-        return _active && string.Equals(_boundTarget, target, StringComparison.Ordinal)
+        return (_active || _boundStatus == ConnectionStatus.Disconnecting)
+            && string.Equals(_boundTarget, target, StringComparison.Ordinal)
             ? _boundStatus
             : ConnectionStatus.Disconnected;
     }
@@ -2103,7 +2301,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     {
         await PreloadAsync().ConfigureAwait(false);
         await _log.InitializeAsync().ConfigureAwait(false);
-        _ = Task.Run(PruneLogsAsync);
+        var ct = _geoChecks.Token;
+        _ = Task.Run(() => _log.RunRetentionAsync(ct), ct);
         _log.Info("agent", "android agent started");
         _ = Task.Run(() => CrashLog.ReportPastExits(_log));
         await _store.InitializeAsync().ConfigureAwait(false);
@@ -2114,28 +2313,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         await RefreshTransportsAsync().ConfigureAwait(false);
         await RefreshRoutingSummariesAsync().ConfigureAwait(false);
         await RefreshGeoSourcesAsync().ConfigureAwait(false);
-    }
-
-    // Cuts the logs to their caps at start and on a schedule after it.
-    private async Task PruneLogsAsync()
-    {
-        while (!_disposed)
-        {
-            try
-            {
-                var pruned = await _log.PruneAsync().ConfigureAwait(false);
-                if (pruned.Total > 0)
-                {
-                    _log.Debug("agent", $"dropped the oldest {pruned.Agent} log entries, {pruned.Dns} resolver entries and {pruned.Routes} routing entries past the retention limit");
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.Warn("agent", "old log entries could not be removed: " + ex);
-            }
-
-            await Task.Delay(LogRetention.Interval).ConfigureAwait(false);
-        }
+        WarmSelectedOffer();
     }
 
     // Rebuilds the stored lists when the app started covering a rule token differently than the run that wrote them.
@@ -2156,8 +2334,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
     private async Task RefreshGeoSourcesAsync()
     {
-        _geoSources = await _store.ListGeoSourcesAsync().ConfigureAwait(false);
+        var sources = await _store.ListGeoSourcesAsync().ConfigureAwait(false);
+        var changed = !_geoSources.SequenceEqual(sources);
+        _geoSources = sources;
         _geoFileMeta = await _store.ListGeoFilesAsync().ConfigureAwait(false);
+        if (changed)
+        {
+            _geoSchedule.Notify();
+        }
     }
 
     // The geo bases shown on the sources screen: both geoip and geosite; geosite domains route on Android via resolution to IPs.
@@ -2171,7 +2355,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             var updated = meta is null
                 ? null
                 : meta.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-            var updating = _updatingSources.Contains(source.Name);
+            var updating = _updatingSources.ContainsKey(source.Name);
             var error = !updating && _sourceErrors.TryGetValue(source.Name, out var e) ? e : null;
             var volume = _sourceProgress.GetValueOrDefault(source.Name);
             list.Add(new SourceEntry(source.Name, source.Kind, source.Url, updated, meta?.CategoryCount ?? 0, updating,
@@ -2201,6 +2385,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         var name = NextSourceName(kind, position);
         var source = new GeoSource(name, kind, url, position);
         await _store.SaveGeoSourceAsync(source).ConfigureAwait(false);
+        await RefreshGeoSourcesAsync().ConfigureAwait(false);
         await UpdateOneSourceAsync(source).ConfigureAwait(false);
         await AfterSourcesChangedAsync().ConfigureAwait(false);
         return _sourceErrors.TryGetValue(name, out var err) && err is not null ? new IpcAck(false, err) : Ok();
@@ -2229,7 +2414,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
         await EnsureInitAsync().ConfigureAwait(false);
         await _store.RemoveGeoSourceAsync(args[0]).ConfigureAwait(false);
-        _sourceErrors.Remove(args[0]);
+        _sourceErrors.TryRemove(args[0], out _);
         await AfterSourcesChangedAsync().ConfigureAwait(false);
         return Ok();
     }
@@ -2251,7 +2436,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return Fail();
         }
 
-        var edited = current with { Kind = kind, Url = url };
+        var edited = current with { Kind = kind, Url = url, Pin = current.Url == url ? current.Pin : string.Empty, ExpectedSha256 = current.Url == url ? current.ExpectedSha256 : string.Empty };
         await _store.SaveGeoSourceAsync(edited).ConfigureAwait(false);
         await UpdateOneSourceAsync(edited).ConfigureAwait(false);
         await AfterSourcesChangedAsync().ConfigureAwait(false);
@@ -2272,8 +2457,6 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             return Fail();
         }
 
-        _updatingSources.Add(source.Name);
-        PushSnapshot();
         await UpdateOneSourceAsync(source).ConfigureAwait(false);
         await AfterSourcesChangedAsync().ConfigureAwait(false);
         return Ok();
@@ -2282,10 +2465,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private async Task<IpcAck> UpdateAllSourcesAsync()
     {
         await EnsureInitAsync().ConfigureAwait(false);
-        var targets = _geoSources.ToList();
+        return await UpdateSourcesAsync(_geoSources.ToList()).ConfigureAwait(false);
+    }
+
+    private async Task<IpcAck> UpdateSourcesAsync(IReadOnlyList<GeoSource> targets)
+    {
         foreach (var source in targets)
         {
-            _updatingSources.Add(source.Name);
+            _updatingSources.TryAdd(source.Name, 0);
         }
 
         PushSnapshot();
@@ -2298,47 +2485,76 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         return Ok();
     }
 
-    // Downloads one geo base, recording any failure against its name and clearing the in-flight flag.
     private async Task UpdateOneSourceAsync(GeoSource source)
     {
+        var ct = _geoChecks.Token;
+        await _geoDownloadGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await _geoUpdater.UpdateAsync(source, new SourceProgress(_sourceProgress, source.Name)).ConfigureAwait(false);
-            _sourceErrors.Remove(source.Name);
+            await DownloadOneSourceAsync(source, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _geoDownloadGate.Release();
+        }
+    }
+
+    private async Task DownloadOneSourceAsync(GeoSource source, CancellationToken ct)
+    {
+        if (_updatingSources.TryAdd(source.Name, 0))
+        {
+            await _geoProgress.PublishAsync(ct).ConfigureAwait(false);
+        }
+
+        try
+        {
+            var progress = new SourceProgress(_sourceProgress, source.Name, _geoProgress);
+            await _geoUpdater.UpdateAsync(source, progress, ct).ConfigureAwait(false);
+            _sourceErrors.TryRemove(source.Name, out _);
+        }
+        catch (System.OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
             _sourceErrors[source.Name] = ex.Message;
+            _log.Warn("geo", "the rule database could not be updated", ex);
         }
         finally
         {
-            _updatingSources.Remove(source.Name);
             _sourceProgress.TryRemove(source.Name, out _);
+            _updatingSources.TryRemove(source.Name, out _);
+            await _geoProgress.PublishAsync(ct).ConfigureAwait(false);
         }
     }
 
-    // Пушит снимок, пока идут загрузки: иначе объём в списке источников стоит на месте.
-    private async Task ProgressPumpAsync(CancellationToken ct)
+    private sealed class SourceProgress : IProgress<GeoDownload>
     {
-        while (!ct.IsCancellationRequested)
+        private readonly ConcurrentDictionary<string, GeoDownload> _map;
+        private readonly string _name;
+        private readonly GeoProgressPublisher _publisher;
+
+        /// <summary>
+        /// ctor
+        /// </summary>
+        public SourceProgress(
+            ConcurrentDictionary<string, GeoDownload> map,
+            string name,
+            GeoProgressPublisher publisher)
         {
-            try
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(700), ct).ConfigureAwait(false);
-            }
-            catch (System.OperationCanceledException)
-            {
-                return;
-            }
-
-            PushSnapshot();
+            _map = map;
+            _name = name;
+            _publisher = publisher;
         }
-    }
 
-    // Складывает ход загрузки одного источника.
-    private sealed class SourceProgress(ConcurrentDictionary<string, GeoDownload> map, string name) : IProgress<GeoDownload>
-    {
-        public void Report(GeoDownload value) => map[name] = value;
+        public void Report(GeoDownload value)
+        {
+            if (!_map.TryGetValue(_name, out var previous) || value != previous)
+            {
+                _map[_name] = value;
+                _publisher.Notify();
+            }
+        }
     }
 
     // Есть ли база на диске.
@@ -2383,30 +2599,76 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         PushSnapshot();
     }
 
-    // Pulls the newest rule databases while the interface is up: the app carries no agent in the background,
-    // so the schedule runs here, and only over a link that costs the user nothing.
     private async Task CheckGeoUpdatesAsync(CancellationToken ct)
     {
+        var initialDelay = TimeSpan.FromSeconds(GeoStartDelaySeconds);
+        var retryDelay = TimeSpan.FromMinutes(GeoRecheckMinutes);
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(GeoStartDelaySeconds), ct).ConfigureAwait(false);
+            await Task.Delay(initialDelay, ct).ConfigureAwait(false);
+            await EnsureInitAsync().WaitAsync(ct).ConfigureAwait(false);
             while (!ct.IsCancellationRequested)
             {
-                var now = DateTimeOffset.UtcNow;
-                var again = _geoRecheck.Due(now);
-                var whole = now - _geoCheckedAt >= TimeSpan.FromHours(_geoCheckIntervalHours);
-                if (_geoAutoCheck && (whole || again.Count > 0) && OnFreeLink())
+                _geoSchedule.Consume();
+                if (!_geoAutoCheck || _geoSources.Count == 0)
                 {
-                    await RunGeoCheckAsync(whole ? null : again).ConfigureAwait(false);
+                    await _geoSchedule.WaitAsync(null, ct).ConfigureAwait(false);
+                    continue;
                 }
 
-                await Task.Delay(TimeSpan.FromSeconds(GeoTickSeconds), ct).ConfigureAwait(false);
+                var now = DateTimeOffset.UtcNow;
+                if (_geoCheckedAt > now)
+                {
+                    _geoCheckedAt = now;
+                }
+
+                var interval = TimeSpan.FromHours(_geoCheckIntervalHours);
+                var wholeAt = _geoCheckedAt + interval;
+                var due = _geoRecheck.NextAt is { } retryAt && retryAt < wholeAt ? retryAt : wholeAt;
+                if (now < due)
+                {
+                    await _geoSchedule.WaitAsync(due, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (!OnFreeLink())
+                {
+                    await WaitForGeoNetworkAsync(retryDelay, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                await _geoDownloadGate.WaitAsync(ct).ConfigureAwait(false);
+                var failed = false;
+                try
+                {
+                    if (_geoAutoCheck && OnFreeLink())
+                    {
+                        var checkAt = DateTimeOffset.UtcNow;
+                        var whole = checkAt - _geoCheckedAt >= TimeSpan.FromHours(_geoCheckIntervalHours);
+                        var again = _geoRecheck.Due(checkAt);
+                        if (whole || again.Count > 0)
+                        {
+                            await RunGeoCheckAsync(whole ? null : again, ct).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _log.Error("geo", "the scheduled check of the rule databases failed", ex);
+                    failed = true;
+                }
+                finally
+                {
+                    _geoDownloadGate.Release();
+                }
+
+                if (failed)
+                {
+                    await _geoSchedule.WaitAsync(DateTimeOffset.UtcNow + retryDelay, ct).ConfigureAwait(false);
+                }
             }
         }
-        catch (System.OperationCanceledException)
-        {
-        }
-        catch (ObjectDisposedException)
+        catch (System.OperationCanceledException) when (ct.IsCancellationRequested)
         {
         }
         catch (Exception ex)
@@ -2415,14 +2677,68 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         }
     }
 
+    private async Task WaitForGeoNetworkAsync(TimeSpan retryDelay, CancellationToken ct)
+    {
+        var manager = Application.Context.GetSystemService(Context.ConnectivityService) as ConnectivityManager;
+        using var watch = new GeoNetworkWatch(_geoSchedule);
+        var watching = false;
+        try
+        {
+            if (manager is not null)
+            {
+                manager.RegisterDefaultNetworkCallback(watch);
+                watching = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("geo", "changes to the active network could not be watched", ex);
+        }
+
+        try
+        {
+            if (!OnFreeLink())
+            {
+                var retryAt = watching ? (DateTimeOffset?)null : DateTimeOffset.UtcNow + retryDelay;
+                await _geoSchedule.WaitAsync(retryAt, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (watching)
+            {
+                manager!.UnregisterNetworkCallback(watch);
+            }
+        }
+    }
+
+    private sealed class GeoNetworkWatch : ConnectivityManager.NetworkCallback
+    {
+        private readonly ScheduleSignal _schedule;
+
+        public GeoNetworkWatch(ScheduleSignal schedule)
+        {
+            _schedule = schedule;
+        }
+
+        public override void OnCapabilitiesChanged(Network network, NetworkCapabilities capabilities)
+        {
+            if (capabilities.HasTransport(TransportType.Wifi) || capabilities.HasTransport(TransportType.Ethernet))
+            {
+                _schedule.Notify();
+            }
+        }
+    }
+
     // Asks every source, or the ones named, whether its file changed and downloads the ones that did.
-    private async Task RunGeoCheckAsync(IReadOnlyList<string>? only)
+    private async Task RunGeoCheckAsync(IReadOnlyList<string>? only, CancellationToken ct)
     {
         await EnsureInitAsync().ConfigureAwait(false);
         var stale = new List<GeoSource>();
         var missed = new List<string>();
         foreach (var source in _geoSources.Where(one => only is null || only.Contains(one.Name)).ToList())
         {
+            ct.ThrowIfCancellationRequested();
             var status = await CheckOneSourceAsync(source).ConfigureAwait(false);
             if (status == GeoUpdateChecker.Status.Available)
             {
@@ -2451,13 +2767,13 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         _log.Info("geo", $"a newer file stands for {stale.Count} rule database(s), downloading");
         foreach (var source in stale)
         {
-            _updatingSources.Add(source.Name);
+            _updatingSources.TryAdd(source.Name, 0);
         }
 
         PushSnapshot();
         foreach (var source in stale)
         {
-            await UpdateOneSourceAsync(source).ConfigureAwait(false);
+            await DownloadOneSourceAsync(source, ct).ConfigureAwait(false);
         }
 
         await AfterSourcesChangedAsync().ConfigureAwait(false);
@@ -2487,7 +2803,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
     private async Task RefreshRoutingSummariesAsync()
     {
+#if DEBUG_COMMANDS
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var summaries = await _store.ListRoutingListSummariesAsync().ConfigureAwait(false);
+#if DEBUG_COMMANDS
+        var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        global::Android.Util.Log.Info("RoutingSummaries", $"read {summaries.Count} routing lists in {elapsed.TotalMilliseconds:F3} ms");
+#endif
         _routingSummaries = summaries
             .Select(s => new RoutingListEntry(s.Id, s.Name, s.RuleCount, s.RouteCount, s.DomainCount,
                 s.ProxyRuleCount, s.DirectRuleCount, s.BlockRuleCount, s.AllUdp, s.UseGlobalProxy, s.Source, s.HasUpdate, s.ReadOnly))
@@ -2594,24 +2917,13 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
         foreach (var source in missing)
         {
-            _updatingSources.Add(source.Name);
+            _updatingSources.TryAdd(source.Name, 0);
         }
 
         PushSnapshot();
-        var pump = new CancellationTokenSource();
-        var ticker = ProgressPumpAsync(pump.Token);
-        try
+        foreach (var source in missing)
         {
-            foreach (var source in missing)
-            {
-                await UpdateOneSourceAsync(source).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            pump.Cancel();
-            await ticker.ConfigureAwait(false);
-            pump.Dispose();
+            await UpdateOneSourceAsync(source).ConfigureAwait(false);
         }
 
         await AfterSourcesChangedAsync().ConfigureAwait(false);
@@ -3402,39 +3714,65 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     private IReadOnlyList<UpdateServer> UpdateServers()
     {
         var offered = _offered;
-        return UpdateSources.Servers(OrderedNames().Where(offered.ContainsKey).Select(name => (name, offered[name])));
+        return UpdateSources.Servers(OrderedNames().Select(name =>
+            (name, offered.GetValueOrDefault(name, ServerOffer.None), _configs.GetValueOrDefault(name))));
     }
 
     // Reads another source or channel at once, so the window shows what it offers.
     private void RecheckUpdate()
     {
         PushSnapshot();
-        _ = Task.Run(() => _updater.CheckAsync(true, CancellationToken.None), CancellationToken.None);
+        _updater.Recheck();
     }
 
     // Reads what the servers of the configurations offer, as last kept.
     private async Task RefreshOffersAsync()
     {
-        var offered = new Dictionary<string, ServerOffer>(StringComparer.Ordinal);
-        foreach (var (name, text) in _configs.ToList())
+        await _offerRefreshGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            offered[name] = await _offers.OfferAsync(name, text, CancellationToken.None).ConfigureAwait(false);
+            var offered = new Dictionary<string, ServerOffer>(StringComparer.Ordinal);
+            foreach (var (name, text) in _configNames.Snapshot())
+            {
+                offered[name] = await _offers.OfferAsync(name, text, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            _offered = offered;
+        }
+        finally
+        {
+            _offerRefreshGate.Release();
         }
 
-        _offered = offered;
         await RefreshTransportProxiesAsync().ConfigureAwait(false);
     }
 
     private async Task RefreshTransportProxiesAsync()
     {
         _transportProxies = await TransportProxyCatalog.For(_store).ListAsync().ConfigureAwait(false);
-        _transportSelections = (await _store.GetTransportProxyStateAsync().ConfigureAwait(false)).Selections
-            .ToDictionary(one => one.Config, StringComparer.Ordinal);
+        var proxyState = await _store.GetTransportProxyStateAsync().ConfigureAwait(false);
+        _transportSelections = proxyState.Selections.ToDictionary(one => one.Config,
+            one => (one, TransportProxyCatalog.ReadFailoverPlan(proxyState, one, _configs.GetValueOrDefault(one.Config))), StringComparer.Ordinal);
     }
 
     // Every configuration with its text, for their servers to be asked what they offer.
     private IReadOnlyList<(string Config, string? Text)> OfferTargets() =>
-        [.. _configs.ToList().Select(entry => (entry.Key, (string?)entry.Value))];
+        [.. _configNames.Snapshot().Select(entry => (entry.Key, (string?)entry.Value))];
+
+    private async Task<IpcAck> ResetHelloCacheAsync(IReadOnlyList<string> args)
+    {
+        if (args.Count != 1 || !_configs.TryGetValue(args[0], out var text))
+        {
+            return new IpcAck(false, "unknown-config");
+        }
+
+        var connected = await _offers.OfferAsync(args[0], text, CancellationToken.None).ConfigureAwait(false);
+        await ServerOfferStore.ResetAsync(_store, args[0], CancellationToken.None).ConfigureAwait(false);
+        await RefreshOffersAsync().ConfigureAwait(false);
+        PushSnapshot();
+        _offers.WarmFresh(args[0], text, OfferChangedAsync, CancellationToken.None, connected);
+        return Ok();
+    }
 
     // Refreshes the proxy catalog from server offers.
     private async Task<IpcAck> RefreshProxyCatalogAsync(IReadOnlyList<string> args)
@@ -3533,6 +3871,43 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         }
     }
 
+    private async Task FollowSignalAsync(string config)
+    {
+        if (!_dialWanted || !_active || !string.Equals(config, _boundTarget, StringComparison.Ordinal)
+            || VpnBridge.ReadRequest() is not { SessionId.Length: > 0 } request
+            || !string.Equals(config, request.Name, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var transport = _transports.GetValueOrDefault(config);
+        var offer = await _offers.OfferAsync(config, request.Config, CancellationToken.None).ConfigureAwait(false);
+        var signal = TunnelSignal.Of(offer, request.Config, request.Ipv6, transport?.AllowSignal != false);
+        if (signal is null || signal.Port == request.SignalPort && signal.AllowDisconnect == request.AllowSignalDisconnect
+            && signal.Sources.SequenceEqual(request.SignalFrom ?? [], StringComparer.Ordinal))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _signalRebuilding, request.SessionId, null) is not null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_dialWanted && VpnBridge.ReadRequest()?.SessionId == request.SessionId
+                && !(await SetConnectionAsync("connect", target: config).ConfigureAwait(false)).Ok)
+            {
+                RequireRestart();
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _signalRebuilding, null);
+        }
+    }
+
     private async Task RefreshRunningTransportAsync()
     {
         await _transportRefreshGate.WaitAsync().ConfigureAwait(false);
@@ -3542,6 +3917,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             if (_disposed || !_active || request is null || !string.Equals(request.Name, _boundTarget, StringComparison.Ordinal))
             {
                 return;
+            }
+
+            if (_configs.GetValueOrDefault(request.Name) == request.Config)
+            {
+                var linked = await LinkedVpn.ExportAsync(_store, request.Name, request.Config, CancellationToken.None).ConfigureAwait(false);
+                VpnBridge.UpdateRequest(current => current.SessionId == request.SessionId && current.Config == request.Config
+                    ? current with { Linked = linked }
+                    : current);
             }
 
             if (request.ProxyCandidates is not null)
@@ -3715,6 +4098,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
             _loaded = true;
             Load();
+            _updater.RememberTestChannel();
             if (_updater.Settle())
             {
                 Save();
@@ -3738,8 +4122,24 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
             updates[name] = await ConfigurationUpdates.ReadAsync(_store, name, CancellationToken.None).ConfigureAwait(false);
         }
         _configurationUpdates = updates;
-        _members = members;
-        _stale = await SubscriptionBinding.StaleAsync(_store, CancellationToken.None).ConfigureAwait(false);
+        var previousMembers = Interlocked.Exchange(ref _members, members);
+        var subscriptions = await _store.ListSubscriptionsAsync().ConfigureAwait(false);
+        _stale = subscriptions.Where(item => item.Stale)
+            .ToDictionary(item => item.Name, item => item.Offered, StringComparer.Ordinal);
+
+        var dates = subscriptions.Select(item => (item.Name, item.IntervalHours, item.CheckedAt, item.Offered)).ToArray();
+        var previous = Interlocked.Exchange(ref _subscriptionDates, dates);
+        var changed = !previous.SequenceEqual(dates);
+        if (changed)
+        {
+            _subscriptionSchedule.Notify();
+        }
+
+        if (changed || previousMembers.Count != members.Count
+            || members.Any(item => previousMembers.GetValueOrDefault(item.Key) != item.Value))
+        {
+            _linkedSubscriptions.SignalChange();
+        }
     }
 
     // A cached plan fits only when every participating list and its surroundings still match.
@@ -4040,6 +4440,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 _updater.PickedChannel = UpdateChannels.Of(channel.GetString(), string.Empty);
             }
 
+            if (document.RootElement.TryGetProperty("TestUpdateUrl", out var testUrl) && testUrl.ValueKind == JsonValueKind.String)
+            {
+                _updater.TestUpdateUrl = TestUpdateFeed.BaseUrl(testUrl.GetString()) ?? TestUpdateFeed.DefaultBaseUrl;
+            }
+
             if (document.RootElement.TryGetProperty("UpdateSource", out var source) && source.ValueKind == JsonValueKind.String)
             {
                 _updater.Choice = UpdateSources.Choice(source.GetString()) ?? string.Empty;
@@ -4217,6 +4622,7 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 builder.Append(",\"RouteTtl\":").Append(_routeTtl);
                 builder.Append(",\"SplitLimit\":").Append(_splitLimit);
                 builder.Append(",\"UpdateChannel\":").Append(JsonSerializer.Serialize(_updater.PickedChannel));
+                builder.Append(",\"TestUpdateUrl\":").Append(JsonSerializer.Serialize(_updater.TestUpdateUrl));
                 builder.Append(",\"UpdateSource\":").Append(JsonSerializer.Serialize(_updater.Choice));
                 builder.Append(",\"UpdateOrigin\":").Append(JsonSerializer.Serialize(_updater.Origin.Write()));
                 builder.Append(",\"UpdateHanded\":").Append(JsonSerializer.Serialize(_updater.Handed?.Write() ?? string.Empty));
@@ -4570,22 +4976,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     // Отдаёт замер туннелю и ждёт измеренного; молчащий туннель оставляет карточки без чисел, а не держит окно.
     private static async Task<string> HandOverCardsAsync(IReadOnlyList<SweepServer> servers, CancellationToken ct)
     {
-        VpnBridge.ClearCardsResult();
-        VpnBridge.WriteCards(new CardsRequest(servers, true));
-        VpnBridge.RequestCards(Application.Context);
-        for (var waited = 0; waited < ProbeWaitMs; waited += ProbePollMs)
-        {
-            await Task.Delay(ProbePollMs, ct).ConfigureAwait(false);
-            var payload = VpnBridge.ReadCardsResult();
-            if (payload.Length > 0)
-            {
-                VpnBridge.ClearCardsResult();
-                return payload;
-            }
-        }
-
-        VpnBridge.ClearCards();
-        return CardProbe.Path(bypassed: false, carriesDefault: true);
+        var request = new CardsRequest(servers, true);
+        var timeout = TimeSpan.FromMilliseconds(ProbeWaitMs);
+        var payload = await VpnBridge.SendCommandAsync(Application.Context, VpnBridge.ActionCards, request, timeout, ct)
+            .ConfigureAwait(false);
+        return string.IsNullOrEmpty(payload) ? CardProbe.Path(bypassed: false, carriesDefault: true) : payload;
     }
 
     // Every saved server measured by the legs that cost only echoes. A socket cannot be excused from the tunnel
@@ -4743,22 +5138,13 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     // unmeasured rather than the caller waiting on it.
     private static async Task<ProbeReport> HandOverAsync(string target, string path, string taken, string upload, bool own, CancellationToken ct)
     {
-        VpnBridge.ClearProbeResult();
-        VpnBridge.WriteProbe(new ProbeRequest(target, path, taken, upload, own));
-        VpnBridge.RequestProbe(Application.Context);
-        for (var waited = 0; waited < ProbeWaitMs; waited += ProbePollMs)
-        {
-            await Task.Delay(ProbePollMs, ct).ConfigureAwait(false);
-            var payload = VpnBridge.ReadProbeResult();
-            if (payload.Length > 0)
-            {
-                VpnBridge.ClearProbeResult();
-                return ProbeReport.Parse(payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            }
-        }
-
-        VpnBridge.ClearProbe();
-        return TargetProbe.Refused(target, path, ProbeVerdicts.PathUnavailable);
+        var request = new ProbeRequest(target, path, taken, upload, own);
+        var timeout = TimeSpan.FromMilliseconds(ProbeWaitMs);
+        var payload = await VpnBridge.SendCommandAsync(Application.Context, VpnBridge.ActionProbe, request, timeout, ct)
+            .ConfigureAwait(false);
+        return string.IsNullOrEmpty(payload)
+            ? TargetProbe.Refused(target, path, ProbeVerdicts.PathUnavailable)
+            : ProbeReport.Parse(payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
     // Stores a probe in its own journal, which no capture floor reaches, and puts its closing line in the agent log.
@@ -5064,16 +5450,12 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
         try
         {
-            VpnBridge.RequestSessionRename(Application.Context);
-            var due = System.Environment.TickCount64 + 3000;
-            while (System.Environment.TickCount64 < due)
+            var window = TimeSpan.FromSeconds(3);
+            var context = Application.Context;
+            var ack = await VpnBridge.WaitForSessionRenameAckAsync(context, rename, window, _geoChecks.Token).ConfigureAwait(false);
+            if (ack is not null)
             {
-                if (VpnBridge.ReadSessionRenameAck(rename) is { } ack)
-                {
-                    return ack.Applied;
-                }
-
-                await Task.Delay(ProbePollMs).ConfigureAwait(false);
+                return ack.Applied;
             }
 
             _log.Warn("agent", "the running session did not acknowledge its rename");
@@ -5163,6 +5545,14 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         OnVpnStateChanged(VpnStage.Disconnected, null);
     }
 
+    private void WarmSelectedOffer()
+    {
+        if (_selectedTarget is { Length: > 0 } selected && _configs.TryGetValue(selected, out var text))
+        {
+            _offers.Warm([(selected, text)], OfferChangedAsync);
+        }
+    }
+
     // Keeps a switchover in the log whatever the capture floor is.
     private void Journal(string? line)
     {
@@ -5227,10 +5617,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     {
         try
         {
-            var outcome = await Subscriptions().CheckForConfigAsync(config, CancellationToken.None).ConfigureAwait(false);
+            var outcome = await Subscriptions().CheckForConfigAsync(config, CancellationToken.None, _subscriptionAutoRefresh).ConfigureAwait(false);
             FlagRewritten(outcome);
             DropRunningIfGone();
             await RefreshSubscriptionMembersAsync().ConfigureAwait(false);
+            _linkedSubscriptions.SignalChange();
             Save();
             PushSnapshot();
         }
@@ -5286,47 +5677,99 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         else if (!_disposed && _subscriptionChecks is null)
         {
             _subscriptionChecks = CancellationTokenSource.CreateLinkedTokenSource(_geoChecks.Token);
-            _ = RefreshSubscriptionsAsync(_subscriptionChecks.Token);
+            var ct = _subscriptionChecks.Token;
+            _ = Task.Run(() => MonitorSubscriptionsAsync(ct), ct);
         }
+    }
+
+    private async Task MonitorSubscriptionsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await _subscriptionMonitorGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var init = EnsureInitAsync();
+                await init.WaitAsync(ct).ConfigureAwait(false);
+                var scheduled = RefreshSubscriptionsAsync(ct);
+                var changes = _linkedSubscriptions.RunScheduledAsync(WatchLinkedChangesAsync,
+                    ex => _log.Error("sub", "subscription notifications could not be checked", ex), ct,
+                    reconcileWhenIdle: false);
+                await Task.WhenAll(scheduled, changes).ConfigureAwait(false);
+            }
+            finally
+            {
+                _subscriptionMonitorGate.Release();
+            }
+        }
+        catch (System.OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log.Error("sub", "automatic subscription checks stopped", ex);
+        }
+    }
+
+    private Task<DateTimeOffset?> WatchLinkedChangesAsync(CancellationToken changed, CancellationToken ct)
+    {
+        var subscriptions = Subscriptions();
+        return subscriptions.WatchLinkedChangesAsync(_ => Task.FromResult(_subscriptionAutoRefresh),
+            SubscriptionRefreshedAsync, ct, changed);
+    }
+
+    private async Task SubscriptionRefreshedAsync(SubscriptionOutcome outcome)
+    {
+        if (!outcome.Ack.Ok)
+        {
+            _log.Warn("sub", $"subscription {outcome.Name} could not be refreshed");
+        }
+
+        FlagRewritten(outcome, automatic: true);
+        if (outcome.Rewritten.Count > 0)
+        {
+            await RefreshOffersAsync().ConfigureAwait(false);
+        }
+
+        await RefreshSubscriptionMembersAsync().ConfigureAwait(false);
+        PushSnapshot();
     }
 
     private async Task RefreshSubscriptionsAsync(CancellationToken ct)
     {
         var initial = true;
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(SubscriptionTickSeconds));
-        try
+        var subscriptions = Subscriptions();
+        while (!ct.IsCancellationRequested)
         {
-            await EnsureInitAsync().WaitAsync(ct).ConfigureAwait(false);
-            do
+            _subscriptionSchedule.Consume();
+            if (!_subscriptionAutoRefresh)
             {
-                if (_subscriptionAutoRefresh)
-                {
-                    try
-                    {
-                        await Subscriptions().AutoRefreshAsync(_subscriptionIntervalHours, initial, _offers, OfferTargets(),
-                            OfferSettingsChangedAsync, async outcome =>
-                            {
-                                if (!outcome.Ack.Ok)
-                                {
-                                    _log.Warn("sub", $"subscription {outcome.Name} could not be refreshed");
-                                }
-
-                                FlagRewritten(outcome, automatic: true);
-                                await RefreshSubscriptionMembersAsync().ConfigureAwait(false);
-                                PushSnapshot();
-                            }, ct).ConfigureAwait(false);
-                        initial = false;
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        _log.Error("sub", "automatic configuration refresh failed", ex);
-                    }
-                }
+                initial = true;
+                await _subscriptionSchedule.WaitAsync(null, ct).ConfigureAwait(false);
+                continue;
             }
-            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false));
-        }
-        catch (System.OperationCanceledException) when (ct.IsCancellationRequested)
-        {
+
+            var next = default(DateTimeOffset?);
+            try
+            {
+                if (initial)
+                {
+                    var targets = OfferTargets();
+                    await subscriptions.AutoRefreshAsync(_subscriptionIntervalHours, true, _offers, targets,
+                        OfferSettingsChangedAsync, SubscriptionRefreshedAsync, ct).ConfigureAwait(false);
+                    initial = false;
+                }
+
+                next = await subscriptions.RefreshDueAsync(_subscriptionIntervalHours, _offers,
+                    OfferSettingsChangedAsync, SubscriptionRefreshedAsync, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _log.Error("sub", "automatic configuration refresh failed", ex);
+                next = DateTimeOffset.UtcNow.AddMinutes(15);
+            }
+
+            await _subscriptionSchedule.WaitAsync(next, ct).ConfigureAwait(false);
         }
     }
 
@@ -5371,20 +5814,47 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
     // Движок читает конфигурацию на старте: новый текст встаёт только на поднятом заново туннеле.
     private async Task RestartTunnelAsync(string? target)
     {
-        var generation = _connectPreparation.Apply<long?>(() => _dialWanted
-            ? _connectPreparation.Disconnect(DisconnectTunnel).Generation
-            : null);
-        if (generation is null)
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SnapshotReceived += Observe;
+        try
         {
-            return;
+            var (ack, generation) = _connectPreparation.Disconnect(DisconnectTunnel);
+            if (!ack.Ok)
+            {
+                return;
+            }
+
+            if (Latest is { } current)
+            {
+                Observe(current);
+            }
+
+            await stopped.Task.WaitAsync(RestartWait, _geoChecks.Token).ConfigureAwait(false);
+            if (!_active && !_dialWanted)
+            {
+                await QueueConnectAsync(generation, target: target).ConfigureAwait(false);
+            }
+        }
+        catch (TimeoutException ex)
+        {
+            _log.Warn("sub", "the tunnel did not stop for a configuration refresh", ex);
+        }
+        catch (System.OperationCanceledException ex) when (_geoChecks.IsCancellationRequested)
+        {
+            _log.Warn("sub", "restarting the tunnel for a configuration refresh was cancelled", ex);
+        }
+        finally
+        {
+            SnapshotReceived -= Observe;
         }
 
-        for (var attempt = 0; attempt < RestartWaitTicks && _active; attempt++)
+        void Observe(StatusSnapshot snapshot)
         {
-            await Task.Delay(RestartTickMs).ConfigureAwait(false);
+            if (!snapshot.Active && snapshot.BoundStatus == ConnectionStatus.Disconnected)
+            {
+                stopped.TrySetResult();
+            }
         }
-
-        await QueueConnectAsync(generation, target: target).ConfigureAwait(false);
     }
 
     private SubscriptionService Subscriptions()
@@ -5403,7 +5873,8 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
         public Task<string?> TextAsync(string name, CancellationToken ct)
         {
-            return Task.FromResult(agent._configs.TryGetValue(name, out var text) ? text : null);
+            var text = agent._configNames.Read(name);
+            return Task.FromResult(text);
         }
 
         public Task AddAsync(string name, string confText, CancellationToken ct)
@@ -5570,18 +6041,16 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
         var minLevelId = SqliteLogStore.IsLeveled(table) && args.Count > 3 ? AndroidAgentLog.MinId(args[3]) : null;
         var search = args.Count > 4 && args[4].Length > 0 ? args[4] : null;
 
-        var page = await _log.QueryAsync(table, beforeId, limit, minLevelId, search).ConfigureAwait(false);
-        var lines = page.Rows.Select(AndroidAgentLog.Render).ToList();
-        var firstId = page.Rows.Count > 0 ? page.Rows[^1].Id : 0L;
-        var matchCount = search is null ? 0 : await _log.CountAsync(table, minLevelId, search).ConfigureAwait(false);
+        var window = await AndroidLogFollow.ReadWindowAsync(
+            _log, table, beforeId, limit, minLevelId, search, null, CancellationToken.None).ConfigureAwait(false);
+        var json = JsonSerializer.Serialize(window, IpcJson.Options);
+        return new IpcAck(true, json);
+    }
 
-        return new IpcAck(true, JsonSerializer.Serialize(new
-        {
-            lines,
-            firstId,
-            hasOlder = page.HasOlder,
-            matchCount,
-        }));
+    public async Task<ILogFollowSession> OpenLogFollowAsync(CancellationToken ct)
+    {
+        await EnsureInitAsync().WaitAsync(ct).ConfigureAwait(false);
+        return new AndroidLogFollow(_log);
     }
 
     // Clears one log table.
@@ -5620,6 +6089,11 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
 
         switch (args[0])
         {
+#if DEBUG_COMMANDS
+            case "startup-memory-trim" when args[1] is "on" or "off":
+                VpnBridge.SetStartupMemoryTrim(args[1] == "on");
+                return Ok();
+#endif
             case "log-level":
                 _logLevel = KnownLogLevel(args[1]);
                 _log.SetCaptureLevel(_logLevel);
@@ -5700,6 +6174,17 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 }
 
                 _updater.PickedChannel = channel;
+                _updater.RememberTestChannel();
+                Save();
+                RecheckUpdate();
+                return Ok();
+            case SettingKeys.TestUpdateUrl:
+                if (TestUpdateFeed.BaseUrl(args[1]) is not { } testUrl)
+                {
+                    return Fail();
+                }
+
+                _updater.TestUpdateUrl = testUrl;
                 Save();
                 RecheckUpdate();
                 return Ok();
@@ -5715,21 +6200,26 @@ internal sealed partial class AndroidAgentConnection : IAgentConnection
                 return Ok();
             case "geo-auto-check":
                 _geoAutoCheck = IsOn(args[1]);
+                _geoSchedule.Notify();
                 Save();
                 PushSnapshot();
                 return Ok();
             case "geo-check-interval-hours":
                 _geoCheckIntervalHours = GeoInterval(args[1]);
+                _geoSchedule.Notify();
                 Save();
                 PushSnapshot();
                 return Ok();
             case SettingKeys.SubscriptionAutoRefresh:
                 _subscriptionAutoRefresh = IsOn(args[1]);
+                _subscriptionSchedule.Notify();
+                _linkedSubscriptions.SignalChange();
                 Save();
                 PushSnapshot();
                 return Ok();
             case SettingKeys.SubscriptionRefreshInterval:
                 _subscriptionIntervalHours = SubscriptionInterval(args[1]);
+                _subscriptionSchedule.Notify();
                 Save();
                 PushSnapshot();
                 return Ok();

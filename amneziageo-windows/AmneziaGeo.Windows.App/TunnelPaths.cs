@@ -42,15 +42,16 @@ internal static class TunnelPaths
     /// <summary>
     /// Settings key carrying the last-known-good resolved endpoint IP for a tunnel.
     /// </summary>
-    public static string EndpointIpKey(string name)
-    {
-        return $"endpoint-ip:{name}";
-    }
+    public static string EndpointIpKey(string name) => ServerOfferStore.EndpointKey(name);
 
     /// <summary>
     /// Carries the endpoint address for the current dial.
     /// </summary>
     public static string DialEndpointKey(string name) => $"dial-endpoint:{name}";
+
+    public static string ProtectionKey(string name) => $"connect-protection:{name}";
+
+    public static string VpnNodeKey(string name) => $"dial-vpn-node:{name}";
 
     /// <summary>
     /// Settings key carrying what a tunnel is on the hook for while several of them are up.
@@ -106,14 +107,6 @@ internal static class TunnelPaths
     }
 
     /// <summary>
-    /// Path to the bundled wstunnel client executable.
-    /// </summary>
-    public static string WsTunnelExe()
-    {
-        return Path.Combine(AppContext.BaseDirectory, "wstunnel.exe");
-    }
-
-    /// <summary>
     /// Path to the shared SQLite state database.
     /// </summary>
     public static string StateDbFile()
@@ -151,14 +144,6 @@ internal static class TunnelPaths
     public static IEnumerable<string> DnsStateFiles()
     {
         return EnumerateState("dns-state*.txt");
-    }
-
-    /// <summary>
-    /// Path to the headers a tunnel's websocket carrier proves the keys of its configuration with.
-    /// </summary>
-    public static string WsHeadersFile(string name)
-    {
-        return Path.Combine(MachineRoot(), $"ws-headers-{Sanitize(name)}.txt");
     }
 
     /// <summary>

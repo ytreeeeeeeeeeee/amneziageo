@@ -1017,12 +1017,24 @@ internal partial class RoutingListEditorViewModel : ViewModelBase, IEditScope
     /// <summary>
     /// Names where applications are added in this mode, shown in the buckets that take none.
     /// </summary>
-    public string AppBucketsHint => Loc.Instance.Get((OperatingSystem.IsAndroid(), GlobalProxyActive) switch
+    public string AppBucketsHint
     {
-        (_, true) => "Main_AppOnlyDirectHint",
-        (true, false) => "Main_AppProxyDirectHint",
-        _ => "Main_AppOnlyProxyHint",
-    });
+        get
+        {
+            if (OperatingSystem.IsWindows() && GlobalProxyActive)
+            {
+                return Loc.Instance.Get("Main_AppDirectBlockHint", DirectTabText, BlockTabText);
+            }
+
+            var key = (OperatingSystem.IsAndroid(), GlobalProxyActive) switch
+            {
+                (_, true) => "Main_AppOnlyDirectHint",
+                (true, false) => "Main_AppProxyDirectHint",
+                _ => "Main_AppOnlyProxyHint",
+            };
+            return Loc.Instance.Get(key);
+        }
+    }
 
     /// <summary>
     /// Whether the search field carries a magnifier beside the hint.
@@ -1128,17 +1140,6 @@ internal partial class RoutingListEditorViewModel : ViewModelBase, IEditScope
         var held = new HashSet<string>(Rules.Select(AppPathToken.NormalizeAppRule), comparer);
         var seen = new HashSet<string>(comparer);
         var matches = new List<RoutingSuggestionViewModel>();
-        if (OperatingSystem.IsWindows() || linux)
-        {
-            foreach (var direct in ExplicitPathSuggestions(query, linux))
-            {
-                if (!held.Contains(direct.Token) && seen.Add(direct.Token))
-                {
-                    matches.Add(direct);
-                }
-            }
-        }
-
         foreach (var path in _pathSuggestions)
         {
             if (!held.Contains(path.Token) && seen.Add(path.Token))
@@ -1147,6 +1148,17 @@ internal partial class RoutingListEditorViewModel : ViewModelBase, IEditScope
                     ? Loc.Instance.Get("Main_RuleAppMissing", RuleToken.Describe(path.Token))
                     : RuleToken.Describe(path.Token);
                 matches.Add(new RoutingSuggestionViewModel(path.Token, description, path.Missing));
+            }
+        }
+
+        if (linux || OperatingSystem.IsWindows() && _pathSuggestions.Count == 0)
+        {
+            foreach (var direct in ExplicitPathSuggestions(query, linux))
+            {
+                if (!held.Contains(direct.Token) && seen.Add(direct.Token))
+                {
+                    matches.Add(direct);
+                }
             }
         }
 
@@ -1268,7 +1280,7 @@ internal partial class RoutingListEditorViewModel : ViewModelBase, IEditScope
     private async Task RefreshPathSuggestionsAsync(string input)
     {
         var version = ++_pathQueryVersion;
-        if (!IsAppMethod || !IsAppSourcePath || input.Length == 0)
+        if (!OperatingSystem.IsWindows() || !IsAppMethod || !IsAppSourcePath || input.Length == 0)
         {
             return;
         }
@@ -1397,6 +1409,11 @@ internal partial class RoutingListEditorViewModel : ViewModelBase, IEditScope
         GeoSuggestions = filtered;
     }
 
+    protected virtual IpcCommand SaveCommand(IReadOnlyList<string> args)
+    {
+        return new IpcCommand(IpcContract.OpSaveRoutingList, args);
+    }
+
     /// <summary>
     /// Saves the list (insert or update) through the agent.
     /// </summary>
@@ -1424,7 +1441,8 @@ internal partial class RoutingListEditorViewModel : ViewModelBase, IEditScope
             args.AddRange(ProxyRules.Select(r => $"proxy|{r}"));
             args.AddRange(DirectRules.Select(r => $"direct|{r}"));
             args.AddRange(BlockRules.Select(r => $"block|{r}"));
-            var ack = await _connection.SendCommandAsync(new IpcCommand(IpcContract.OpSaveRoutingList, args));
+            var command = SaveCommand(args);
+            var ack = await _connection.SendCommandAsync(command);
             if (ack.Ok && long.TryParse(ack.Message, NumberStyles.Integer, CultureInfo.InvariantCulture, out var resultId))
             {
                 _id = resultId;

@@ -54,6 +54,12 @@ internal sealed class GatewayProxyOutbound(
 
     internal RouteVerdict Decide(uint address, uint? pid)
     {
+        var domain = routing.PriorityDomain(address);
+        if (domain != RouteVerdict.None)
+        {
+            return domain;
+        }
+
         var range = routing.ClassifyRanges(address, out var priority);
         if (!priority && pid is { } process && owner?.Invoke(process) is { } tunnelled)
         {

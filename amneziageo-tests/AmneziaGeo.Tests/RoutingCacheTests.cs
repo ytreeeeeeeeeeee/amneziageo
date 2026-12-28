@@ -13,6 +13,38 @@ namespace AmneziaGeo.Tests;
 /// </summary>
 public sealed class RoutingCacheTests
 {
+    [Fact]
+    public void PeerHostRouteWinsOverRangeUntilPeerReleasesIt()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true, proxy: [YandexRange]);
+        var address = IPAddress.Parse(YandexAddress);
+        var held = true;
+        cache.SetRangeOwnerCheck(ip => held && ip.Equals(address));
+
+        cache.Note(address);
+        cache.Note(address);
+        Assert.Empty(applier.Tunneled);
+        held = false;
+        cache.Note(address);
+        var installed = Assert.Single(applier.Tunneled);
+        Assert.Equal(YandexAddress, installed);
+    }
+
+    [Fact]
+    public async Task WarmRangeCannotReclaimPeerHost()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true, proxy: [YandexRange], hot: 1);
+        var now = DateTimeOffset.UtcNow;
+        var route = new RememberedRoute(YandexAddress, nameof(RouteVerdict.Proxy), false, false, now);
+        cache.SetRangeOwnerCheck(_ => true);
+        var count = cache.Restore([route]);
+        Assert.Equal(1, count);
+        await cache.WarmAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.Empty(applier.Tunneled);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -48,6 +80,25 @@ public sealed class RoutingCacheTests
         cache.Rebuild([], [], [YandexRange]);
         Assert.Contains(YandexAddress, applier.Removed);
         Assert.Equal(2, applier.Dropped.Count);
+    }
+
+    [Fact]
+    public void TransferringKnownAnswersPreservesIdleTimeAndNewerContacts()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true, proxy: [YandexRange]);
+        var address = IPAddress.Parse(YandexAddress);
+        var previous = Environment.TickCount64 - 15000;
+        cache.Adopt([address], previous);
+        var restored = cache.LastContact([YandexAddress]);
+        Assert.Equal(previous, restored);
+
+        cache.Adopt([address]);
+        var recent = cache.LastContact([YandexAddress]);
+        cache.Adopt([address], previous);
+        var after = cache.LastContact([YandexAddress]);
+        Assert.True(recent > previous);
+        Assert.Equal(recent, after);
     }
 
     [Fact]
@@ -91,6 +142,37 @@ public sealed class RoutingCacheTests
         await PumpAsync(cache, () => applier.Added.Count == 1).ConfigureAwait(false);
         Assert.Single(applier.Added);
         Assert.Equal(0, datagrams);
+    }
+
+    [Fact]
+    public async Task FirstEntryResumesLiveScansBeforeTheEmptyCacheFallback()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var live = new SignaledLive();
+        var cache = new RoutingCache(applier, live, true, [], [], [], 30, NullLogger<RoutingCache>.Instance, hot: 0);
+        using var stop = new CancellationTokenSource();
+        var fallback = TimeSpan.FromSeconds(30);
+        var run = cache.RunAsync(stop.Token, fallback);
+        try
+        {
+            var initialTimeout = TimeSpan.FromSeconds(10);
+            await live.First.Task.WaitAsync(initialTimeout).ConfigureAwait(false);
+            var settle = TimeSpan.FromMilliseconds(250);
+            await Task.Delay(settle).ConfigureAwait(false);
+            Assert.Equal(0, cache.Size);
+
+            var address = Numeric(YandexAddress);
+            cache.NoteDirectApplication(address);
+
+            var wakeTimeout = TimeSpan.FromSeconds(3);
+            await live.Second.Task.WaitAsync(wakeTimeout).ConfigureAwait(false);
+            Assert.Equal(1, cache.Size);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await run.ConfigureAwait(false);
+        }
     }
 
     private const string YandexRange = "77.88.32.0/19";
@@ -224,6 +306,22 @@ public sealed class RoutingCacheTests
         }
     }
 
+    private sealed class SignaledLive : ILiveDestinations
+    {
+        public TaskCompletionSource First { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Second { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public LiveDestinations Snapshot()
+        {
+            if (!First.TrySetResult())
+            {
+                Second.TrySetResult();
+            }
+
+            return new LiveDestinations([], []);
+        }
+    }
+
     // The tests drive Sweep directly, so nothing is ever live.
     private sealed class IdleLive : ILiveDestinations
     {
@@ -303,6 +401,19 @@ public sealed class RoutingCacheTests
         Assert.Equal(2, applier.Untunneled.Count);
     }
 
+    [Theory]
+    [InlineData(RouteVerdict.Direct, true)]
+    [InlineData(RouteVerdict.Block, true)]
+    [InlineData(RouteVerdict.Proxy, false)]
+    public void WindowsGateway_UsesDomainRulesBeforeTheSessionOwner(RouteVerdict verdict, bool tunnelled)
+    {
+        var cache = WindowsRoutingSet(new FakeApplier(), true);
+        var gateway = new GatewayProxyOutbound(_ => tunnelled, false, cache, () => 0, () => 0, NullLogger.Instance);
+        var address = Numeric(YandexAddress);
+        cache.Note(address, verdict);
+        Assert.Equal(verdict, gateway.Decide(address, 1));
+    }
+
     [Fact]
     public void WindowsGateway_UsesCurrentCidrsBeforeTheSessionOwner()
     {
@@ -368,6 +479,12 @@ public sealed class RoutingCacheTests
         Assert.Equal(expected, held.Plan);
         Assert.True(held.ByName);
         Assert.False(held.ByApp);
+    }
+
+    internal static RoutingCache CreateSplitCache(int ttlSeconds)
+    {
+        var applier = new FakeApplier();
+        return Cache(applier, true, ttlSeconds: ttlSeconds);
     }
 
     private static uint Numeric(string address)
@@ -740,6 +857,119 @@ public sealed class RoutingCacheTests
 
         Assert.Single(applier.Deleted);
         Assert.Equal(new[] { YandexAddress }, applier.Tunneled);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HomeDnsDoesNotKeepAnAppClaimAfterRuleChanges(bool direct)
+    {
+        const string subnet = "192.168.178.0/24";
+        var router = Numeric("192.168.178.1");
+        var dns = Numeric("192.168.178.53");
+        var applier = new FakeApplier { Generation = 1 };
+        var bypass = direct ? new[] { subnet } : [];
+        var cache = Cache(applier, true, direct: bypass);
+        cache.Stand([subnet]);
+        cache.Note(router, app: true);
+        cache.Note(dns, app: false);
+        cache.Note(dns, app: true);
+
+        Assert.Empty(applier.Tunneled);
+        var held = cache.Snapshot();
+        Assert.All(held, entry => Assert.False(entry.ByApp));
+        cache.Rebuild([], [], [subnet]);
+        Assert.Contains(router, applier.Dropped);
+        Assert.Contains(dns, applier.Dropped);
+    }
+
+    [Fact]
+    public async Task HomeDnsRestoredFromAnOldAppClaimFollowsCurrentRules()
+    {
+        var before = new FakeApplier { Generation = 1 };
+        var previous = Cache(before, true, hot: 10);
+        var dns = Numeric(LanAddress);
+        previous.Note(dns, app: true);
+        var saved = previous.Hot();
+        var legacy = Assert.Single(saved);
+        Assert.True(legacy.ByApp);
+
+        var after = new FakeApplier { Generation = 1 };
+        var cache = Cache(after, true, hot: 10);
+        cache.Stand([LanRange]);
+        cache.Restore(saved);
+        await cache.WarmAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.Empty(after.Tunneled);
+        Assert.Contains(dns, after.Permitted);
+        var current = cache.Hot();
+        var restored = Assert.Single(current);
+        Assert.False(restored.ByApp);
+        cache.Rebuild([], [], [LanRange]);
+        Assert.Contains(dns, after.Dropped);
+    }
+
+    [Fact]
+    public void HomeDnsReleasesOnlyTheAppRouteThatBecameLocal()
+    {
+        const string remote = "10.19.1.53";
+        var dns = Numeric(LanAddress);
+        var other = Numeric(remote);
+        var external = Numeric(YandexAddress);
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true);
+        cache.Note(dns, app: true);
+        cache.Note(other, app: true);
+        cache.Note(external, app: true);
+        Assert.Equal(3, applier.Tunneled.Count);
+
+        cache.Stand([LanRange]);
+        cache.Stand([LanRange]);
+        Assert.Equal([LanAddress], applier.Untunneled);
+        Assert.Contains(dns, applier.Permitted);
+
+        cache.Stand([]);
+        cache.Note(dns, app: true);
+        Assert.Equal(4, applier.Tunneled.Count);
+        Assert.Equal(LanAddress, applier.Tunneled[^1]);
+    }
+
+    [Fact]
+    public async Task HomeDnsIsPermittedForDatagramsFromMatchedApps()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true);
+        cache.Stand([LanRange]);
+        cache.SetAppMatch(_ => true);
+        cache.SetDatagramRule(_ => true);
+        var dns = IPAddress.Parse(LanAddress);
+        cache.Report(dns, "matched.exe", datagram: true);
+        await PumpAsync(cache, () => applier.Permitted.Count > 0).ConfigureAwait(false);
+
+        var expected = Numeric(LanAddress);
+        Assert.Contains(expected, applier.Permitted);
+        Assert.Empty(applier.PermittedStreams);
+        Assert.Empty(applier.Tunneled);
+    }
+
+    [Fact]
+    public void HomeDnsDoesNotReclaimAnAppRouteAfterAProbe()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true);
+        var dns = Numeric(LanAddress);
+        cache.Note(dns, app: true);
+        var address = IPAddress.Parse(LanAddress);
+        var probe = cache.Force(address, RouteVerdict.Direct);
+        Assert.NotNull(probe);
+        cache.Stand([LanRange]);
+        cache.Unforce(probe);
+
+        Assert.Single(applier.Tunneled);
+        Assert.Single(applier.Untunneled);
+        var held = cache.Snapshot();
+        var entry = Assert.Single(held);
+        Assert.False(entry.ByApp);
+        Assert.Equal(RoutePlan.Permit, entry.Plan);
     }
 
     [Fact]
@@ -1346,14 +1576,12 @@ public sealed class RoutingCacheTests
     {
         const string oldDns = "192.168.10.1";
         const string newDns = "192.168.20.1";
-        const string vpnDns = "192.168.10.2";
-        var servers = TunnelRunner.LanDnsHosts([oldDns, vpnDns, "1.1.1.1"], [vpnDns], ["192.168.10.0/24"]);
-        Assert.Equal(IPAddress.Parse(oldDns), Assert.Single(servers));
         var remembered = new RememberedRoute(oldDns, nameof(RouteVerdict.None), false, true, DateTimeOffset.UtcNow);
         var applier = new FakeApplier { Generation = 1 };
-        var cache = Cache(applier, split: true, pinned: [.. servers.Select(address => address.ToString())], hot: 2);
+        var cache = Cache(applier, split: true, hot: 2);
+        cache.Stand(["192.168.10.0/24"]);
 
-        Assert.Equal(0, cache.Restore([remembered]));
+        cache.Restore([remembered]);
         cache.Note(Numeric(oldDns), app: true);
         Assert.Empty(applier.Tunneled);
 
@@ -1361,10 +1589,8 @@ public sealed class RoutingCacheTests
         await cache.WarmAsync(TestContext.Current.CancellationToken);
         Assert.Equal([newDns], applier.Tunneled);
 
-        servers = TunnelRunner.LanDnsHosts([newDns], [], ["192.168.20.0/24"]);
-        cache.Pin([.. servers.Select(address => address.ToString())]);
+        cache.Stand(["192.168.20.0/24"]);
         cache.Note(Numeric(newDns), app: true);
-        Assert.Equal(0, cache.Size);
         Assert.Equal([newDns], applier.Tunneled);
         Assert.Equal([newDns], applier.Untunneled);
     }
@@ -1448,6 +1674,75 @@ public sealed class RoutingCacheTests
 
         var held = Assert.Single(cache.Snapshot());
         Assert.Equal(RouteVerdict.Block, held.Verdict);
+    }
+
+    [Fact]
+    public void ClassifyRanges_IgnoresAnOlderNameVerdict()
+    {
+        var address = IPAddress.Parse(YandexAddress);
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true, proxy: [YandexRange]);
+        cache.Note(address, RouteVerdict.Direct);
+
+        var current = cache.ClassifyRanges(address);
+        var held = cache.Classify(address);
+        var v6 = cache.ClassifyRanges(IPAddress.IPv6Loopback);
+
+        Assert.Equal(RouteVerdict.Proxy, current);
+        Assert.Equal(RouteVerdict.Direct, held);
+        Assert.Equal(RouteVerdict.None, v6);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Restore_AnExplicitHostTakesPrecedenceOverAnOldBypass(bool withPrefix)
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var host = withPrefix ? YandexAddress + "/32" : YandexAddress;
+        var cache = Cache(applier, true, proxy: [host, YandexRange], hot: 8);
+        var row = new RememberedRoute(YandexAddress, nameof(RouteVerdict.Direct), true, false, DateTimeOffset.UtcNow);
+
+        cache.Restore([row]);
+
+        var entries = cache.Snapshot();
+        var held = Assert.Single(entries);
+        Assert.False(held.ByName);
+        Assert.Equal(RouteVerdict.Proxy, held.Verdict);
+        Assert.Equal(RoutePlan.Tunnel, held.Plan);
+    }
+
+    [Fact]
+    public void Restore_CurrentHostBlockTakesPrecedenceOverAnOldTunnel()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var host = YandexAddress + "/32";
+        var cache = Cache(applier, true, block: [host], hot: 8);
+        var row = new RememberedRoute(YandexAddress, nameof(RouteVerdict.Proxy), true, false, DateTimeOffset.UtcNow);
+
+        cache.Restore([row]);
+
+        var entries = cache.Snapshot();
+        var held = Assert.Single(entries);
+        Assert.False(held.ByName);
+        Assert.Equal(RouteVerdict.Block, held.Verdict);
+        Assert.Equal(RoutePlan.Drop, held.Plan);
+    }
+
+    [Fact]
+    public void Restore_AnUnrelatedHostKeepsTheNameVerdictOverAWideRange()
+    {
+        var applier = new FakeApplier { Generation = 1 };
+        var cache = Cache(applier, true, proxy: ["77.88.55.243/32", YandexRange], hot: 8);
+        var row = new RememberedRoute(YandexAddress, nameof(RouteVerdict.Direct), true, false, DateTimeOffset.UtcNow);
+
+        cache.Restore([row]);
+
+        var entries = cache.Snapshot();
+        var held = Assert.Single(entries);
+        Assert.True(held.ByName);
+        Assert.Equal(RouteVerdict.Direct, held.Verdict);
+        Assert.Equal(RoutePlan.Permit, held.Plan);
     }
 
     [Fact]

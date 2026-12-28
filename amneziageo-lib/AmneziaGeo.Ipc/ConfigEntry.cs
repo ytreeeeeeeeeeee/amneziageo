@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using AmneziaGeo.Decl;
 
 namespace AmneziaGeo.Ipc;
@@ -89,7 +90,9 @@ public sealed record ConfigEntry(
     ProxyReference? TransportProxy = null,
     bool TransportProxyChosen = false,
     RunningTransportProxy? RunningTransport = null, bool TransportProxyEnabled = true,
-    int ServicesPort = 0, int DefaultServicesPort = 0, Ipv6Mode? Ipv6Mode = null, bool? Ipv6Available = null, ConfigurationUpdate? Update = null, bool TransportProxyAutomatic = false);
+    int ServicesPort = 0, int DefaultServicesPort = 0, Ipv6Mode? Ipv6Mode = null, bool? Ipv6Available = null, ConfigurationUpdate? Update = null, bool TransportProxyAutomatic = false,
+    ProxyFailoverPlan? TransportProxyPlan = null, bool IsXray = false, ProfileChoice LockedSettings = ProfileChoice.None,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SubscriptionOfferedRevision = null);
 
 /// <summary>
 /// Terms both sides read the handshake age by.

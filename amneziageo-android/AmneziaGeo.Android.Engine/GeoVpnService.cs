@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading.Channels;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
@@ -54,6 +55,7 @@ public sealed class GeoVpnService : VpnService
     /// Start action carrying the config text and session name.
     /// </summary>
     public const string ActionConnect = "org.amneziageo.android.CONNECT";
+    public const string ExtraSessionId = "sessionId";
 
     /// <summary>
     /// Start action tearing the tunnel down.
@@ -64,11 +66,6 @@ public sealed class GeoVpnService : VpnService
     /// Config text extra key.
     /// </summary>
     public const string ExtraConfig = "config";
-
-    /// <summary>
-    /// Identifies the staged request and routing plan carried by a new launch.
-    /// </summary>
-    public const string ExtraSessionId = "session-id";
 
     /// <summary>
     /// Session name extra key.
@@ -158,6 +155,7 @@ public sealed class GeoVpnService : VpnService
     /// The addresses of the server the signal to disconnect comes from.
     /// </summary>
     public const string ExtraSignalFrom = "signal-from";
+    public const string ExtraAllowSignalDisconnect = "allow-signal-disconnect";
 
     /// <summary>
     /// The addresses of the bases of rules and updates, knocked at outside the tunnel once it stops carrying.
@@ -182,6 +180,7 @@ public sealed class GeoVpnService : VpnService
     private const string DefaultDns = "1.1.1.1";
     private const string ProxyHost = "127.0.0.1";
     private const int ReportIntervalMs = 15_000;
+    private const int HiddenSessionsIntervalMs = 45_000;
     // How many reports pass between two lines about the memory of the process.
     private const int MemoryEveryReports = 4;
     // How much free memory the engine may hold before it is told to give it back.
@@ -203,7 +202,6 @@ public sealed class GeoVpnService : VpnService
     private const int AlternateWaitMs = 5_000;
     private const int HandshakePollMs = 500;
     private const int TrafficWaitSeconds = 20;
-    private const int TrafficPollMs = 250;
     private const string HotFile = "hot-direct.txt";
     private const int HotMax = 1024;
     // Decided addresses carried into the next session, and the file they wait in.
@@ -269,11 +267,15 @@ public sealed class GeoVpnService : VpnService
     private VpnBridge.Listener? _cards;
     private VpnBridge.Listener? _switches;
     private VpnBridge.Listener? _watches;
+    private IDisposable? _linkObservation;
     private VpnBridge.Listener? _notices;
     private VpnBridge.Listener? _transportUpdates;
     private VpnBridge.Listener? _sessionRenames;
     private volatile LinkLossProbe? _loss;
     private CancellationTokenSource? _reports;
+    private long _reportedTunnelBytes;
+    private long _sessionsWrittenAt;
+    private volatile bool _reportWindowShown;
     private CancellationTokenSource? _keepalive;
 
     // Where the session takes the signal of its server to disconnect; null when the server sends none.
@@ -297,11 +299,13 @@ public sealed class GeoVpnService : VpnService
     // What takes the dial in flight back, and its failed attempts in a row as the head is told them.
     private CancellationTokenSource? _dial;
     private int _retry;
+    private DialPathIssue _retryPathIssue;
 
     // The dial in flight; the next one starts once it has ended.
     private readonly object _dialGate = new();
     private Task _dialing = Task.CompletedTask;
     private VpnRequest? _dialRequest;
+    private string? _activeVpnId;
     private bool _dialRepair;
     private readonly object _releaseGate = new();
 
@@ -323,6 +327,7 @@ public sealed class GeoVpnService : VpnService
 
     // What the notification says and of which configuration, the line it showed last and since when the stage stands.
     private NoticeWords _notice = NoticeWords.Plain;
+    private volatile bool _foregroundStarted;
     private string _noticeName = "AmneziaGeo";
     private string _noticeText = string.Empty;
     private long _stageSince;
@@ -386,21 +391,30 @@ public sealed class GeoVpnService : VpnService
         base.OnCreate();
         Alive = true;
         _screenOn = (GetSystemService(PowerService) as PowerManager)?.IsInteractive ?? true;
-        _queries = new VpnBridge.Listener { Handler = _ => Answer() };
+        _queries = new VpnBridge.Listener { Handler = Answer };
         VpnBridge.Listen(this, _queries, VpnBridge.ActionQuery);
-        _stops = new VpnBridge.Listener { Handler = StopRequested };
+        _stops = new VpnBridge.Listener
+        {
+            Handler = intent =>
+            {
+                if (intent.GetStringExtra(ExtraSessionId) is not { Length: > 0 } id || IsCurrentSession(id))
+                {
+                    Stop();
+                }
+            },
+        };
         VpnBridge.Listen(this, _stops, VpnBridge.ActionStop);
         _proxySettings = new VpnBridge.Listener { Handler = _ => ApplyProxy() };
         VpnBridge.Listen(this, _proxySettings, VpnBridge.ActionProxy);
         _routeTtl = new VpnBridge.Listener { Handler = _ => ApplyRouteTtl() };
         VpnBridge.Listen(this, _routeTtl, VpnBridge.ActionRouteTtl);
-        _probes = new VpnBridge.Listener { Handler = _ => RunProbe() };
+        _probes = new VpnBridge.Listener { Handler = RunProbe };
         VpnBridge.Listen(this, _probes, VpnBridge.ActionProbe);
-        _cards = new VpnBridge.Listener { Handler = _ => RunCards() };
+        _cards = new VpnBridge.Listener { Handler = RunCards };
         VpnBridge.Listen(this, _cards, VpnBridge.ActionCards);
-        _switches = new VpnBridge.Listener { Handler = _ => RunSwitch() };
+        _switches = new VpnBridge.Listener { Handler = RunSwitch };
         VpnBridge.Listen(this, _switches, VpnBridge.ActionSwitch);
-        _watches = new VpnBridge.Listener { Handler = _ => Watch() };
+        _watches = new VpnBridge.Listener { Handler = Watch };
         VpnBridge.Listen(this, _watches, VpnBridge.ActionWatch);
         _notices = new VpnBridge.Listener { Handler = TakeNotice };
         VpnBridge.Listen(this, _notices, VpnBridge.ActionNotice);
@@ -429,43 +443,59 @@ public sealed class GeoVpnService : VpnService
         }
 
         _exit.RemoveCallbacksAndMessages(null);
+        void RejectLaunch(ConnectFailureReason reason)
+        {
+            if (intent?.GetStringExtra(ExtraSessionId) is { Length: > 0 } id)
+            {
+                VpnBridge.RejectLaunch(this, id, reason.ToString());
+            }
+        }
+
+        if (!_foregroundStarted)
+        {
+            _stageSince = Java.Lang.JavaSystem.CurrentTimeMillis();
+            if (!StartForegroundNotification())
+            {
+                Teardown(VpnStage.Failed, "foreground refused", nameof(ConnectFailureReason.ServiceStartFailed));
+                return StartCommandResult.NotSticky;
+            }
+        }
+
         // Always-on starts the tunnel with a bare intent and the head is not there to fill it: what the last
         // connect ran on comes off the disk instead.
         var redelivery = (flags & StartCommandFlags.Redelivery) != 0;
-        var sessionId = redelivery ? null : intent?.GetStringExtra(ExtraSessionId);
-        var (intentRequest, invalidProxy) = !redelivery && sessionId is null ? Carried(intent) : default;
-        var carried = sessionId is null ? intentRequest : VpnBridge.ReadStagedRequest(sessionId);
-        if (invalidProxy)
+        var (carried, invalidProxy) = redelivery ? (default(VpnRequest), false) : Carried(intent);
+        var start = VpnBridge.TakeStartRequest(carried, redelivery,
+            intent?.GetStringExtra(ExtraSessionId), intent?.GetStringExtra(ExtraName), invalidProxy);
+        if (start.Outcome is VpnBridge.StartOutcome.Superseded or VpnBridge.StartOutcome.Duplicate)
         {
             if (_stage is not (VpnStage.Connecting or VpnStage.Connected))
             {
-                StartForegroundNotification(NoticeWords.Plain, _noticeName,
-                    Java.Lang.JavaSystem.CurrentTimeMillis(), NoticeStage.Disconnected);
-                RejectSessionStart(null, startId, "bad-proxy", ConnectFailureReason.TransportRejected);
+                StopSelf(startId);
+                return StartCommandResult.NotSticky;
             }
 
-            return StartCommandResult.NotSticky;
-        }
-        var stored = carried is not null ? null : sessionId is null ? VpnBridge.PrepareRequest() : VpnBridge.ReadRequest();
-        var request = carried ?? (sessionId is null ? stored : null);
-        if (!redelivery && sessionId is not null && carried is null && stored?.SessionId == sessionId
-            && _stage is VpnStage.Connecting or VpnStage.Connected)
-        {
             return StartCommandResult.RedeliverIntent;
         }
+
+        if (start.Outcome == VpnBridge.StartOutcome.Unavailable)
+        {
+            Teardown(VpnStage.Failed, "session unavailable", nameof(ConnectFailureReason.ServiceStartFailed));
+            return StartCommandResult.NotSticky;
+        }
+
+        if (start.Outcome is VpnBridge.StartOutcome.InvalidProxy or VpnBridge.StartOutcome.Failed)
+        {
+            Teardown(VpnStage.Failed, "bad-request", nameof(ConnectFailureReason.TransportRejected));
+            return StartCommandResult.NotSticky;
+        }
+
+        var request = start.Request;
         if (request is null)
         {
             if (!redelivery && intent?.Action == ActionConnect)
             {
-                // Even a revoked launch must satisfy Android's foreground-start contract before stopping.
-                if (sessionId is not null && OperatingSystem.IsAndroidVersionAtLeast(26)
-                    && _stage is not (VpnStage.Connecting or VpnStage.Connected))
-                {
-                    StartForegroundNotification(NoticeWords.Plain, _noticeName,
-                        Java.Lang.JavaSystem.CurrentTimeMillis(), NoticeStage.Disconnected);
-                }
-
-                RejectSessionStart(sessionId, startId, "no matching VPN session", ConnectFailureReason.ConfigMissing);
+                Teardown(VpnStage.Failed, "no config", nameof(ConnectFailureReason.ConfigMissing));
             }
             else
             {
@@ -478,83 +508,36 @@ public sealed class GeoVpnService : VpnService
 
         if (request.TransportProxyFault is { Length: > 0 } fault)
         {
-            if (sessionId is not null)
-            {
-                VpnBridge.DropStagedRequest(sessionId);
-            }
-
-            RejectSessionStart(sessionId, startId, fault, ConnectFailureReason.TransportRejected);
+            Teardown(VpnStage.Failed, fault, nameof(ConnectFailureReason.TransportRejected));
             return StartCommandResult.NotSticky;
         }
 
-        var notice = request.Notice ?? NoticeWords.Plain;
-        var stageSince = Java.Lang.JavaSystem.CurrentTimeMillis();
-        if (!StartForegroundNotification(notice, request.Name, stageSince))
-        {
-            if (sessionId is not null)
-            {
-                VpnBridge.DropStagedRequest(sessionId);
-            }
-
-            RejectSessionStart(sessionId, startId, "foreground refused", ConnectFailureReason.ServiceStartFailed);
-            return StartCommandResult.NotSticky;
-        }
-
-        try
-        {
-            if (carried is not null && sessionId is not null)
-            {
-                if (!VpnBridge.TryPromoteRequest(sessionId))
-                {
-                    RejectSessionStart(sessionId, startId, "VPN launch was revoked", ConnectFailureReason.ServiceStartFailed);
-                    return StartCommandResult.NotSticky;
-                }
-            }
-            else if (carried is not null && !VpnBridge.WriteRequest(carried))
-            {
-                RejectSessionStart(null, startId, "could not accept the VPN session", ConnectFailureReason.ServiceStartFailed);
-                return StartCommandResult.NotSticky;
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            if (sessionId is not null)
-            {
-                VpnBridge.DropStagedRequest(sessionId);
-            }
-
-            global::Android.Util.Log.Warn("GeoVpnService", "[FIX] the VPN session was not accepted: " + ex);
-            RejectSessionStart(sessionId, startId, "could not accept the VPN session", ConnectFailureReason.ServiceStartFailed);
-            return StartCommandResult.NotSticky;
-        }
-
-        // The old dial and its committed plan have remained intact up to this point.
+        // The dial this connect replaces is taken back before the head hears of the new one.
         Interlocked.Exchange(ref _dial, null)?.Cancel();
-
         // A request the system delivers again after the process died is not one the head has just made.
-        var asked = carried is not null && (flags & StartCommandFlags.Redelivery) == 0;
+        var asked = !redelivery && (carried is not null || intent?.HasExtra(ExtraSessionId) == true);
         _unattended = !asked;
         _hold.Set(request.HoldTraffic);
         if (_unattended)
         {
             _hold.Raised();
         }
-
-        _notice = notice;
+        _notice = request.Notice ?? NoticeWords.Plain;
         _noticeName = request.Name;
         _baseUrls = request.Bases ?? [];
-        _stageSince = stageSince;
-        lock (_noticeGate)
+        _stageSince = Java.Lang.JavaSystem.CurrentTimeMillis();
+        TunnelNotices.Cancel(this, TunnelNotices.StoppedId);
+        if (!StartForegroundNotification())
         {
-            _noticeDown = false;
-            _noticeText = TunnelNotice.Text(notice, NoticeStage.Connecting, 0, 0, 0);
+            Teardown(VpnStage.Failed, "foreground refused", nameof(ConnectFailureReason.ServiceStartFailed));
+            return StartCommandResult.NotSticky;
         }
 
-        TunnelNotices.Cancel(this, TunnelNotices.StoppedId);
         _retry = 0;
+        _retryPathIssue = DialPathIssue.None;
         _session.Closed();
         KeepMarks();
-        Publish(VpnStage.Connecting, request.Name, acceptedLaunchId: sessionId);
+        Publish(VpnStage.Connecting, request.Name, sessionId: request.SessionId);
 
         // A connect the user asked for is a fresh start, whatever the previous session was being repaired for.
         _recovery.Reset();
@@ -567,41 +550,8 @@ public sealed class GeoVpnService : VpnService
 
         _guard.RemoveCallbacksAndMessages(null);
         PushGuard();
-        Dial(request.Plan ?? VpnBridge.ReadLegacyPlan(), request, repair: false);
+        Dial(request.Plan ?? VpnBridge.ReadPlan(), request, repair: false);
         return StartCommandResult.RedeliverIntent;
-    }
-
-    private void RejectSessionStart(string? sessionId, int startId, string detail, ConnectFailureReason reason)
-    {
-        if (sessionId is not null)
-        {
-            VpnBridge.RejectLaunch(this, sessionId, reason.ToString());
-            if (_stage is VpnStage.Connecting or VpnStage.Connected)
-            {
-                // A revoked launch may already have posted a foreground notification for the wrong session.
-                lock (_noticeGate)
-                {
-                    _noticeText = string.Empty;
-                }
-
-                ShowStage();
-            }
-            else
-            {
-                StopSelf(startId);
-            }
-
-            return;
-        }
-
-        if (_stage is VpnStage.Connecting or VpnStage.Connected)
-        {
-            Note("tunnel", "[FIX] " + detail + "; keeping the running session");
-            Answer();
-            return;
-        }
-
-        Teardown(VpnStage.Failed, detail, reason.ToString());
     }
 
     /// <inheritdoc/>
@@ -925,7 +875,7 @@ public sealed class GeoVpnService : VpnService
             Interlocked.Exchange(ref _reraising, 0);
             return false;
         }
-        Dial(request.Plan ?? VpnBridge.ReadLegacyPlan(), request, repair: true, () => Interlocked.Exchange(ref _reraising, 0));
+        Dial(request.Plan ?? VpnBridge.ReadPlan(), request, repair: true, () => Interlocked.Exchange(ref _reraising, 0));
 
         return true;
     }
@@ -952,18 +902,40 @@ public sealed class GeoVpnService : VpnService
 
                 replaced = Interlocked.Exchange(ref _dial, dial);
                 var ct = dial.Token;
-                var signal = TunnelSignal.Of(request.SignalPort, request.SignalFrom ?? [], request.Config, request.Ipv6);
+                var named = TunnelSignal.Of(request.SignalPort, request.SignalFrom ?? [], request.Config, request.Ipv6);
+                var signal = named is null ? null : named with { AllowDisconnect = request.AllowSignalDisconnect };
+                var pathFailures = 0;
+                var failedId = repair && _recovery.Repairing ? _activeVpnId : null;
                 var steps = new DialSteps(
                     () => AndroidNetworks.Read(this).Under != NetworkSnapshot.NoNetwork,
-                    token => BringUpRequestAsync(plan, request, signal, repair, token),
+                    token => BringUpRequestAsync(plan, request, signal, repair, failedId, token),
                     PauseAsync,
                     () => Tell($"this device is on no network, so {request.Name} is not dialled; it is dialled as soon as one is there"),
                     () => Tell($"a network is there, so {request.Name} is dialled"),
-                    (failures, delay, outcome) => Retrying(request.SessionId, failures, delay, outcome, ct));
+                    (failures, delay, outcome) =>
+                    {
+                        if (DialPathProbe.IsNetworkFailure(outcome.Reason))
+                        {
+                            Interlocked.Increment(ref pathFailures);
+                        }
+                        else
+                        {
+                            Volatile.Write(ref pathFailures, 0);
+                        }
+
+                        Retrying(request.SessionId, failures, delay, outcome, ct);
+                    });
                 var previous = _dialing;
                 _dialRequest = request;
                 _dialRepair = repair;
+                if (_retryPathIssue != DialPathIssue.None)
+                {
+                    _retryPathIssue = DialPathIssue.None;
+                    Publish(VpnStage.Connecting, request.Name, sessionId: request.SessionId);
+                }
+
                 _dialing = Task.Run(() => DialAsync(previous, steps, done, ct, request.SessionId));
+                _ = Task.Run(() => WatchDialPathAsync(request, () => Volatile.Read(ref pathFailures), ct));
             }
         }
 
@@ -977,18 +949,168 @@ public sealed class GeoVpnService : VpnService
         replaced?.Cancel();
     }
 
-    private Task<DialOutcome> BringUpRequestAsync(GeoRoutingPlan plan, VpnRequest request, SignalPlace? signal,
-        bool repair, CancellationToken ct)
+    private async Task WatchDialPathAsync(VpnRequest request, Func<int> failures, CancellationToken ct)
     {
-        return request.ProxyCandidates is { } candidates
-            ? ProxyFailover.RunAsync(candidates, RotateAsync, (candidate, outcome) => Tell(
-                $"{request.Name}: proxy {candidate.Record.Reference.Source}/{candidate.Record.Reference.Id} failed with {outcome.Reason}"), ct)
-            : BringUpSelectedAsync(request.TransportProxy, ct);
+        var targets = DialTargets(request);
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                lock (_dialGate)
+                {
+                    if (_dial?.Token != ct || _stage != VpnStage.Connecting)
+                    {
+                        return;
+                    }
+                }
+
+                var network = AndroidNetworks.Read(this);
+                var issue = network.Under.Length == 0 || network.Under == NetworkSnapshot.NoNetwork
+                    ? DialPathIssue.None
+                    : await DialPathProbe.CheckAsync(targets, socket => ProtectUnderlaySocket(socket.Handle.ToInt32()), ct,
+                        (host, token) => Task.Run(() => ResolvePhysical(host), token)).ConfigureAwait(false);
+                if (failures() < DialPathProbe.FailedAttempts ||
+                    !string.Equals(network.UnderKey, AndroidNetworks.Read(this).UnderKey, StringComparison.Ordinal))
+                {
+                    issue = DialPathIssue.None;
+                }
+
+                lock (_dialGate)
+                {
+                    if (ct.IsCancellationRequested || _dial?.Token != ct || _stage != VpnStage.Connecting
+                        || _dialRequest is not { } current || current.SessionId != request.SessionId)
+                    {
+                        return;
+                    }
+
+                    if (_retryPathIssue != issue)
+                    {
+                        _retryPathIssue = issue;
+                        Publish(VpnStage.Connecting, current.Name);
+                    }
+                }
+
+                await Task.Delay(DialPathProbe.CheckInterval, ct).ConfigureAwait(false);
+            }
+        }
+        catch (System.OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            using var error = global::Java.Lang.Throwable.FromException(ex);
+            global::Android.Util.Log.Warn("GeoVpnService", error, "Checking the dial path failed");
+        }
+    }
+
+    private static IReadOnlyList<DialProbeTarget> DialTargets(VpnRequest request)
+    {
+        if (request.ProxyCandidates is { } candidates)
+        {
+            return [.. candidates.Select(proxy => DialProbeTarget.FromConfig(request.Config, proxy))];
+        }
+
+        if (request.TransportProxy is null && request.WsHost is { Length: > 0 } host && request.WsPort > 0)
+        {
+            var legacy = WsEndpoint.Of(host, request.WsPort, WgConfigEditor.GetEndpoint(request.Config), string.Empty);
+            return [new DialProbeTarget(legacy.Host, legacy.Port, true)];
+        }
+
+        return [DialProbeTarget.FromConfig(request.Config, request.TransportProxy)];
+    }
+
+    private async Task<DialOutcome> BringUpRequestAsync(GeoRoutingPlan plan, VpnRequest request, SignalPlace? signal,
+        bool repair, string? failedId, CancellationToken ct)
+    {
+        if (repair && VpnBridge.ReadRequest() is { } current && current.SessionId == request.SessionId && current.Config == request.Config)
+        {
+            request = request with { Linked = current.Linked };
+        }
+
+        var direct = request.TransportProxy is null && request.ProxyCandidates is null
+            && string.IsNullOrEmpty(request.WsHost) && string.IsNullOrEmpty(request.TransportProxyFault);
+        var nodes = LinkedVpn.List(direct ? request.Linked : null, request.Config);
+        if (nodes.Length < 2)
+        {
+            _activeVpnId = null;
+            return await OriginalAsync(ct).ConfigureAwait(false);
+        }
+
+        var result = await LinkedVpnDial.RunAsync(nodes, AttemptAsync, ct, failedId).ConfigureAwait(false);
+        return _hold.Active && result.Reason == ConnectFailureReason.NoVpnNode
+            ? DialOutcome.Failed(ConnectFailureReason.NoHandshake, "No available VPN server")
+            : result;
+
+        async Task<DialOutcome> AttemptAsync(LinkedVpnNode node, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var outcome = node.Original
+                ? await OriginalAsync(token).ConfigureAwait(false)
+                : await AlternateAsync(node, token).ConfigureAwait(false);
+            if (outcome.Up)
+            {
+                _activeVpnId = node.Id;
+            }
+            else if (IsCurrentSession(request.SessionId))
+            {
+                Release();
+            }
+
+            return outcome;
+        }
+
+        async Task<DialOutcome> AlternateAsync(LinkedVpnNode node, CancellationToken token)
+        {
+            var text = await LinkedVpn.ResolveAsync(request.Linked, request.Config, node.Id, token, OpenAsync).ConfigureAwait(false);
+            if (text is null)
+            {
+                return DialOutcome.Failed(ConnectFailureReason.UnderlayUnreachable);
+            }
+
+            var transport = new ConfigTransport(request.Name, false) { Ipv6Mode = request.LinkedIpv6 };
+            var dns = VpnDns.Pick(request.LinkedDns, null, WgConfigEditor.GetDns(text));
+            return await BringUpAsync(plan, text, request.Name, request.AppMode, request.AppList, request.Mtu, request.MtuMode,
+                Ipv6Plan.Enabled(transport, text), null, 0, false, request.EngineLog, request.DirectTcp, request.ExcludeRoutes,
+                request.BypassApps, request.LocalInTunnel, null, false, token, [.. dns.Servers], dns.Network, null,
+                request.SessionId).ConfigureAwait(false);
+        }
+
+        async ValueTask<Stream> OpenAsync(System.Net.Http.SocketsHttpConnectionContext context, CancellationToken token)
+        {
+            foreach (var address in ResolvePhysical(context.DnsEndPoint.Host))
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    return await PastTunnelAsync(context, address, token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+                {
+                    global::Android.Util.Log.Warn("GeoVpnService", "VPN service unreachable", ex);
+                }
+            }
+
+            throw new IOException("VPN service unreachable");
+        }
+
+        Task<DialOutcome> OriginalAsync(CancellationToken token)
+        {
+            if (request.TransportProxyFault is { Length: > 0 } fault)
+            {
+                return Task.FromResult(DialOutcome.Failed(ConnectFailureReason.TransportRejected, fault));
+            }
+
+            return request.ProxyCandidates is { } candidates
+                ? ProxyFailover.RunAsync(candidates, RotateAsync, (candidate, outcome) => Tell(
+                    $"{request.Name}: proxy {candidate.Record.Reference.Source}/{candidate.Record.Reference.Id} failed with {outcome.Reason}"), token)
+                : BringUpSelectedAsync(request.TransportProxy, token);
+        }
 
         Task<DialOutcome> BringUpSelectedAsync(ResolvedTransportProxy? candidate, CancellationToken token) =>
             BringUpAsync(plan, request.Config, request.Name, request.AppMode, request.AppList, request.Mtu, request.MtuMode,
                 request.Ipv6, request.WsHost, request.WsPort, request.WsOffered, request.EngineLog, request.DirectTcp,
-                request.ExcludeRoutes, request.BypassApps, request.LocalInTunnel, signal, repair, token,
+                request.ExcludeRoutes, request.BypassApps, request.LocalInTunnel, signal, repair && nodes.Length < 2, token,
                 request.VpnDns, request.VpnDnsNetwork, candidate, request.SessionId);
 
         async Task<DialOutcome> RotateAsync(ResolvedTransportProxy candidate, CancellationToken token)
@@ -1160,7 +1282,7 @@ public sealed class GeoVpnService : VpnService
         var why = "the server proxy changed while the session was connecting; dialling it again";
         Report(why);
         Note("tunnel", why);
-        Dial(request.Plan ?? VpnBridge.ReadLegacyPlan(), request, state.Repair, () => Interlocked.Exchange(ref _reraising, 0));
+        Dial(request.Plan ?? VpnBridge.ReadPlan(), request, state.Repair, () => Interlocked.Exchange(ref _reraising, 0));
     }
 
     // Runs a dial once the one before it has ended, and ends the session on a cause no attempt gets past.
@@ -1598,7 +1720,16 @@ public sealed class GeoVpnService : VpnService
             if (signal is not null)
             {
                 var session = keepalive.Token;
-                _ = Task.Run(() => ServerSignal.ListenAsync(signal, () => AskedDown(session), SignalNote, session));
+                _ = Task.Run(() => ServerSignal.ListenAsync(signal, () => AskedDown(session), SignalNote, session,
+                    () =>
+                    {
+                        if (!session.IsCancellationRequested)
+                        {
+                            VpnBridge.PublishRoutingChanged(this, name);
+                        }
+
+                        return Task.CompletedTask;
+                    }));
             }
 
             if (relay is not null && _proxyPort > 0)
@@ -1619,11 +1750,14 @@ public sealed class GeoVpnService : VpnService
             {
                 Report("a destination decided direct leaves this tun on its own exclusion, and comes back to it "
                     + "when the cache releases it");
-                _ = Task.Run(() => RefreshTunAsync(reports.Token));
+                _ = Task.Run(() => RefreshTunAsync(handle, reports.Token));
             }
 
             // The port the user set up: it opens with the tunnel, because everything it carries leaves through it.
-            _proxy = new LocalProxyServer((IProxyOutbound?)relay ?? new DirectProxyOutbound(), Report);
+            var outbound = (IProxyOutbound?)relay ?? new DirectProxyOutbound();
+            var proxy = new LocalProxyServer(outbound, Report);
+            proxy.ListenerFailed += ProxyListenerFailed;
+            _proxy = proxy;
             ApplyProxy();
             if (late && cachedNames)
             {
@@ -2000,15 +2134,15 @@ public sealed class GeoVpnService : VpnService
 
     // Меряет серверы карточек, оставленные головой. Сокет от туннеля освобождает только этот процесс, поэтому
     // замер отдают сюда, а не пробуют там.
-    private void RunCards()
+    private void RunCards(Intent intent)
     {
-        var request = VpnBridge.ReadCards();
+        var id = intent.GetStringExtra(VpnBridge.ExtraCommandId);
+        var request = VpnBridge.ReadCommand<CardsRequest>(id);
         if (request is null)
         {
             return;
         }
 
-        VpnBridge.ClearCards();
         _ = Task.Run(async () =>
         {
             try
@@ -2016,36 +2150,26 @@ public sealed class GeoVpnService : VpnService
                 var payload = await CardProbe
                     .RunAsync(request.Servers, request.CarriesDefault, socket => Protect(socket.Handle.ToInt32()), CancellationToken.None)
                     .ConfigureAwait(false);
-                VpnBridge.WriteCardsResult(payload);
+                VpnBridge.WriteCommandResult(id!, payload);
             }
             catch (Exception ex)
             {
                 global::Android.Util.Log.Warn("GeoVpnService", "the card probe failed: " + ex);
-                VpnBridge.WriteCardsResult(CardProbe.Path(bypassed: false, request.CarriesDefault));
+                var payload = CardProbe.Path(bypassed: false, request.CarriesDefault);
+                VpnBridge.WriteCommandResult(id!, payload);
             }
         });
     }
 
-    private readonly object _switchProbeGate = new();
-    private string? _switchProbeId;
-
-    // Asks the server of the configuration the head wants to move to without changing the current tunnel.
-    private void RunSwitch()
+    // Asks the server of the configuration the head wants to move to. The session that stands is left alone: the
+    // engine that asks carries nothing, and only this process dials past the tunnel.
+    private void RunSwitch(Intent intent)
     {
-        var request = VpnBridge.ReadSwitch();
-        if (request?.Id is not { Length: > 0 } id)
+        var id = intent.GetStringExtra(VpnBridge.ExtraCommandId);
+        var request = VpnBridge.ReadCommand<SwitchRequest>(id);
+        if (request is null)
         {
             return;
-        }
-
-        lock (_switchProbeGate)
-        {
-            if (_switchProbeId == id)
-            {
-                return;
-            }
-
-            _switchProbeId = id;
         }
 
         var standing = _detail ?? string.Empty;
@@ -2063,13 +2187,7 @@ public sealed class GeoVpnService : VpnService
                     : $"the server of {request.Name} could not be asked before the tunnel leaves {standing}");
             }
 
-            lock (_switchProbeGate)
-            {
-                if (_switchProbeId == id)
-                {
-                    VpnBridge.WriteSwitchResult(id, verdict);
-                }
-            }
+            VpnBridge.WriteCommandResult(id!, verdict);
         });
     }
 
@@ -2113,15 +2231,15 @@ public sealed class GeoVpnService : VpnService
 
     // Measures the destination the head left here. Only this process can excuse a socket from the tunnel, so a
     // run past it is handed over instead of attempted there.
-    private void RunProbe()
+    private void RunProbe(Intent intent)
     {
-        var request = VpnBridge.ReadProbe();
+        var id = intent.GetStringExtra(VpnBridge.ExtraCommandId);
+        var request = VpnBridge.ReadCommand<ProbeRequest>(id);
         if (request is null)
         {
             return;
         }
 
-        VpnBridge.ClearProbe();
         _ = Task.Run(async () =>
         {
             try
@@ -2129,14 +2247,15 @@ public sealed class GeoVpnService : VpnService
                 var options = new TargetProbeOptions(request.Target, request.Path, request.Taken, request.UploadUrl,
                     socket => Protect(socket.Handle.ToInt32()), request.OwnUpload);
                 var report = await TargetProbe.RunAsync(options, CancellationToken.None).ConfigureAwait(false);
-                VpnBridge.WriteProbeResult(report.ToPayload());
+                var payload = report.ToPayload();
+                VpnBridge.WriteCommandResult(id!, payload);
             }
             catch (Exception ex)
             {
                 global::Android.Util.Log.Warn("GeoVpnService", "the probe failed: " + ex);
-                VpnBridge.WriteProbeResult(TargetProbe
-                    .Refused(request.Target, request.Path, ProbeVerdicts.PathUnavailable)
-                    .ToPayload());
+                var report = TargetProbe.Refused(request.Target, request.Path, ProbeVerdicts.PathUnavailable);
+                var payload = report.ToPayload();
+                VpnBridge.WriteCommandResult(id!, payload);
             }
         });
     }
@@ -2617,7 +2736,7 @@ public sealed class GeoVpnService : VpnService
     }
 
     // Reports a stage to the head and keeps it as the answer to a later query.
-    private void Publish(VpnStage stage, string? detail, string? reason = null, string? acceptedLaunchId = null)
+    private void Publish(VpnStage stage, string? detail, string? reason = null, string? sessionId = null)
     {
         if (stage != _stage)
         {
@@ -2631,6 +2750,7 @@ public sealed class GeoVpnService : VpnService
         if (stage != VpnStage.Connecting)
         {
             _retry = 0;
+            _retryPathIssue = DialPathIssue.None;
         }
 
         VpnBridge.WriteStage(stage, detail);
@@ -2642,7 +2762,8 @@ public sealed class GeoVpnService : VpnService
         ShowStage();
         // Only a running tunnel can be asked whether the system holds it as the always-on one.
         var alwaysOn = Build.VERSION.SdkInt >= BuildVersionCodes.Q && IsAlwaysOn;
-        VpnBridge.Publish(this, stage, detail, reason, alwaysOn, alwaysOn && IsLockdownEnabled, _retry, acceptedLaunchId);
+        VpnBridge.Publish(this, stage, detail, reason, alwaysOn, alwaysOn && IsLockdownEnabled, _retry, _retryPathIssue,
+            sessionId ?? _dialRequest?.SessionId);
     }
 
     private static void Report(string text)
@@ -2688,13 +2809,13 @@ public sealed class GeoVpnService : VpnService
 
             foreach (var route in routes)
             {
-                if (!ipv6 && IsIpv6(route))
-                {
-                    continue;
-                }
-
                 var (ip, prefix) = SplitCidr(route);
                 builder.AddRoute(ip, prefix);
+            }
+
+            if (ipv6)
+            {
+                builder.AddRoute("::", 0);
             }
 
             if (excluded.Count > 0)
@@ -2756,51 +2877,83 @@ public sealed class GeoVpnService : VpnService
         }
     }
 
-    // Rebuilds the tun on the cache sweep step.
-    private async Task RefreshTunAsync(CancellationToken ct)
+    private async Task RefreshTunAsync(int handle, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        var changes = Channel.CreateBounded<byte>(1);
+        if (!AwgEngine.WatchLiveAddresses(handle, Notify))
         {
-            try
-            {
-                await Task.Delay(Math.Clamp(_ttlSeconds / 5, 5, 60) * 1000, ct).ConfigureAwait(false);
-            }
-            catch (System.OperationCanceledException)
-            {
-                return;
-            }
-
-            RefreshTun();
+            return;
         }
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                changes.Reader.TryRead(out _);
+                var delay = RefreshTun(handle);
+                if (delay is null)
+                {
+                    await changes.Reader.ReadAsync(ct).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    wake.CancelAfter(delay.Value);
+                    try
+                    {
+                        await changes.Reader.ReadAsync(wake.Token).ConfigureAwait(false);
+                    }
+                    catch (System.OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                    }
+                }
+            }
+        }
+        catch (System.OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            AwgEngine.StopWatchingLiveAddresses(handle);
+        }
+
+        void Notify() => changes.Writer.TryWrite(0);
     }
 
-    // Rebuilds the tun around the addresses the cache holds now.
-    private void RefreshTun()
+    private TimeSpan? RefreshTun(int handle)
     {
         lock (_swapGate)
         {
             var shape = _shape;
-            var handle = _handle;
-            if (shape is null || handle < 0 || _stage != VpnStage.Connected)
+            if (shape is null || _handle != handle || _hold.Guard)
             {
-                return;
+                return null;
             }
 
-            var wanted = DirectAddresses(AwgEngine.LiveAddresses(handle));
+            if (_stage != VpnStage.Connected)
+            {
+                return _stage == VpnStage.Connecting ? TimeSpan.FromSeconds(1) : null;
+            }
+
+            var live = AwgEngine.LiveAddresses(handle);
+            var ttl = Math.Min(HotTtlSeconds, _ttlSeconds);
+            var wanted = DirectAddresses(live, ttl, out var expires);
             if (wanted.Count == _excluded.Count && new HashSet<string>(wanted).SetEquals(_excluded))
             {
-                return;
+                return expires;
             }
 
             if (!Swap(handle, shape, wanted, out var error))
             {
                 Report($"the tun could not be rebuilt around {wanted.Count} direct address(es): {error}");
-                return;
+                return TimeSpan.FromSeconds(5);
             }
 
             var added = wanted.Count - _excluded.Count;
             _excluded = wanted;
             Report($"{wanted.Count} address(es) decided direct now leave the tun on their own ({added:+#;-#;0})");
+            return expires;
         }
     }
 
@@ -2834,8 +2987,11 @@ public sealed class GeoVpnService : VpnService
     }
 
     // Addresses the engine decided direct, freshest first.
-    private static IReadOnlyList<string> DirectAddresses(string? live)
+    private static IReadOnlyList<string> DirectAddresses(string? live) => DirectAddresses(live, HotTtlSeconds, out _);
+
+    private static IReadOnlyList<string> DirectAddresses(string? live, int ttl, out TimeSpan? expires)
     {
+        expires = null;
         if (string.IsNullOrEmpty(live))
         {
             return [];
@@ -2847,14 +3003,20 @@ public sealed class GeoVpnService : VpnService
             var parts = line.Split(' ');
             if (parts.Length == 3 && parts[1] == "direct"
                 && int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var age)
-                && age <= HotTtlSeconds)
+                && age < ttl)
             {
                 hot.Add((parts[0], age));
             }
         }
 
         hot.Sort((left, right) => left.Age.CompareTo(right.Age));
-        return [.. hot.Take(HotMax).Select(item => item.Address)];
+        var selected = hot.Take(HotMax).ToArray();
+        if (selected.Length > 0)
+        {
+            expires = TimeSpan.FromSeconds(ttl - selected[^1].Age);
+        }
+
+        return [.. selected.Select(item => item.Address)];
     }
 
     // Saves the session's direct addresses for the next one.
@@ -3285,6 +3447,12 @@ public sealed class GeoVpnService : VpnService
     private async Task ReportShareAsync(ProxyRelay? relay, CancellationToken ct)
     {
         var reports = 0;
+#if DEBUG_COMMANDS
+        var startupTrim = VpnBridge.StartupMemoryTrimEnabled;
+        Report($"startup memory trim: {(startupTrim ? "on" : "off")}");
+#else
+        const bool startupTrim = true;
+#endif
         while (!ct.IsCancellationRequested)
         {
             try
@@ -3302,21 +3470,30 @@ public sealed class GeoVpnService : VpnService
                 return;
             }
 
-            // The dial has ended by the first report, so what it read to raise the session is garbage by now; the
-            // engine lets the buffers of the session before go over its next collections.
-            if (++reports == 1)
+            reports++;
+            if (startupTrim && reports <= EngineTrimReports)
             {
-                Trim();
-            }
-            else if (reports <= EngineTrimReports)
-            {
-                AwgEngine.ReturnMemory();
+#if DEBUG_COMMANDS
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+                if (reports == 1)
+                {
+                    Trim();
+                }
+                else
+                {
+                    AwgEngine.ReturnMemory();
+                }
+#if DEBUG_COMMANDS
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                Report($"startup memory trim {reports}: {elapsed.TotalMilliseconds:F1} ms");
+#endif
             }
 
-            var tunnel = TunnelBytes(AwgEngine.GetConfig(handle));
+            var tunnel = Interlocked.Read(ref _reportedTunnelBytes);
+            WriteSessionDetails(handle);
             if (relay is not null)
             {
-                VpnBridge.WriteSessions(relay.Sessions());
                 var share = tunnel > 0 ? relay.Bytes * 100 / tunnel : 0;
                 Report($"{relay.Snapshot()}; tunnel {tunnel / 1024} KiB, relayed {share}%");
                 var strangers = relay.TakeStrangers();
@@ -3328,11 +3505,6 @@ public sealed class GeoVpnService : VpnService
             }
             else
             {
-                if (_routed is { } routed)
-                {
-                    VpnBridge.WriteSessions(routed with { UnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
-                }
-
                 Report($"tunnel {tunnel / 1024} KiB");
             }
 
@@ -3354,6 +3526,32 @@ public sealed class GeoVpnService : VpnService
         }
     }
 
+    private void WriteSessionDetails(int handle, bool reopened = false)
+    {
+        lock (_releaseGate)
+        {
+            if (handle < 0 || _handle != handle || _reports is null)
+            {
+                return;
+            }
+
+            var now = System.Environment.TickCount64;
+            if (!_reportWindowShown && !reopened && _sessionsWrittenAt != 0
+                && now - _sessionsWrittenAt < HiddenSessionsIntervalMs)
+            {
+                return;
+            }
+
+            var report = _relay?.Sessions() ?? _routed;
+            if (report is not null)
+            {
+                var recorded = report with { UnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                VpnBridge.WriteSessions(recorded);
+                _sessionsWrittenAt = now;
+            }
+        }
+    }
+
     // What this process holds in memory: its size as the system counts it, the managed heap and the engine.
     private static string Memory(string? engine)
     {
@@ -3370,76 +3568,120 @@ public sealed class GeoVpnService : VpnService
         AwgEngine.ReturnMemory();
     }
 
-    // Waits for the first echo to come back through the tun: true when one does, false when none does inside the
-    // window or the session is gone, null when the tun takes in none of the addresses echoed. What it proves is the
-    // path the applications take, which the handshake does not.
     private async Task<bool?> WaitForTrafficAsync(LinkLossProbe loss, Func<bool?> reaches, int handle, CancellationToken ct)
     {
-        var reached = default(bool?);
-        for (var attempt = 0; attempt < TrafficWaitSeconds * 1000 / TrafficPollMs; attempt++)
+        if (_handle != handle || ct.IsCancellationRequested)
         {
-            if (_handle != handle || ct.IsCancellationRequested)
-            {
-                return false;
-            }
-
-            if (loss.Answering)
-            {
-                return true;
-            }
-
-            reached ??= reaches();
-            if (reached == false)
-            {
-                return null;
-            }
-
-            await Task.Delay(TrafficPollMs).ConfigureAwait(false);
+            return false;
         }
 
-        return false;
+        if (loss.Answering)
+        {
+            return true;
+        }
+
+        if (reaches() is false)
+        {
+            return null;
+        }
+
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        wait.CancelAfter(TimeSpan.FromSeconds(TrafficWaitSeconds));
+        try
+        {
+            await loss.WaitForFirstAnswerAsync(wait.Token).ConfigureAwait(false);
+            return _handle == handle && !ct.IsCancellationRequested;
+        }
+        catch (System.OperationCanceledException) when (wait.IsCancellationRequested)
+        {
+            return !ct.IsCancellationRequested && _handle == handle && !loss.Answering && reaches() is false
+                ? null
+                : !ct.IsCancellationRequested && _handle == handle && loss.Answering;
+        }
     }
 
-    // Waits for the peer's first answer, the only proof the session carries anything; 0 when none comes in time or
-    // the session is gone.
     private async Task<long> WaitForHandshakeAsync(int handle, bool untilAnswered, CancellationToken ct)
     {
-        var waitSeconds = _xhttp is not null || _carrier is not null ? LinkRecovery.CarrierDeadSeconds : HandshakeWaitSeconds;
-        for (var attempt = 0; untilAnswered || attempt < waitSeconds * 1000 / HandshakePollMs; attempt++)
+        var carried = _xhttp is not null || _carrier is not null;
+        var waitSeconds = carried ? LinkRecovery.CarrierDeadSeconds : HandshakeWaitSeconds;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (!untilAnswered)
         {
-            if (_handle != handle || ct.IsCancellationRequested)
-            {
-                return 0;
-            }
-
-            if (_xhttp is { } carrier && !carrier.IsRunning)
-            {
-                Report("the HTTP GET carrier stopped before the peer answered");
-                return 0;
-            }
-
-            var seen = PeerHandshake(AwgEngine.GetConfig(handle));
-            if (seen > 0)
-            {
-                return seen;
-            }
-
-            await Task.Delay(HandshakePollMs).ConfigureAwait(false);
+            deadline.CancelAfter(TimeSpan.FromSeconds(waitSeconds));
         }
 
-        return 0;
+        var signals = Channel.CreateBounded<byte>(1);
+        var watching = AwgEngine.WatchPeerActivity(handle, Notify);
+        try
+        {
+            while (_handle == handle && !deadline.IsCancellationRequested)
+            {
+                if (_xhttp is { } carrier && !carrier.IsRunning)
+                {
+                    Report("the HTTP GET carrier stopped before the peer answered");
+                    return 0;
+                }
+
+                var seen = PeerHandshake(AwgEngine.GetConfig(handle));
+                if (seen > 0)
+                {
+                    return seen;
+                }
+
+                using var wake = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                if (!watching || carried || untilAnswered)
+                {
+                    wake.CancelAfter(watching ? TimeSpan.FromSeconds(5) : TimeSpan.FromMilliseconds(HandshakePollMs));
+                }
+
+                try
+                {
+                    await signals.Reader.ReadAsync(wake.Token).ConfigureAwait(false);
+                    var committed = TimeSpan.FromMilliseconds(50);
+                    await Task.Delay(committed, deadline.Token).ConfigureAwait(false);
+                }
+                catch (System.OperationCanceledException) when (!deadline.IsCancellationRequested)
+                {
+                }
+            }
+        }
+        catch (System.OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (watching)
+            {
+                AwgEngine.StopWatchingPeerActivity(handle);
+            }
+        }
+
+        return _handle == handle && !ct.IsCancellationRequested ? PeerHandshake(AwgEngine.GetConfig(handle)) : 0;
+
+        void Notify() => signals.Writer.TryWrite(0);
     }
 
-    // Keeps the echoes of the tunnel at the watched pace and tells the head what the link shows right now.
-    private void Watch()
+    private void Watch(Intent intent)
     {
-        if (_loss is not { } loss)
+        var watch = intent.GetStringExtra(VpnBridge.ExtraLinkWatch);
+        var name = intent.GetStringExtra(VpnBridge.ExtraLinkConfig);
+        var request = DialState().Request;
+        lock (_releaseGate)
         {
-            return;
-        }
+            var previous = _linkObservation;
+            _linkObservation = null;
+            if (watch is { Length: > 0 } && name is { Length: > 0 }
+                && request?.Name == name && _loss is { } loss)
+            {
+                _linkObservation = loss.Observe(reading =>
+                {
+                    var sample = new LinkUpdate(watch, name, reading);
+                    VpnBridge.PublishLinkSample(this, sample);
+                });
+            }
 
-        loss.Watch();
-        VpnBridge.PublishNow(this, loss.Now);
+            previous?.Dispose();
+        }
     }
 
     // Tells the head when the peer last answered, what the link carries, and how often the session is
@@ -3491,6 +3733,10 @@ public sealed class GeoVpnService : VpnService
             RenewAfterSleep(handle, uapi);
             var seen = PeerHandshake(uapi);
             var (rx, tx) = PeerBytes(uapi);
+            if (!ct.IsCancellationRequested && _handle == handle)
+            {
+                Interlocked.Exchange(ref _reportedTunnelBytes, rx + tx);
+            }
             var reading = meter.Sample(rx, tx, seen, loss.Percent, loss.RttMs, loss.Streak, loss.Now);
             if (loss.Target is { } target && !string.Equals(target, echoed, StringComparison.Ordinal))
             {
@@ -3896,26 +4142,6 @@ public sealed class GeoVpnService : VpnService
         return 0;
     }
 
-    // Sums what the peer has carried in both directions.
-    private static long TunnelBytes(string? uapi)
-    {
-        var total = 0L;
-        foreach (var line in (uapi ?? string.Empty).Split('\n'))
-        {
-            if (!line.StartsWith("rx_bytes=", StringComparison.Ordinal) && !line.StartsWith("tx_bytes=", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (long.TryParse(line[(line.IndexOf('=') + 1)..].Trim(), out var value))
-            {
-                total += value;
-            }
-        }
-
-        return total;
-    }
-
     // The resolvers handed to the applications: the IPv4 ones picked, or a public one when none is.
     private static IReadOnlyList<string> DnsServers(IReadOnlyList<string> picked)
     {
@@ -4187,14 +4413,14 @@ public sealed class GeoVpnService : VpnService
             var localPort = ((System.Net.IPEndPoint)reservation.LocalEndPoint!).Port;
             var profile = ProxyRuntimeProfile.Create(selected, localPort, address);
             reservation.Close();
-            var carrier = XHttpEngine.Start(profile, localPort, ProtectGetSocket);
+            var carrier = XHttpEngine.Start(profile, localPort, ProtectUnderlaySocket);
             return new TransportCarrier(carrier, localPort, XHttp: carrier);
         }
 
         throw new TransportProxyFault("bad-transport");
     }
 
-    private bool ProtectGetSocket(int fd)
+    private bool ProtectUnderlaySocket(int fd)
     {
         if (!Protect(fd))
         {
@@ -4210,13 +4436,13 @@ public sealed class GeoVpnService : VpnService
         try
         {
             using var descriptor = ParcelFileDescriptor.FromFd(fd)
-                ?? throw new Java.IO.IOException("The GET socket descriptor is missing.");
+                ?? throw new Java.IO.IOException("The socket descriptor is missing.");
             network.BindSocket(descriptor.FileDescriptor!);
             return true;
         }
         catch (Java.Lang.Exception ex)
         {
-            global::Android.Util.Log.Warn("GeoVpnService", "Binding the GET socket failed", ex);
+            global::Android.Util.Log.Warn("GeoVpnService", "Binding the protected socket failed", ex);
             return false;
         }
     }
@@ -4333,8 +4559,9 @@ public sealed class GeoVpnService : VpnService
             return;
         }
 
-        var plain = VpnBridge.UpdateRequest(request,
-            current => current with { WsHost = null, WsPort = 0, WsOffered = false });
+        VpnBridge.UpdateRequest(current => current.SessionId == request.SessionId
+            ? current with { WsHost = null, WsPort = 0, WsOffered = false } : current);
+        var plain = VpnBridge.PrepareRequest();
         if (plain is null || plain.SessionId != request.SessionId)
         {
             return;
@@ -4347,7 +4574,7 @@ public sealed class GeoVpnService : VpnService
         {
             return;
         }
-        Dial(plain.Plan ?? VpnBridge.ReadLegacyPlan(), plain, repair: true);
+        Dial(plain.Plan ?? VpnBridge.ReadPlan(), plain, repair: true);
     }
 
     private (string? Config, bool? Answered) ResolveEndpoint(string config, int engineLog, CancellationToken ct, bool checkPeer = false)
@@ -4400,13 +4627,18 @@ public sealed class GeoVpnService : VpnService
         return int.TryParse(cidr[(slash + 1)..], out var prefix) ? (ip, prefix) : (ip, ip.Contains(':') ? 128 : 32);
     }
 
-    private bool StartForegroundNotification(NoticeWords notice, string name, long stageSince,
-        NoticeStage stage = NoticeStage.Connecting)
+    private bool StartForegroundNotification()
     {
         // A start the system refuses ends the service within seconds; failing here names the cause instead.
         try
         {
-            var notification = TunnelNotices.Compose(this, notice, name, stage, 0, 0, 0, stageSince);
+            lock (_noticeGate)
+            {
+                _noticeDown = false;
+                _noticeText = TunnelNotice.Text(_notice, NoticeStage.Connecting, 0, 0, 0);
+            }
+
+            var notification = TunnelNotices.Compose(this, _notice, _noticeName, NoticeStage.Connecting, 0, 0, 0, _stageSince);
             if (Build.VERSION.SdkInt >= BuildVersionCodes.UpsideDownCake)
             {
                 StartForeground(TunnelNotices.TunnelId, notification, ForegroundService.TypeSpecialUse);
@@ -4416,6 +4648,7 @@ public sealed class GeoVpnService : VpnService
                 StartForeground(TunnelNotices.TunnelId, notification);
             }
 
+            _foregroundStarted = true;
             return true;
         }
         catch (Exception ex)
@@ -4456,6 +4689,7 @@ public sealed class GeoVpnService : VpnService
     {
         lock (_noticeGate)
         {
+            _foregroundStarted = false;
             var now = Java.Lang.JavaSystem.CurrentTimeMillis();
             _noticeDown = true;
             _noticeText = string.Empty;
@@ -4496,10 +4730,7 @@ public sealed class GeoVpnService : VpnService
             _noticeText = string.Empty;
         }
 
-        if (VpnBridge.ReadRequest() is { } kept)
-        {
-            VpnBridge.UpdateRequest(kept, current => current with { Notice = words });
-        }
+        VpnBridge.UpdateRequest(kept => kept with { Notice = words });
 
         ShowStage();
     }
@@ -4566,17 +4797,9 @@ public sealed class GeoVpnService : VpnService
             intent.GetBooleanExtra(ExtraHoldTraffic, true),
             intent.GetStringArrayExtra(ExtraVpnDns),
             intent.GetBooleanExtra(ExtraVpnDnsNetwork, false),
-            SessionId: Guid.NewGuid().ToString("N"),
-            TransportProxy: ReadTransportProxy(intent));
-    }
-
-    private void StopRequested(Intent intent)
-    {
-        var id = intent.GetStringExtra(VpnBridge.ExtraLaunchId);
-        if (id is null || id == (VpnBridge.ReadRequest()?.SessionId ?? string.Empty))
-        {
-            Stop();
-        }
+            ReadTransportProxy(intent),
+            SessionId: intent.GetStringExtra(ExtraSessionId) ?? string.Empty,
+            AllowSignalDisconnect: intent.GetBooleanExtra(ExtraAllowSignalDisconnect, true));
     }
 
     // The stop the user asked for: what it takes down must not come back with always-on or after a kill.
@@ -4617,8 +4840,17 @@ public sealed class GeoVpnService : VpnService
     }
 
     // Tells the head the stage and, on a live session, the link it was last told.
-    private void Answer()
+    private void Answer(Intent intent)
     {
+        var shown = intent.GetBooleanExtra(VpnBridge.ExtraWindowShown, false);
+        var reopened = shown && !_reportWindowShown;
+        _reportWindowShown = shown;
+        if (reopened && _handle >= 0)
+        {
+            var handle = _handle;
+            _ = Task.Run(() => WriteSessionDetails(handle, reopened: true));
+        }
+
         Publish(_stage, _detail, _reason);
         if (_stage == VpnStage.Connected && _linkHandshake > 0)
         {
@@ -4682,6 +4914,11 @@ public sealed class GeoVpnService : VpnService
         {
             Report($"the local proxy did not start: {proxy.Error}");
         }
+    }
+
+    private void ProxyListenerFailed(LocalProxyServer proxy)
+    {
+        TellProxy(proxy, true);
     }
 
     // Writes whether the listener stands and who holds a connection to it where the head reads them: always when
@@ -4793,6 +5030,8 @@ public sealed class GeoVpnService : VpnService
             _keepalive?.Cancel();
             _keepalive?.Dispose();
             _keepalive = null;
+            _linkObservation?.Dispose();
+            _linkObservation = null;
             _loss = null;
             _relay?.Dispose();
             _relay = null;
@@ -4805,6 +5044,8 @@ public sealed class GeoVpnService : VpnService
             }
 
             VpnBridge.ClearSessions();
+            _sessionsWrittenAt = 0;
+            Interlocked.Exchange(ref _reportedTunnelBytes, 0);
             _shape = null;
             _excluded = [];
             _liveTun = false;

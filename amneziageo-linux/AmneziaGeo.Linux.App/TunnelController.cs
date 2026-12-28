@@ -37,11 +37,11 @@ internal sealed class TunnelController : IDisposable
     private readonly string _iface;
     private readonly AgentLog _log;
     private AwgDaemon? _daemon;
-    private WsCarrier? _carrier;
-    private XHttpProcess? _xhttp;
+    private IProxyTransportSession? _carrier;
     private ResolvedTransportProxy? _proxySelection;
     private IPAddress? _proxyAddress;
     private DnsRouter? _dns;
+    private Task _resolverTask = Task.CompletedTask;
     private RoutingCache? _cache;
     private IReadOnlyList<string> _configNetworks = [];
     private StandingBasis? _standingBasis;
@@ -55,6 +55,7 @@ internal sealed class TunnelController : IDisposable
     private bool _allUdp;
     private string? _peerAddress;
     private CancellationTokenSource? _sessionCts;
+    private CancellationTokenSource? _signalCts;
     private string? _pinnedEndpoint;
     private string? _pinnedHop;
     private string _sessionConfig = string.Empty;
@@ -63,7 +64,7 @@ internal sealed class TunnelController : IDisposable
     // tunnel to them.
     private IReadOnlyList<string> _networkResolvers = [];
     private bool _resolverApplied;
-    private Task<bool>? _resolverSetup;
+    private TaskCompletionSource<bool>? _resolverSetup;
     private bool _blocking;
     // The VPNs of other programs beside this tunnel.
     private OtherVpns? _others;
@@ -99,6 +100,7 @@ internal sealed class TunnelController : IDisposable
     /// What takes the session down when its server asks for it; the token is the one of the session asked.
     /// </summary>
     public Func<CancellationToken, Task>? ServerAskedDown { get; set; }
+    public Func<CancellationToken, Task>? ServerRoutingChanged { get; set; }
 
     /// <summary>
     /// Asks the server of the session where its websocket front stands now; null when it offers none.
@@ -199,7 +201,8 @@ internal sealed class TunnelController : IDisposable
         var endpoints = carried ? [] : await ResolveEndpointsAsync(tunnelText, ct).ConfigureAwait(false);
         var endpointIp = endpoints.FirstOrDefault()?.Address.ToString();
         var resolved = endpoints.Count == 0 ? tunnelText : WgConfigEditor.SetEndpoint(tunnelText, endpoints[0].ToString());
-        using var carrier = await CarrierAsync(front, options.Proxy, options.ProxyChosen, configText, ct).ConfigureAwait(false);
+        var carrier = await CarrierAsync(front, options.Proxy, options.ProxyChosen, configText, ct).ConfigureAwait(false);
+        await using var releaseCarrier = carrier.ConfigureAwait(false);
         if (carrier.Refusal is { } refusal)
         {
             _log.Warn("tunnel", $"connect refused: {refusal.Detail}");
@@ -223,7 +226,7 @@ internal sealed class TunnelController : IDisposable
         else if (endpointIp is null && WgConfigEditor.GetEndpoint(configText) is { Length: > 0 } named)
         {
             // The engine takes an address and nothing else, so a name left unresolved would come back as errno -22.
-            return Refused($"{named} does not resolve, so there is no address to dial");
+            return new TunnelFailure(ConnectFailureReason.UnderlayUnreachable, $"{named} does not resolve, so there is no address to dial");
         }
 
         EndpointAddress = endpointIp;
@@ -456,11 +459,7 @@ internal sealed class TunnelController : IDisposable
 
                 _sessionCts = new CancellationTokenSource();
                 _ = Task.Run(() => cache.RunAsync(_sessionCts.Token));
-                if (signal is not null)
-                {
-                    var session = _sessionCts.Token;
-                    _ = Task.Run(() => ServerSignal.ListenAsync(signal, () => AskedDownAsync(session), Note, session));
-                }
+                FollowSignal();
 
                 StartNameRouter(routing with { Split = split }, allowedIps, vpnDns.Network && lanResolvers.Count > 0 ? lanResolvers : tunnelResolvers, lanResolvers, options.DnsTransport, vpnDns.Network);
                 var ranges = cache.RangeCounts;
@@ -492,7 +491,10 @@ internal sealed class TunnelController : IDisposable
     /// <summary>
     /// The transport the resolvers behind the tunnel are reached over, and why that one; empty while no router runs.
     /// </summary>
-    public string NameTransport => _dns?.NameTransport ?? string.Empty;
+    public string NameTransport => _dns is { Listening: true } router ? router.NameTransport : string.Empty;
+
+    public DnsListenerFailure? DnsFailure => _dns?.Failure;
+    public Func<CancellationToken, Task>? DnsChanged { get; init; }
 
     /// <summary>
     /// Hands over the store the cache keeps its hottest destinations in between sessions.
@@ -502,7 +504,7 @@ internal sealed class TunnelController : IDisposable
     /// <summary>
     /// Whether the tunnel is carried inside a websocket.
     /// </summary>
-    public bool Carried => _carrier is not null || _xhttp is not null;
+    public bool Carried => _carrier is not null;
 
     /// <summary>
     /// Binds the tunnel socket to another source port, leaving the session, its routes and its DNS standing. A
@@ -517,28 +519,37 @@ internal sealed class TunnelController : IDisposable
             return false;
         }
 
-        if (_xhttp is { } previous && _proxySelection is { } selected && _proxyAddress is { } address)
+        if (_carrier is WebSocketProxySession webSocket)
         {
-            var replacement = default(XHttpProcess);
+            var renewed = webSocket.Renew();
+            _log.Info("tunnel", renewed
+                ? $"{_iface} is carried inside a websocket, so another one is opened beside the one in use"
+                : $"{_iface} is carried inside a websocket, and its carrier has none in use, or is trying another already");
+            return renewed;
+        }
+
+        if (_carrier is { } previous && _proxySelection is { } selected && _proxyAddress is { } address)
+        {
+            var replacement = default(IProxyTransportSession);
             try
             {
-                await TransportProxyProbes.EnsureTargetAsync(selected, address, ct).ConfigureAwait(false);
-                replacement = await XHttpProcess.StartTransportAsync(selected, address, ct, Note, Pressure).ConfigureAwait(false);
+                replacement = await StartDatagramCarrierAsync(selected, address, ct).ConfigureAwait(false);
                 var peer = PeerKeyHex(_sessionConfig);
                 if (string.IsNullOrEmpty(peer))
                 {
                     throw new TransportProxyFault("bad-endpoint");
                 }
 
-                await daemon.ConfigureAsync($"public_key={peer}\nendpoint={Loopback}:{replacement.LocalPort}\n", ct).ConfigureAwait(false);
-                _xhttp = replacement;
+                var endpoint = $"public_key={peer}\nendpoint={Loopback}:{replacement.LocalPort}\n";
+                await daemon.ConfigureAsync(endpoint, ct).ConfigureAwait(false);
+                _carrier = replacement;
                 replacement = null;
                 await previous.DisposeAsync().ConfigureAwait(false);
                 return true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _log.Error("tunnel", "the XHTTP carrier could not be restarted", ex);
+                _log.Error("tunnel", "the proxy carrier could not be restarted", ex);
                 return false;
             }
             finally
@@ -548,15 +559,6 @@ internal sealed class TunnelController : IDisposable
                     await replacement.DisposeAsync().ConfigureAwait(false);
                 }
             }
-        }
-
-        if (_carrier is { } carrier)
-        {
-            var renewed = carrier.Renew();
-            _log.Info("tunnel", renewed
-                ? $"{_iface} is carried inside a websocket, so another one is opened beside the one in use"
-                : $"{_iface} is carried inside a websocket, and its carrier has none in use, or is trying another already");
-            return renewed;
         }
 
         try
@@ -688,11 +690,19 @@ internal sealed class TunnelController : IDisposable
         }
 
         _sessionOffer = offer ?? _sessionOffer;
+        var signal = TunnelSignal.Of(_sessionOffer, _sessionConfig, Ipv6Plan.Enabled(transport, _sessionConfig), transport?.AllowSignal != false);
+        var signalChanged = !TunnelSignal.Same(_signal, signal);
+        if (signalChanged)
+        {
+            _signal = signal;
+            _signalRoutes = signal?.Routes ?? [];
+        }
+
         var wanted = TunnelInbound.Of(_sessionConfig, transport, _sessionOffer);
         var block = wanted.Count == 0;
         if (block)
         {
-            await BlockInboundAsync(true, ct).ConfigureAwait(false);
+            await BlockInboundAsync(true, ct, refresh: signalChanged).ConfigureAwait(false);
         }
 
         _inboundRoutes = wanted;
@@ -703,6 +713,11 @@ internal sealed class TunnelController : IDisposable
         if (!block)
         {
             await BlockInboundAsync(false, ct).ConfigureAwait(false);
+        }
+
+        if (signalChanged)
+        {
+            FollowSignal();
         }
 
         _log.Info("tunnel", $"{_iface} takes what arrives from the tunnel at: {(wanted.Count == 0 ? "nothing" : string.Join(", ", wanted))}");
@@ -849,7 +864,7 @@ internal sealed class TunnelController : IDisposable
         _peerAddress is { } peer ? [.. cache.PinnedRoutes, peer] : cache.PinnedRoutes;
 
     // Raises or drops the table holding the tunnel off this machine.
-    private async Task BlockInboundAsync(bool block, CancellationToken ct)
+    private async Task BlockInboundAsync(bool block, CancellationToken ct, bool refresh = false)
     {
         if (_sessionOffer?.HasInboundAccess == true)
         {
@@ -862,7 +877,7 @@ internal sealed class TunnelController : IDisposable
             return;
         }
 
-        if (block == _inboundBlocked)
+        if (!refresh && block == _inboundBlocked)
         {
             return;
         }
@@ -939,16 +954,11 @@ internal sealed class TunnelController : IDisposable
     /// </summary>
     public async Task DownAsync(CancellationToken ct = default)
     {
+        StopSignal();
         if (_carrier is { } carrier)
         {
             _carrier = null;
-            carrier.Dispose();
-        }
-
-        if (_xhttp is { } xhttp)
-        {
-            _xhttp = null;
-            await xhttp.DisposeAsync().ConfigureAwait(false);
+            await carrier.DisposeAsync().ConfigureAwait(false);
         }
 
         _proxySelection = null;
@@ -958,15 +968,11 @@ internal sealed class TunnelController : IDisposable
         {
             _sessionCts = null;
             await cts.CancelAsync().ConfigureAwait(false);
+            await _resolverTask.ConfigureAwait(false);
             cts.Dispose();
         }
 
-        if (_resolverSetup is { } setup)
-        {
-            _resolverSetup = null;
-            await setup.ConfigureAwait(false);
-        }
-
+        _resolverSetup = null;
         _dns?.Dispose();
         _dns = null;
         if (_resolverApplied)
@@ -1053,6 +1059,27 @@ internal sealed class TunnelController : IDisposable
         _standingRoutes = [];
     }
 
+    private void FollowSignal()
+    {
+        StopSignal();
+        if (_sessionCts is not { } session || _signal is not { } signal)
+        {
+            return;
+        }
+
+        _signalCts = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+        var token = _signalCts.Token;
+        _ = Task.Run(() => ServerSignal.ListenAsync(signal, () => AskedDownAsync(token), Note, token,
+            () => ServerRoutingChanged?.Invoke(token) ?? Task.CompletedTask));
+    }
+
+    private void StopSignal()
+    {
+        _signalCts?.Cancel();
+        _signalCts?.Dispose();
+        _signalCts = null;
+    }
+
     // How the session routes, for the journal that reports on it.
     private static string Token(bool split, bool hasRules)
     {
@@ -1085,68 +1112,85 @@ internal sealed class TunnelController : IDisposable
     {
         var stripV6 = !allowedIps.Any(range => range.Contains(':', StringComparison.Ordinal));
         var router = new DnsRouter(routing, stripV6, tunnelResolvers, lanResolvers, _cache!, _log, dnsTransport, network, DomainOverrideTable());
-        if (!router.Start())
+        router.Start();
+        _resolverSetup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!router.Listening && routing.HasDomainRules)
         {
             router.Dispose();
-            if (routing.HasDomainRules)
-            {
-                throw new InvalidOperationException("Could not start the DNS router for the domain rules.");
-            }
-
-            _log.Warn("dns", "the name router could not bind, so rules by domain name do not apply; only rules by address do");
-            return;
+            throw new InvalidOperationException("Could not start the DNS router for the domain rules.");
         }
 
         _dns = router;
-        var session = _sessionCts!.Token;
-        _resolverSetup = ApplyResolverWhenUpAsync(session);
+        var token = _sessionCts!.Token;
+        _resolverTask = Task.Run(() => ApplyResolverWhenUpAsync(router, token));
     }
 
     private string? DomainOverrideTable() => _apps is not null ? SteeringRules.Table
         : _bypass is not null ? SteeringRules.DirectTable : null;
 
     public Task<bool> DomainRoutingReadyAsync(CancellationToken ct) =>
-        _resolverSetup?.WaitAsync(ct) ?? Task.FromResult(false);
+        _resolverSetup?.Task.WaitAsync(ct) ?? Task.FromResult(false);
 
-    private async Task<bool> ApplyResolverWhenUpAsync(CancellationToken ct)
+    private async Task ApplyResolverWhenUpAsync(DnsRouter router, CancellationToken ct)
     {
         try
         {
-            for (var attempt = 0; attempt < HandshakeWaitSeconds * 2; attempt++)
+            for (var attempt = 0; !await HandshakeSeenAsync(ct).ConfigureAwait(false); attempt++)
             {
-                if (await HandshakeSeenAsync(ct).ConfigureAwait(false))
+                if (attempt >= HandshakeWaitSeconds * 2)
                 {
-                    _resolverApplied = await ResolvConf.ApplyAsync(DnsRouter.Listen, _iface, _log).ConfigureAwait(false);
-                    if (!_resolverApplied)
-                    {
-                        _log.Warn("dns", "the system resolver could not be configured");
-                        return false;
-                    }
-
-                    _log.Info("dns", $"lookups now go to {DnsRouter.Listen}");
-                    // Another VPN that points the resolver elsewhere later is followed, not fought.
-                    if (_others is { } others && _dns is { } router)
-                    {
-                        _ = Task.Run(() => others.WatchResolverAsync(router, ct));
-                    }
-
-                    return true;
+                    _log.Warn("dns", "the server never answered, so the machine keeps its own resolver and rules by domain name do not apply");
+                    return;
                 }
 
                 await Task.Delay(500, ct).ConfigureAwait(false);
             }
 
-            _log.Warn("dns", "the server never answered, so the machine keeps its own resolver and rules by domain name do not apply");
+            var changed = false;
+            while (!ct.IsCancellationRequested)
+            {
+                if (router.Listening && !_resolverApplied)
+                {
+                    _resolverApplied = await ResolvConf.ApplyAsync(DnsRouter.Listen, _iface, _log).ConfigureAwait(false);
+                    if (!_resolverApplied)
+                    {
+                        return;
+                    }
+
+                    _resolverSetup?.TrySetResult(true);
+                    _log.Info("dns", $"lookups now go to {DnsRouter.Listen}");
+                    if (_others is { } others)
+                    {
+                        _ = Task.Run(() => others.WatchResolverAsync(router, ct));
+                    }
+                }
+
+                if (changed && DnsChanged is { } notify)
+                {
+                    await notify(ct).ConfigureAwait(false);
+                }
+
+                if (router.Failure is not { Reason: "port-in-use" } previous)
+                {
+                    return;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                router.Start();
+                changed = router.Failure != previous;
+            }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
         }
         catch (Exception ex)
         {
-            _log.Error("dns", "setting the system resolver failed", ex);
+            _log.Error(AgentLog.ResolverSource, "Could not activate the local DNS resolver", ex);
         }
-
-        return false;
+        finally
+        {
+            _resolverSetup?.TrySetResult(false);
+        }
     }
 
     /// <summary>
@@ -1401,7 +1445,7 @@ internal sealed class TunnelController : IDisposable
                 return candidate;
             }
 
-            candidate.Dispose();
+            await candidate.DisposeAsync().ConfigureAwait(false);
             refusal = failed;
             _log.Warn("tunnel", $"the proxy did not open on {address}: {failed.Detail}");
         }
@@ -1416,15 +1460,16 @@ internal sealed class TunnelController : IDisposable
         {
             try
             {
-                await TransportProxyProbes.EnsureTargetAsync(selected, address, ct).ConfigureAwait(false);
-                return new PendingCarrier(xhttp: await XHttpProcess.StartTransportAsync(selected, address, ct, Note, Pressure).ConfigureAwait(false), address: address.ToString());
+                var datagram = await StartDatagramCarrierAsync(selected, address, ct).ConfigureAwait(false);
+                var dialled = address.ToString();
+                return new PendingCarrier(datagram, dialled);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _log.Error("tunnel", "the XHTTP carrier could not start", ex);
+                _log.Error("tunnel", "the proxy carrier could not start", ex);
                 return new PendingCarrier(refusal: ex is TransportProxyFault fault
                     ? new TunnelFailure(TransportProxyProbes.FailureReason(fault.Code), fault.Message)
-                    : Refused("xhttp-runtime-start"));
+                    : Refused("proxy-no-answer"));
             }
         }
 
@@ -1471,46 +1516,50 @@ internal sealed class TunnelController : IDisposable
         var carrier = WsCarrier.Start(front, address, targetPort, authorization, null, Note,
             chosen || front.Offered ? FrontAsker : null, chosen ? null : Gone);
         _log.Info("tunnel", $"the tunnel is carried inside a websocket to {front.Display()}; the engine dials {Loopback}:{carrier.LocalPort}");
-        return new PendingCarrier(carrier, address: address.ToString());
+        var session = new WebSocketProxySession(carrier);
+        var ip = address.ToString();
+        return new PendingCarrier(session, ip);
     }
 
-    // Takes over the carrier for the current peer.
+    private async Task<IProxyTransportSession> StartDatagramCarrierAsync(
+        ResolvedTransportProxy selected,
+        IPAddress address,
+        CancellationToken ct)
+    {
+        await TransportProxyProbes.EnsureTargetAsync(selected, address, ct).ConfigureAwait(false);
+        var start = new DatagramProxyStart(selected, address, ProxyWarning, ProxyDebug);
+        return await DatagramProxyTransport.StartAsync(start, ct).ConfigureAwait(false);
+    }
+
     private void TakeCarrier(PendingCarrier carrier)
     {
-        _carrier = carrier.WebSocket;
-        _xhttp = carrier.XHttp;
+        _carrier = carrier.Session;
         _proxyAddress = IPAddress.TryParse(carrier.Address, out var address) ? address : null;
         carrier.Taken = true;
     }
 
-    private sealed class PendingCarrier : IDisposable
+    private sealed class PendingCarrier : IAsyncDisposable
     {
-        public WsCarrier? WebSocket { get; }
-        public XHttpProcess? XHttp { get; }
+        public IProxyTransportSession? Session { get; }
         public string? Address { get; }
         public IPAddress? Alternate { get; set; }
         public TunnelFailure? Refusal { get; }
         public bool Taken { get; set; }
-        public int LocalPort => WebSocket?.LocalPort ?? XHttp?.LocalPort ?? 0;
+        public int LocalPort => Session?.LocalPort ?? 0;
 
         /// <summary>
         /// ctor
         /// </summary>
-        public PendingCarrier(WsCarrier? websocket = null, XHttpProcess? xhttp = null, string? address = null, TunnelFailure? refusal = null)
+        public PendingCarrier(IProxyTransportSession? session = null, string? address = null, TunnelFailure? refusal = null)
         {
-            WebSocket = websocket;
-            XHttp = xhttp;
+            Session = session;
             Address = address;
             Refusal = refusal;
         }
 
-        public void Dispose()
+        public ValueTask DisposeAsync()
         {
-            if (!Taken)
-            {
-                WebSocket?.Dispose();
-                XHttp?.Dispose();
-            }
+            return !Taken && Session is { } session ? session.DisposeAsync() : ValueTask.CompletedTask;
         }
     }
 
@@ -1521,10 +1570,16 @@ internal sealed class TunnelController : IDisposable
     private Task AskedDownAsync(CancellationToken session) =>
         ServerAskedDown?.Invoke(session) ?? Task.CompletedTask;
 
-    // What the carrier and the listener of the signal have to say, at the level their news deserves.
-    private void Pressure(XHttpPressure value)
+    private void ProxyWarning(string message, Exception? error)
     {
-        _log.Warn("tunnel", $"XHTTP UDP {value.Stage} queue discarded {value.DroppedPackets} packets ({value.DroppedBytes} bytes); totals {value.TotalPackets} packets ({value.TotalBytes} bytes).");
+        var detail = error is null ? message : $"{message}{Environment.NewLine}{error}";
+        _log.Warn("tunnel", detail);
+    }
+
+    private void ProxyDebug(string message, Exception? error)
+    {
+        var detail = error is null ? message : $"{message}{Environment.NewLine}{error}";
+        _log.Debug("tunnel", detail);
     }
 
     private void Note(string message, Exception? ex)
@@ -1675,8 +1730,16 @@ internal sealed class TunnelController : IDisposable
         return (await PhysicalHopAsync(ct).ConfigureAwait(false)).Dev;
     }
 
+    /// <summary>
+    /// Finds the physical default device for an address family.
+    /// </summary>
+    internal async Task<string?> PhysicalDeviceAsync(CancellationToken ct, AddressFamily family)
+    {
+        return (await PhysicalHopAsync(ct, family, allowOnLink: true).ConfigureAwait(false)).Dev;
+    }
+
     // The hop the machine reaches the internet through, which a bypassed destination is pinned to.
-    private async Task<(string? Via, string? Dev)> PhysicalHopAsync(CancellationToken ct, AddressFamily family = AddressFamily.InterNetwork)
+    private async Task<(string? Via, string? Dev)> PhysicalHopAsync(CancellationToken ct, AddressFamily family = AddressFamily.InterNetwork, bool allowOnLink = false)
     {
         var lookup = await Shell.RunAsync("ip", ct, family == AddressFamily.InterNetworkV6 ? "-6" : "-4", "route", "show", "default").ConfigureAwait(false);
         if (lookup.ExitCode != 0)
@@ -1688,7 +1751,7 @@ internal sealed class TunnelController : IDisposable
         {
             var via = Shell.Token(line, "via");
             var dev = Shell.Token(line, "dev");
-            if (via is not null && dev is not null && dev != _iface)
+            if ((via is not null || allowOnLink) && dev is not null && dev != _iface)
             {
                 return (via, dev);
             }
@@ -1750,19 +1813,20 @@ internal sealed class TunnelController : IDisposable
 
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
             budget.CancelAfter(AlternateAddressBudget);
-            using var carrier = open is null ? null : await open(budget.Token).ConfigureAwait(false);
-            if (carrier?.Refusal is { } refusal)
+            var carrier = open is null ? new PendingCarrier() : await open(budget.Token).ConfigureAwait(false);
+            await using var releaseCarrier = carrier.ConfigureAwait(false);
+            if (carrier.Refusal is { } refusal)
             {
                 _log.Warn("tunnel", $"the proxy did not open on {route.Address}: {refusal.Detail}");
                 return null;
             }
 
-            if (carrier is not null && await HandshakeSeenAsync(ct).ConfigureAwait(false))
+            if (open is not null && await HandshakeSeenAsync(ct).ConfigureAwait(false))
             {
                 return null;
             }
 
-            var replacement = WgConfigEditor.SetEndpoint(config, carrier is null ? endpoint.ToString() : $"{Loopback}:{carrier.LocalPort}");
+            var replacement = WgConfigEditor.SetEndpoint(config, open is null ? endpoint.ToString() : $"{Loopback}:{carrier.LocalPort}");
             var uapi = WgQuickToUapi.Convert(replacement);
             if (uapi is null)
             {
@@ -1787,15 +1851,13 @@ internal sealed class TunnelController : IDisposable
                 await Shell.RunAsync("ip", CancellationToken.None, "route", "del", previous).ConfigureAwait(false);
             }
 
-            if (carrier is not null)
+            if (open is not null)
             {
-                var oldWebSocket = _carrier;
-                var oldXHttp = _xhttp;
+                var previousCarrier = _carrier;
                 TakeCarrier(carrier);
-                oldWebSocket?.Dispose();
-                if (oldXHttp is not null)
+                if (previousCarrier is not null)
                 {
-                    await oldXHttp.DisposeAsync().ConfigureAwait(false);
+                    await previousCarrier.DisposeAsync().ConfigureAwait(false);
                 }
             }
 

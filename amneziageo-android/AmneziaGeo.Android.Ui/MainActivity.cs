@@ -1,6 +1,7 @@
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
+using Android.Views;
 using Avalonia.Android;
 using AndroidX.Core.App;
 using AndroidX.Core.Content;
@@ -78,6 +79,11 @@ public sealed class MainActivity : AvaloniaMainActivity
             return Task.FromResult(true);
         }
 
+        if (_cameraPermission is { } pending)
+        {
+            return pending.Task;
+        }
+
         var tcs = new TaskCompletionSource<bool>();
         _cameraPermission = tcs;
         RunOnUiThread(() => ActivityCompat.RequestPermissions(this, [global::Android.Manifest.Permission.Camera], CameraRequestCode));
@@ -134,7 +140,6 @@ public sealed class MainActivity : AvaloniaMainActivity
 
         // Avalonia is up by now, so the theme it opened with is the one the bars are painted in.
         AndroidSystemBars.Attach(this);
-        FrameRest.Attach();
         App.Stage("activity", clock);
         if (savedInstanceState is null)
         {
@@ -163,6 +168,7 @@ public sealed class MainActivity : AvaloniaMainActivity
     protected override void OnStart()
     {
         base.OnStart();
+        SetContentVisibility(ViewStates.Visible);
         Shown = true;
         TunnelNotices.Cancel(this, TunnelNotices.StoppedId);
         ShownChanged?.Invoke(true);
@@ -171,9 +177,19 @@ public sealed class MainActivity : AvaloniaMainActivity
     /// <inheritdoc/>
     protected override void OnStop()
     {
+        SetContentVisibility(ViewStates.Invisible);
         base.OnStop();
         Shown = false;
         ShownChanged?.Invoke(false);
+    }
+
+    private void SetContentVisibility(ViewStates visibility)
+    {
+        var content = FindViewById<ViewGroup>(global::Android.Resource.Id.Content);
+        if (content?.GetChildAt(0) is AvaloniaView view)
+        {
+            view.Visibility = visibility;
+        }
     }
 
     /// <inheritdoc/>
@@ -184,6 +200,7 @@ public sealed class MainActivity : AvaloniaMainActivity
         App.FollowSystemTheme(Resources?.Configuration);
         AndroidSystemBars.Refresh();
         Resumed?.Invoke();
+        UpdateFound.RetryPending();
         ReportStartupReady();
 
         // Asked once per process: the update and VPN notices otherwise never post past API 33.
@@ -213,27 +230,6 @@ public sealed class MainActivity : AvaloniaMainActivity
                 _startupReported = false;
             }
         })));
-    }
-
-    /// <inheritdoc/>
-    public override bool DispatchTouchEvent(global::Android.Views.MotionEvent? ev)
-    {
-        FrameRest.Wake();
-        return base.DispatchTouchEvent(ev);
-    }
-
-    /// <inheritdoc/>
-    public override bool DispatchKeyEvent(global::Android.Views.KeyEvent? e)
-    {
-        FrameRest.Wake();
-        return base.DispatchKeyEvent(e);
-    }
-
-    /// <inheritdoc/>
-    public override bool DispatchGenericMotionEvent(global::Android.Views.MotionEvent? ev)
-    {
-        FrameRest.Wake();
-        return base.DispatchGenericMotionEvent(ev);
     }
 
     /// <inheritdoc/>
@@ -289,7 +285,13 @@ public sealed class MainActivity : AvaloniaMainActivity
 
         if (requestCode == NotificationRequestCode)
         {
-            _notificationPermission?.TrySetResult(grantResults.Length > 0 && grantResults[0] == Permission.Granted);
+            var granted = grantResults.Length > 0 && grantResults[0] == Permission.Granted;
+            if (granted)
+            {
+                UpdateFound.RetryPending();
+            }
+
+            _notificationPermission?.TrySetResult(granted);
             _notificationPermission = null;
         }
     }
